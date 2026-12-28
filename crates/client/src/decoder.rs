@@ -1,0 +1,154 @@
+use openh264::decoder::Decoder;
+use openh264::formats::YUVSource;
+use seam_proto::AtlasSlot;
+
+/// Owned I420 (YUV 4:2:0) frame decoded from an H.264 Access Unit.
+#[derive(Debug, Clone)]
+pub struct DecodedFrame {
+    pub width: usize,
+    pub height: usize,
+    pub y: Vec<u8>,
+    pub u: Vec<u8>,
+    pub v: Vec<u8>,
+}
+
+impl DecodedFrame {
+    /// Sample average RGB inside a sub-rectangle of the atlas (used by tests & diagnostics).
+    pub fn sample_rect_avg_rgb(&self, slot: &AtlasSlot) -> (u8, u8, u8) {
+        let x0 = (slot.x as usize).min(self.width);
+        let y0 = (slot.y as usize).min(self.height);
+        let x1 = (x0 + slot.w as usize).min(self.width);
+        let y1 = (y0 + slot.h as usize).min(self.height);
+        let mut sr = 0u64;
+        let mut sg = 0u64;
+        let mut sb = 0u64;
+        let mut count = 0u64;
+        let half_w = self.width / 2;
+        for py in (y0..y1).step_by(4) {
+            let cy = py / 2;
+            for px in (x0..x1).step_by(4) {
+                let yv = self.y[py * self.width + px] as i32;
+                let uv = self.u[cy * half_w + px / 2] as i32;
+                let vv = self.v[cy * half_w + px / 2] as i32;
+                let (r, g, b) = yuv_to_rgb(yv, uv, vv);
+                sr += r as u64;
+                sg += g as u64;
+                sb += b as u64;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return (0, 0, 0);
+        }
+        ((sr / count) as u8, (sg / count) as u8, (sb / count) as u8)
+    }
+}
+
+pub trait VideoDecoder: Send {
+    fn decode_annexb(&mut self, annexb: &[u8]) -> Result<Option<DecodedFrame>, String>;
+}
+
+pub struct OpenH264Decoder {
+    decoder: Decoder,
+}
+
+impl OpenH264Decoder {
+    pub fn new() -> Result<Self, String> {
+        let decoder = Decoder::new().map_err(|e| format!("openh264 decoder init failed: {e}"))?;
+        Ok(Self { decoder })
+    }
+}
+
+impl VideoDecoder for OpenH264Decoder {
+    fn decode_annexb(&mut self, annexb: &[u8]) -> Result<Option<DecodedFrame>, String> {
+        let mut latest = None;
+        for nalu in openh264::nal_units(annexb) {
+            match self.decoder.decode(nalu) {
+                Ok(Some(yuv)) => {
+                    let (w, h) = yuv.dimensions();
+                    let (sy, su, sv) = yuv.strides();
+                    let half_w = w / 2;
+                    let half_h = h / 2;
+
+                    let mut y_buf = Vec::with_capacity(w * h);
+                    let y_src = yuv.y();
+                    for row in 0..h {
+                        y_buf.extend_from_slice(&y_src[row * sy..row * sy + w]);
+                    }
+
+                    let mut u_buf = Vec::with_capacity(half_w * half_h);
+                    let u_src = yuv.u();
+                    for row in 0..half_h {
+                        u_buf.extend_from_slice(&u_src[row * su..row * su + half_w]);
+                    }
+
+                    let mut v_buf = Vec::with_capacity(half_w * half_h);
+                    let v_src = yuv.v();
+                    for row in 0..half_h {
+                        v_buf.extend_from_slice(&v_src[row * sv..row * sv + half_w]);
+                    }
+
+                    latest = Some(DecodedFrame {
+                        width: w,
+                        height: h,
+                        y: y_buf,
+                        u: u_buf,
+                        v: v_buf,
+                    });
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::debug!("openh264 nalu decode warning: {e}");
+                }
+            }
+        }
+        Ok(latest)
+    }
+}
+
+/// Convert only the requested `AtlasSlot` rectangle directly into a `softbuffer` 0x00RRGGBB buffer,
+/// scaling via nearest-neighbor if the local window surface size differs slightly from the slot.
+pub fn blit_slot_to_xrgb8888(
+    frame: &DecodedFrame,
+    slot: &AtlasSlot,
+    dst: &mut [u32],
+    dst_w: usize,
+    dst_h: usize,
+) {
+    if dst_w == 0 || dst_h == 0 || slot.w == 0 || slot.h == 0 {
+        return;
+    }
+    let sx0 = slot.x as usize;
+    let sy0 = slot.y as usize;
+    let sw = slot.w as usize;
+    let sh = slot.h as usize;
+    let half_w = frame.width / 2;
+
+    for dy in 0..dst_h {
+        let src_y = (sy0 + (dy * sh) / dst_h).min(frame.height.saturating_sub(1));
+        let cy = src_y / 2;
+        let y_row = src_y * frame.width;
+        let uv_row = cy * half_w;
+        let dst_row = dy * dst_w;
+
+        for dx in 0..dst_w {
+            let src_x = (sx0 + (dx * sw) / dst_w).min(frame.width.saturating_sub(1));
+            let yv = frame.y[y_row + src_x] as i32;
+            let uv = frame.u[uv_row + src_x / 2] as i32;
+            let vv = frame.v[uv_row + src_x / 2] as i32;
+            let (r, g, b) = yuv_to_rgb(yv, uv, vv);
+            dst[dst_row + dx] = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+        }
+    }
+}
+
+#[inline]
+fn yuv_to_rgb(y: i32, u: i32, v: i32) -> (u8, u8, u8) {
+    let c = (y - 16).max(0);
+    let d = u - 128;
+    let e = v - 128;
+    let r = ((298 * c + 409 * e + 128) >> 8).clamp(0, 255) as u8;
+    let g = ((298 * c - 100 * d - 208 * e + 128) >> 8).clamp(0, 255) as u8;
+    let b = ((298 * c + 516 * d + 128) >> 8).clamp(0, 255) as u8;
+    (r, g, b)
+}

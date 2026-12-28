@@ -1,0 +1,65 @@
+pub mod encoder;
+pub mod scene;
+pub mod session;
+pub mod signaling;
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub listen_addr: SocketAddr,
+    pub advertise_ip: std::net::IpAddr,
+    pub atlas_w: u16,
+    pub atlas_h: u16,
+    pub fps: u32,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            listen_addr: "0.0.0.0:9000".parse().unwrap(),
+            advertise_ip: "127.0.0.1".parse().unwrap(),
+            atlas_w: 1280,
+            atlas_h: 720,
+            fps: 30,
+        }
+    }
+}
+
+pub struct ServerHandle {
+    pub addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ServerHandle {
+    pub fn stop(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Poke the listener so accept() unblocks immediately.
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+pub fn spawn_server(config: ServerConfig) -> std::io::Result<ServerHandle> {
+    let listener = std::net::TcpListener::bind(config.listen_addr)?;
+    let addr = listener.local_addr()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_clone = stop.clone();
+
+    let join = std::thread::Builder::new()
+        .name("seam-signaling".into())
+        .spawn(move || {
+            signaling::serve_loop(listener, config, stop_clone);
+        })?;
+
+    Ok(ServerHandle {
+        addr,
+        stop,
+        join: Some(join),
+    })
+}

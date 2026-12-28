@@ -19,3 +19,6 @@ pollster = { workspace = true, optional = true }
 bytemuck = { workspace = true, optional = true }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+seam-server = { path = "../server" }
