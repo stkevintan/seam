@@ -10,7 +10,8 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub listen_addr: SocketAddr,
-    pub advertise_ip: std::net::IpAddr,
+    /// Explicit ICE candidate IP to advertise; `None` auto-detects from the signaling socket's local IP.
+    pub advertise_ip: Option<std::net::IpAddr>,
     pub atlas_w: u16,
     pub atlas_h: u16,
     pub fps: u32,
@@ -20,7 +21,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             listen_addr: "0.0.0.0:9000".parse().unwrap(),
-            advertise_ip: "127.0.0.1".parse().unwrap(),
+            advertise_ip: None,
             atlas_w: 1280,
             atlas_h: 720,
             fps: 30,

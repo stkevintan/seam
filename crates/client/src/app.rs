@@ -56,7 +56,11 @@ impl SeamApp {
             S2C::WindowUpdate(patch) => {
                 if let Some(win) = self.windows_by_remote.get(&patch.win_id) {
                     if let (Some(w), Some(h)) = (patch.w, patch.h) {
-                        let _ = win.request_inner_size(LogicalSize::new(w as f64, h as f64));
+                        let scale = win.scale_factor();
+                        let cur = win.inner_size().to_logical::<u32>(scale);
+                        if cur.width != w as u32 || cur.height != h as u32 {
+                            let _ = win.request_inner_size(LogicalSize::new(w as f64, h as f64));
+                        }
                     }
                     if let Some(title) = patch.title {
                         win.set_title(&title);
@@ -178,12 +182,18 @@ impl ApplicationHandler for SeamApp {
             }
             WindowEvent::Resized(size) => {
                 self.renderer.resize_window(remote_id, size.width, size.height);
-                self.conn.send(C2S::WindowResize {
-                    win_id: remote_id,
-                    w: size.width as u16,
-                    h: size.height as u16,
-                    scale: 1.0,
-                });
+                if let Some(win) = self.windows_by_remote.get(&remote_id) {
+                    let scale = win.scale_factor();
+                    let logical = size.to_logical::<u32>(scale);
+                    if logical.width > 0 && logical.height > 0 {
+                        self.conn.send(C2S::WindowResize {
+                            win_id: remote_id,
+                            w: logical.width as u16,
+                            h: logical.height as u16,
+                            scale: scale as f32,
+                        });
+                    }
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.conn.send(C2S::PointerMove {

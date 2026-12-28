@@ -66,8 +66,16 @@ fn handle_http(mut stream: TcpStream, config: ServerConfig) -> Result<(), String
     let offer_sdp = String::from_utf8(body).map_err(|e| e.to_string())?;
     let offer = SdpOffer::from_sdp_string(&offer_sdp).map_err(|e| format!("bad offer: {e}"))?;
 
-    let socket = UdpSocket::bind((config.advertise_ip, 0)).map_err(|e| e.to_string())?;
+    let bind_ip = match config.advertise_ip {
+        Some(ip) => ip,
+        None => stream
+            .local_addr()
+            .map(|a| a.ip())
+            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+    };
+    let socket = UdpSocket::bind((bind_ip, 0)).map_err(|e| e.to_string())?;
     let local_addr = socket.local_addr().map_err(|e| e.to_string())?;
+    tracing::info!("new WebRTC session bound on UDP {local_addr}");
 
     let mut rtc = RtcConfig::new().build(Instant::now());
     let candidate = Candidate::host(local_addr, "udp").map_err(|e| e.to_string())?;

@@ -23,7 +23,7 @@ fn main() {
             }
             "--advertise-ip" => {
                 if let Some(v) = args.next() {
-                    config.advertise_ip = v.parse::<IpAddr>().expect("invalid --advertise-ip");
+                    config.advertise_ip = Some(v.parse::<IpAddr>().expect("invalid --advertise-ip"));
                 }
             }
             "--fps" => {

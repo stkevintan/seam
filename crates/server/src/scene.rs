@@ -213,8 +213,10 @@ impl DemoScene {
             if w3.visible != want_w3 {
                 w3.visible = want_w3;
                 if want_w3 {
-                    if let Ok(true) = self.atlas.upsert_window(3, w3.meta.w, w3.meta.h, now) {
-                        layout_changed = true;
+                    match self.atlas.upsert_window(3, w3.meta.w, w3.meta.h, now) {
+                        Ok(true) => layout_changed = true,
+                        Ok(false) => {}
+                        Err(e) => tracing::warn!("atlas upsert popup window 3 failed: {e}"),
                     }
                     events.push(S2C::WindowCreate(w3.meta.clone()));
                 } else {

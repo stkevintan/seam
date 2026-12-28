@@ -221,7 +221,12 @@ fn run_client_loop(
                     }
                 }
             }
-            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+            Err(e)
+                if e.kind() == ErrorKind::WouldBlock
+                    || e.kind() == ErrorKind::TimedOut
+                    || e.kind() == ErrorKind::ConnectionReset
+                    || e.kind() == ErrorKind::Interrupted =>
+            {
                 if let Err(e) = rtc.handle_input(Input::Timeout(Instant::now())) {
                     tracing::error!("client rtc timeout error: {e}");
                     return;

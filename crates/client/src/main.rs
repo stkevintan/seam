@@ -14,7 +14,7 @@ fn main() {
     str0m::crypto::from_feature_flags().install_process_default();
 
     let mut server: SocketAddr = "127.0.0.1:9000".parse().unwrap();
-    let mut local_ip: IpAddr = "127.0.0.1".parse().unwrap();
+    let mut local_ip: Option<IpAddr> = None;
     let mut force_software = false;
 
     let mut args = std::env::args().skip(1);
@@ -28,7 +28,7 @@ fn main() {
             }
             "--local-ip" => {
                 if let Some(v) = args.next() {
-                    local_ip = v.parse().expect("invalid --local-ip");
+                    local_ip = Some(v.parse().expect("invalid --local-ip"));
                 }
             }
             "--software" => force_software = true,
@@ -36,7 +36,24 @@ fn main() {
         }
     }
 
-    tracing::info!("connecting to seam-server at {server} ...");
+    let local_ip = local_ip.unwrap_or_else(|| detect_outbound_ip(server));
+    tracing::info!("connecting to seam-server at {server} from local IP {local_ip} ...");
     let conn = ClientConnection::connect(server, local_ip).expect("WebRTC connection failed");
     run_gui(conn, force_software).expect("GUI exited with error");
+}
+
+fn detect_outbound_ip(target: SocketAddr) -> IpAddr {
+    let bind_any: SocketAddr = if target.is_ipv4() {
+        "0.0.0.0:0".parse().unwrap()
+    } else {
+        "[::]:0".parse().unwrap()
+    };
+    if let Ok(sock) = std::net::UdpSocket::bind(bind_any) {
+        if sock.connect(target).is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                return addr.ip();
+            }
+        }
+    }
+    "127.0.0.1".parse().unwrap()
 }

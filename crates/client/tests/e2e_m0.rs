@@ -14,7 +14,7 @@ fn m0_webrtc_atlas_epoch_and_input_roundtrip() {
 
     let server = spawn_server(ServerConfig {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
-        advertise_ip: "127.0.0.1".parse().unwrap(),
+        advertise_ip: None,
         atlas_w: 1024,
         atlas_h: 768,
         fps: 20,
