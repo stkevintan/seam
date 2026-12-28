@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/proto",
+    "crates/atlas",
+    "crates/server",
+    "crates/client",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["alloc"] }
+str0m = "0.26"
+openh264 = "0.9"
+winit = "0.30"
+softbuffer = "0.4"
+wgpu = "31"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -1,0 +1,13 @@
+[package]
+name = "seam-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+seam-proto = { path = "../proto" }
+seam-atlas = { path = "../atlas" }
+str0m.workspace = true
+openh264.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -1,0 +1,8 @@
+[package]
+name = "seam-atlas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+seam-proto = { path = "../proto" }
