@@ -1,0 +1,11 @@
+services:
+  seam-server:
+    build:
+      context: .
+      dockerfile: Dockerfile.server
+    container_name: seam-server
+    network_mode: host
+    restart: always
+    environment:
+      - RUST_LOG=info
+    command: ["--listen", "0.0.0.0:58180", "--fps", "30"]
