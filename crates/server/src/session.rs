@@ -11,20 +11,24 @@ use str0m::media::{MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Event, IceConnectionState, Input, Output, Rtc};
 
-use crate::encoder::{OpenH264Encoder, VideoEncoder};
+use crate::encoder::create_encoder;
 use crate::scene::DemoScene;
 use crate::source::WindowSource;
 use crate::x11_source::X11CompositeSource;
 use crate::{CaptureMode, ServerConfig};
 
 pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
-    let mut encoder = match OpenH264Encoder::new(
+    let mut encoder = match create_encoder(
+        config.encoder,
         config.atlas_w as usize,
         config.atlas_h as usize,
         config.fps,
         config.bitrate_bps,
     ) {
-        Ok(e) => e,
+        Ok(e) => {
+            tracing::info!("session encoder active: {}", e.name());
+            e
+        }
         Err(err) => {
             tracing::error!("encoder init failed: {err}");
             return;
@@ -69,30 +73,35 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
             }
             if let Some(mid) = video_mid {
                 let (aw, ah) = source.atlas_dims();
-                match encoder.encode_rgba(source.atlas_rgba(), aw, ah) {
-                    Ok(h264) if !h264.is_empty() => {
-                        let sei = build_epoch_sei_nalu(snap.epoch);
-                        let mut au = Vec::with_capacity(sei.len() + h264.len());
-                        au.extend_from_slice(&sei);
-                        au.extend_from_slice(&h264);
+                match encoder.encode_rgba(source.atlas_rgba(), aw, ah, snap.epoch) {
+                    Ok(frames) => {
+                        for frame in frames {
+                            if frame.annex_b.is_empty() {
+                                continue;
+                            }
+                            let sei = build_epoch_sei_nalu(frame.epoch);
+                            let mut au = Vec::with_capacity(sei.len() + frame.annex_b.len());
+                            au.extend_from_slice(&sei);
+                            au.extend_from_slice(&frame.annex_b);
 
-                        if let Some(writer) = rtc.writer(mid) {
-                            let pt = writer
-                                .payload_params()
-                                .find(|p| p.spec().codec == str0m::format::Codec::H264)
-                                .map(|p| p.pt());
-                            if let Some(pt) = pt {
-                                let pts_90k =
-                                    (now.saturating_duration_since(session_start).as_secs_f64()
-                                        * 90_000.0) as u64;
-                                let time = MediaTime::new(pts_90k, str0m::media::Frequency::NINETY_KHZ);
-                                if let Err(e) = writer.write(pt, now, time, au) {
-                                    tracing::debug!("video write skipped: {e}");
+                            if let Some(writer) = rtc.writer(mid) {
+                                let pt = writer
+                                    .payload_params()
+                                    .find(|p| p.spec().codec == str0m::format::Codec::H264)
+                                    .map(|p| p.pt());
+                                if let Some(pt) = pt {
+                                    let pts_90k =
+                                        (now.saturating_duration_since(session_start).as_secs_f64()
+                                            * 90_000.0) as u64;
+                                    let time =
+                                        MediaTime::new(pts_90k, str0m::media::Frequency::NINETY_KHZ);
+                                    if let Err(e) = writer.write(pt, now, time, au) {
+                                        tracing::debug!("video write skipped: {e}");
+                                    }
                                 }
                             }
                         }
                     }
-                    Ok(_) => {}
                     Err(e) => tracing::warn!("encode error: {e}"),
                 }
             }

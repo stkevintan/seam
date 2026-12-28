@@ -1,6 +1,6 @@
 use std::net::{IpAddr, SocketAddr};
 
-use seam_server::{spawn_server, CaptureMode, ServerConfig};
+use seam_server::{spawn_server, CaptureMode, EncoderKind, ServerConfig};
 
 fn main() {
     tracing_subscriber::fmt()
@@ -59,6 +59,16 @@ fn main() {
             "--bitrate" => {
                 if let Some(v) = args.next() {
                     config.bitrate_bps = v.parse::<u32>().expect("invalid --bitrate");
+                }
+            }
+            "--encoder" => {
+                if let Some(v) = args.next() {
+                    config.encoder = match v.as_str() {
+                        "auto" => EncoderKind::Auto,
+                        "nvenc" => EncoderKind::Nvenc,
+                        "openh264" => EncoderKind::OpenH264,
+                        other => panic!("unknown --encoder {other:?} (expected auto|nvenc|openh264)"),
+                    };
                 }
             }
             _ => {}

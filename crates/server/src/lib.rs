@@ -9,6 +9,8 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+pub use encoder::EncoderKind;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureMode {
     Demo,
@@ -21,6 +23,7 @@ pub struct ServerConfig {
     /// Explicit ICE candidate IP to advertise; `None` auto-detects from the signaling socket's local IP.
     pub advertise_ip: Option<std::net::IpAddr>,
     pub mode: CaptureMode,
+    pub encoder: EncoderKind,
     pub atlas_w: u16,
     pub atlas_h: u16,
     pub fps: u32,
@@ -33,6 +36,7 @@ impl Default for ServerConfig {
             listen_addr: "0.0.0.0:9000".parse().unwrap(),
             advertise_ip: None,
             mode: CaptureMode::Demo,
+            encoder: EncoderKind::Auto,
             atlas_w: 1280,
             atlas_h: 720,
             fps: 30,
