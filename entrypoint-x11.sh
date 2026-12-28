@@ -2,6 +2,8 @@
 set -euo pipefail
 
 export DISPLAY="${DISPLAY:-:99}"
+export LANG="C.UTF-8"
+export LC_ALL="C.UTF-8"
 SCREEN="${SEAM_SCREEN:-3840x2160x24}"
 
 rm -f /tmp/.X99-lock /tmp/.X11-unix/X99 2>/dev/null || true
@@ -21,9 +23,9 @@ done
 if [ -n "${SEAM_APP_CMD:-}" ]; then
   bash -c "$SEAM_APP_CMD" &
 else
-  xterm -fa "DejaVu Sans Mono" -fs 13 -bg "#181c24" -fg "#e6edf3" -geometry 72x22+80+80 -T "Seam · Linux xterm" &
-  xcalc -geometry 260x340+740+100 &
-  xclock -digital -update 1 -face "DejaVu Sans:size=14" -bg "#1b2838" -fg "#7ee787" -geometry 320x64+740+480 &
+  python3 /usr/local/bin/demo-workbench.py &
+  xterm -fa "DejaVu Sans Mono" -fs 12 -bg "#181c24" -fg "#e6edf3" -geometry 68x18+720+90 -T "Seam · Linux xterm" &
+  xclock -digital -update 1 -face "DejaVu Sans:size=13" -bg "#1b2838" -fg "#7ee787" -geometry 320x56+720+500 &
 fi
 
 sleep 0.5

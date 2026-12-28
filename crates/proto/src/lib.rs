@@ -134,6 +134,9 @@ pub enum S2C {
         enabled: bool,
         cursor_rect: Rect,
     },
+    ClipboardUpdate {
+        text: String,
+    },
     Pong {
         seq: u64,
     },
@@ -191,6 +194,9 @@ pub enum C2S {
     },
     ImeCommit {
         win_id: u32,
+        text: String,
+    },
+    ClipboardUpdate {
         text: String,
     },
     Ping {

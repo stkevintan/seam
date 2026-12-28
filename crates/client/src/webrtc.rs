@@ -60,7 +60,7 @@ impl ClientConnection {
             negotiated: None,
             protocol: String::new(),
         });
-        let _bulk_id = api.add_channel(DC_BULK.into());
+        let bulk_id = api.add_channel(DC_BULK.into());
 
         let (offer, pending) = api
             .apply()
@@ -82,6 +82,7 @@ impl ClientConnection {
                     ctrl_id,
                     input_id,
                     pointer_id,
+                    bulk_id,
                     ev_tx,
                     cmd_rx,
                     stop_clone,
@@ -122,6 +123,7 @@ fn run_client_loop(
     ctrl_id: ChannelId,
     input_id: ChannelId,
     pointer_id: ChannelId,
+    bulk_id: ChannelId,
     ev_tx: Sender<ClientEvent>,
     cmd_rx: Receiver<C2S>,
     stop: Arc<AtomicBool>,
@@ -143,6 +145,7 @@ fn run_client_loop(
             let target = match &cmd {
                 C2S::PointerMove { .. } => pointer_id,
                 C2S::Ping { .. } | C2S::ClientHello { .. } => ctrl_id,
+                C2S::ClipboardUpdate { .. } => bulk_id,
                 _ => input_id,
             };
             if let Ok(bytes) = encode_c2s(&cmd) {

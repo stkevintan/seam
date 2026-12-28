@@ -3,7 +3,7 @@ use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
 use seam_proto::{
-    build_epoch_sei_nalu, decode_c2s, encode_s2c, C2S, ChromaFormat, DC_CTRL, DC_INPUT,
+    build_epoch_sei_nalu, decode_c2s, encode_s2c, C2S, ChromaFormat, DC_BULK, DC_CTRL, DC_INPUT,
     DC_POINTER, S2C, VideoCodec,
 };
 use str0m::channel::ChannelId;
@@ -51,6 +51,7 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
     let mut ctrl_ch: Option<ChannelId> = None;
     let mut input_ch: Option<ChannelId> = None;
     let mut pointer_ch: Option<ChannelId> = None;
+    let mut bulk_ch: Option<ChannelId> = None;
     let mut sent_initial = false;
 
     let frame_interval = Duration::from_secs_f64(1.0 / config.fps.max(1) as f64);
@@ -66,8 +67,12 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
         if sent_initial && now >= next_frame_at {
             next_frame_at = now + frame_interval;
             let (events, snap) = source.step_frame();
-            if let Some(cid) = ctrl_ch {
-                for ev in events {
+            for ev in events {
+                let target = match &ev {
+                    S2C::ClipboardUpdate { .. } => bulk_ch.or(ctrl_ch),
+                    _ => ctrl_ch,
+                };
+                if let Some(cid) = target {
                     send_s2c(&mut rtc, cid, &ev);
                 }
             }
@@ -152,6 +157,7 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
                             }
                             DC_INPUT => input_ch = Some(cid),
                             DC_POINTER => pointer_ch = Some(cid),
+                            DC_BULK => bulk_ch = Some(cid),
                             _ => {}
                         }
                     }
@@ -159,6 +165,7 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
                         if Some(cd.id) == input_ch
                             || Some(cd.id) == pointer_ch
                             || Some(cd.id) == ctrl_ch
+                            || Some(cd.id) == bulk_ch
                         {
                             if let Ok(msg) = decode_c2s(&cd.data) {
                                 match msg {

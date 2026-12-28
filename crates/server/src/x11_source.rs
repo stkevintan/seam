@@ -1,4 +1,7 @@
 use std::collections::HashMap;
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use seam_atlas::{AtlasSnapshot, SlackShelfAtlas};
@@ -54,7 +57,6 @@ impl Atoms {
 }
 
 struct TrackedWindow {
-    xwin: Window,
     meta: WindowMeta,
     override_redirect: bool,
     root_x: i16,
@@ -69,6 +71,7 @@ struct TrackedWindow {
 /// Works seamlessly with Xvfb, Xwayland, or Xorg inside unprivileged containers.
 pub struct X11CompositeSource {
     conn: RustConnection,
+    display_name: String,
     root: Window,
     atoms: Atoms,
     atlas: SlackShelfAtlas,
@@ -76,6 +79,9 @@ pub struct X11CompositeSource {
     windows: HashMap<u32, TrackedWindow>,
     damage_to_win: HashMap<damage::Damage, u32>,
     last_pointer: HashMap<u32, (f32, f32)>,
+    focused_window: Option<u32>,
+    clip_rx: Receiver<String>,
+    clip_set_tx: Sender<String>,
     last_epoch: u32,
 }
 
@@ -130,9 +136,15 @@ impl X11CompositeSource {
 
         let atlas = SlackShelfAtlas::new(atlas_w, atlas_h, Duration::from_secs(5));
         let atlas_rgba = vec![24u8; atlas_w as usize * atlas_h as usize * 4];
+        let display_name = display
+            .map(String::from)
+            .or_else(|| std::env::var("DISPLAY").ok())
+            .unwrap_or_else(|| ":0".to_string());
+        let (clip_rx, clip_set_tx) = spawn_x11_clipboard_worker(display_name.clone());
 
         let mut src = Self {
             conn,
+            display_name,
             root,
             atoms,
             atlas,
@@ -140,6 +152,9 @@ impl X11CompositeSource {
             windows: HashMap::new(),
             damage_to_win: HashMap::new(),
             last_pointer: HashMap::new(),
+            focused_window: None,
+            clip_rx,
+            clip_set_tx,
             last_epoch: 0,
         };
 
@@ -189,8 +204,13 @@ impl X11CompositeSource {
 
         let title = self.read_window_title(xwin);
         let app_id = self.read_wm_class(xwin);
-        let parent_id = self.read_transient_for(xwin);
+        let mut parent_id = self.read_transient_for(xwin);
         let kind = self.detect_window_kind(xwin, attr.override_redirect, parent_id);
+        if parent_id.is_none()
+            && matches!(kind, WindowKind::Popup | WindowKind::Menu | WindowKind::Tooltip)
+        {
+            parent_id = self.infer_popup_parent(geom.x, geom.y);
+        }
 
         // Subscribe to property & structure events on this window.
         let _ = self.conn.change_window_attributes(
@@ -210,8 +230,18 @@ impl X11CompositeSource {
                 })
         });
 
-        let rel_x = (geom.x as i32).max(40);
-        let rel_y = (geom.y as i32).max(40);
+        let (rel_x, rel_y) = if let Some(pid) = parent_id {
+            if let Some(parent) = self.windows.get(&pid) {
+                (
+                    geom.x as i32 - parent.root_x as i32,
+                    geom.y as i32 - parent.root_y as i32,
+                )
+            } else {
+                ((geom.x as i32).max(40), (geom.y as i32).max(40))
+            }
+        } else {
+            ((geom.x as i32).max(40), (geom.y as i32).max(40))
+        };
 
         let meta = WindowMeta {
             win_id: xwin,
@@ -245,13 +275,16 @@ impl X11CompositeSource {
         };
 
         tracing::info!(
-            "X11 window tracked: id=0x{xwin:x} kind={:?} title={:?} geom=({},{},{}x{}) override_redirect={}",
+            "X11 window tracked: id=0x{xwin:x} kind={:?} parent={:?} title={:?} geom=({},{},{}x{}) rel=({},{}) override_redirect={}",
             meta.kind,
+            meta.parent_id,
             meta.title,
             geom.x,
             geom.y,
             w,
             h,
+            rel_x,
+            rel_y,
             attr.override_redirect
         );
 
@@ -259,7 +292,6 @@ impl X11CompositeSource {
         self.windows.insert(
             xwin,
             TrackedWindow {
-                xwin,
                 meta,
                 override_redirect: attr.override_redirect,
                 root_x: geom.x,
@@ -271,6 +303,28 @@ impl X11CompositeSource {
             },
         );
         layout_changed
+    }
+
+    fn infer_popup_parent(&self, px: i16, py: i16) -> Option<u32> {
+        if let Some(fid) = self.focused_window {
+            if let Some(tw) = self.windows.get(&fid) {
+                if !tw.override_redirect {
+                    return Some(fid);
+                }
+            }
+        }
+        // Fallback: pick the non-override-redirect window closest to (px, py).
+        self.windows
+            .iter()
+            .filter(|(_, tw)| !tw.override_redirect)
+            .min_by_key(|(_, tw)| {
+                let cx = tw.root_x as i32 + tw.meta.w as i32 / 2;
+                let cy = tw.root_y as i32 + tw.meta.h as i32 / 2;
+                let dx = px as i32 - cx;
+                let dy = py as i32 - cy;
+                dx * dx + dy * dy
+            })
+            .map(|(&id, _)| id)
     }
 
     fn untrack_window(&mut self, xwin: Window, now: Instant, events: &mut Vec<S2C>) -> bool {
@@ -492,12 +546,13 @@ impl X11CompositeSource {
         }
     }
 
-    fn raise_and_focus(&self, xwin: Window) {
+    fn raise_and_focus(&mut self, xwin: Window) {
         if let Some(tw) = self.windows.get(&xwin) {
             if tw.override_redirect {
                 return;
             }
         }
+        self.focused_window = Some(xwin);
         let _ = self.conn.configure_window(
             xwin,
             &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
@@ -684,6 +739,9 @@ impl WindowSource for X11CompositeSource {
         for slot in &snap.slots {
             self.capture_window_into_atlas(slot, now);
         }
+        while let Ok(text) = self.clip_rx.try_recv() {
+            events.push(S2C::ClipboardUpdate { text });
+        }
         let _ = self.conn.flush();
 
         (events, snap)
@@ -818,9 +876,92 @@ impl WindowSource for X11CompositeSource {
             C2S::WindowClose { win_id } => {
                 self.send_wm_delete(win_id);
             }
+            C2S::ImeCommit { win_id, text } => {
+                if !text.is_empty() {
+                    self.raise_and_focus(win_id);
+                    let _ = self.conn.flush();
+                    let disp = self.display_name.clone();
+                    let _ = Command::new("xdotool")
+                        .env("DISPLAY", disp)
+                        .args(["type", "--clearmodifiers", "--delay", "2", "--", &text])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                }
+            }
+            C2S::ClipboardUpdate { text } => {
+                let _ = self.clip_set_tx.send(text);
+            }
             _ => {}
         }
         let _ = self.conn.flush();
         Vec::new()
     }
+}
+
+/// Background worker that watches X11 `CLIPBOARD` via `xclip` and applies incoming client clipboard updates
+/// without ever blocking the 30fps compositor loop.
+fn spawn_x11_clipboard_worker(display: String) -> (Receiver<String>, Sender<String>) {
+    let (out_tx, out_rx) = mpsc::channel::<String>();
+    let (in_tx, in_rx) = mpsc::channel::<String>();
+
+    let _ = std::thread::Builder::new()
+        .name("seam-x11-clipboard".into())
+        .spawn(move || {
+            let mut last_seen = String::new();
+            let mut last_poll = Instant::now();
+            loop {
+                // Apply any inbound clipboard writes from client first.
+                let mut latest_in = None;
+                while let Ok(txt) = in_rx.try_recv() {
+                    latest_in = Some(txt);
+                }
+                if let Some(txt) = latest_in {
+                    if txt != last_seen {
+                        last_seen = txt.clone();
+                        if let Ok(mut child) = Command::new("xclip")
+                            .env("DISPLAY", &display)
+                            .args(["-i", "-selection", "clipboard"])
+                            .stdin(Stdio::piped())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                        {
+                            if let Some(mut stdin) = child.stdin.take() {
+                                let _ = stdin.write_all(txt.as_bytes());
+                            }
+                            let _ = child.wait();
+                        }
+                    }
+                }
+
+                // Poll X11 CLIPBOARD every 400ms.
+                if last_poll.elapsed() >= Duration::from_millis(400) {
+                    last_poll = Instant::now();
+                    if let Ok(out) = Command::new("xclip")
+                        .env("DISPLAY", &display)
+                        .args(["-o", "-selection", "clipboard"])
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null())
+                        .output()
+                    {
+                        if out.status.success() {
+                            if let Ok(txt) = String::from_utf8(out.stdout) {
+                                if !txt.is_empty() && txt != last_seen {
+                                    last_seen = txt.clone();
+                                    if out_tx.send(txt).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        });
+
+    (out_rx, in_tx)
 }
