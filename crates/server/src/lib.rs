@@ -2,19 +2,29 @@ pub mod encoder;
 pub mod scene;
 pub mod session;
 pub mod signaling;
+pub mod source;
+pub mod x11_source;
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureMode {
+    Demo,
+    X11 { display: Option<String> },
+}
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub listen_addr: SocketAddr,
     /// Explicit ICE candidate IP to advertise; `None` auto-detects from the signaling socket's local IP.
     pub advertise_ip: Option<std::net::IpAddr>,
+    pub mode: CaptureMode,
     pub atlas_w: u16,
     pub atlas_h: u16,
     pub fps: u32,
+    pub bitrate_bps: u32,
 }
 
 impl Default for ServerConfig {
@@ -22,9 +32,11 @@ impl Default for ServerConfig {
         Self {
             listen_addr: "0.0.0.0:9000".parse().unwrap(),
             advertise_ip: None,
+            mode: CaptureMode::Demo,
             atlas_w: 1280,
             atlas_h: 720,
             fps: 30,
+            bitrate_bps: 3_500_000,
         }
     }
 }

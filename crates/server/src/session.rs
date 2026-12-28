@@ -13,14 +13,16 @@ use str0m::{Event, IceConnectionState, Input, Output, Rtc};
 
 use crate::encoder::{OpenH264Encoder, VideoEncoder};
 use crate::scene::DemoScene;
-use crate::ServerConfig;
+use crate::source::WindowSource;
+use crate::x11_source::X11CompositeSource;
+use crate::{CaptureMode, ServerConfig};
 
 pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
     let mut encoder = match OpenH264Encoder::new(
         config.atlas_w as usize,
         config.atlas_h as usize,
         config.fps,
-        2_500_000,
+        config.bitrate_bps,
     ) {
         Ok(e) => e,
         Err(err) => {
@@ -29,13 +31,23 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
         }
     };
 
-    let mut scene = DemoScene::new(config.atlas_w, config.atlas_h);
+    let mut source: Box<dyn WindowSource> = match &config.mode {
+        CaptureMode::Demo => Box::new(DemoScene::new(config.atlas_w, config.atlas_h)),
+        CaptureMode::X11 { display } => {
+            match X11CompositeSource::connect(display.as_deref(), config.atlas_w, config.atlas_h) {
+                Ok(src) => Box::new(src),
+                Err(err) => {
+                    tracing::error!("X11 capture backend init failed: {err}");
+                    return;
+                }
+            }
+        }
+    };
     let mut video_mid: Option<Mid> = None;
     let mut ctrl_ch: Option<ChannelId> = None;
     let mut input_ch: Option<ChannelId> = None;
     let mut pointer_ch: Option<ChannelId> = None;
     let mut sent_initial = false;
-    let mut last_pointer: (u32, f32, f32) = (1, 0.0, 0.0);
 
     let frame_interval = Duration::from_secs_f64(1.0 / config.fps.max(1) as f64);
     let mut next_frame_at = Instant::now() + frame_interval;
@@ -49,15 +61,15 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
         // Produce next video frame if media & ctrl channel are ready.
         if sent_initial && now >= next_frame_at {
             next_frame_at = now + frame_interval;
-            let (events, snap) = scene.step_frame();
+            let (events, snap) = source.step_frame();
             if let Some(cid) = ctrl_ch {
                 for ev in events {
                     send_s2c(&mut rtc, cid, &ev);
                 }
             }
             if let Some(mid) = video_mid {
-                let (aw, ah) = scene.atlas_dims();
-                match encoder.encode_rgba(scene.atlas_rgba(), aw, ah) {
+                let (aw, ah) = source.atlas_dims();
+                match encoder.encode_rgba(source.atlas_rgba(), aw, ah) {
                     Ok(h264) if !h264.is_empty() => {
                         let sei = build_epoch_sei_nalu(snap.epoch);
                         let mut au = Vec::with_capacity(sei.len() + h264.len());
@@ -122,7 +134,7 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
                                             supports_audio: false,
                                         },
                                     );
-                                    for m in scene.initial_messages() {
+                                    for m in source.initial_messages() {
                                         send_s2c(&mut rtc, cid, &m);
                                     }
                                     encoder.force_keyframe();
@@ -141,39 +153,19 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
                         {
                             if let Ok(msg) = decode_c2s(&cd.data) {
                                 match msg {
-                                    C2S::PointerMove { win_id, x, y } => {
-                                        last_pointer = (win_id, x, y);
+                                    C2S::Ping { seq } => {
+                                        if let Some(cid) = ctrl_ch {
+                                            send_s2c(&mut rtc, cid, &S2C::Pong { seq });
+                                        }
                                     }
-                                    C2S::PointerButton {
-                                        win_id,
-                                        button,
-                                        pressed,
-                                    } => {
-                                        let (px, py) = if last_pointer.0 == win_id {
-                                            (last_pointer.1, last_pointer.2)
-                                        } else {
-                                            (60.0, 60.0)
-                                        };
-                                        scene.on_pointer_button(win_id, px, py, pressed);
-                                        tracing::info!(
-                                            "pointer button win={win_id} btn={button} pressed={pressed} at=({px:.1},{py:.1}) total_clicks={}",
-                                            scene.total_clicks()
-                                        );
-                                    }
-                                    C2S::WindowResize { win_id, w, h, .. } => {
-                                        let evs = scene.on_window_resize(win_id, w, h);
+                                    other => {
+                                        let evs = source.handle_input(other);
                                         if let Some(cid) = ctrl_ch {
                                             for e in evs {
                                                 send_s2c(&mut rtc, cid, &e);
                                             }
                                         }
                                     }
-                                    C2S::Ping { seq } => {
-                                        if let Some(cid) = ctrl_ch {
-                                            send_s2c(&mut rtc, cid, &S2C::Pong { seq });
-                                        }
-                                    }
-                                    _ => {}
                                 }
                             }
                         }

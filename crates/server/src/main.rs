@@ -1,6 +1,6 @@
 use std::net::{IpAddr, SocketAddr};
 
-use seam_server::{spawn_server, ServerConfig};
+use seam_server::{spawn_server, CaptureMode, ServerConfig};
 
 fn main() {
     tracing_subscriber::fmt()
@@ -13,6 +13,10 @@ fn main() {
     str0m::crypto::from_feature_flags().install_process_default();
 
     let mut config = ServerConfig::default();
+    let mut mode_str = String::from("demo");
+    let mut display: Option<String> = None;
+    let mut atlas_override = false;
+
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -26,14 +30,61 @@ fn main() {
                     config.advertise_ip = Some(v.parse::<IpAddr>().expect("invalid --advertise-ip"));
                 }
             }
+            "--mode" => {
+                if let Some(v) = args.next() {
+                    mode_str = v;
+                }
+            }
+            "--display" => {
+                if let Some(v) = args.next() {
+                    display = Some(v);
+                }
+            }
+            "--atlas" => {
+                if let Some(v) = args.next() {
+                    if let Some((w, h)) = v.split_once('x') {
+                        config.atlas_w = w.parse::<u16>().expect("invalid --atlas width");
+                        config.atlas_h = h.parse::<u16>().expect("invalid --atlas height");
+                        atlas_override = true;
+                    } else {
+                        panic!("--atlas expects WxH (e.g. 1920x1080)");
+                    }
+                }
+            }
             "--fps" => {
                 if let Some(v) = args.next() {
                     config.fps = v.parse::<u32>().expect("invalid --fps");
                 }
             }
+            "--bitrate" => {
+                if let Some(v) = args.next() {
+                    config.bitrate_bps = v.parse::<u32>().expect("invalid --bitrate");
+                }
+            }
             _ => {}
         }
     }
+
+    config.mode = match mode_str.as_str() {
+        "x11" => {
+            if !atlas_override {
+                config.atlas_w = 1920;
+                config.atlas_h = 1080;
+            }
+            CaptureMode::X11 { display }
+        }
+        "demo" => CaptureMode::Demo,
+        other => panic!("unknown --mode {other:?} (expected 'demo' or 'x11')"),
+    };
+
+    tracing::info!(
+        "starting seam-server mode={:?} atlas={}x{} fps={} bitrate={}",
+        config.mode,
+        config.atlas_w,
+        config.atlas_h,
+        config.fps,
+        config.bitrate_bps
+    );
 
     let handle = spawn_server(config).expect("failed to start seam-server");
     tracing::info!("seam-server signaling listening on http://{}/offer", handle.addr);

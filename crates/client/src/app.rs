@@ -2,13 +2,15 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use seam_proto::{AtlasSlot, C2S, S2C, WindowMeta};
+use seam_proto::{AtlasSlot, C2S, S2C, WindowKind, WindowMeta};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
-use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::keyboard::PhysicalKey;
+use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
 
+use crate::keymap::winit_keycode_to_evdev;
 use crate::renderer::{create_renderer, Renderer};
 use crate::webrtc::{ClientConnection, ClientEvent};
 
@@ -97,10 +99,19 @@ impl SeamApp {
         if self.windows_by_remote.contains_key(&meta.win_id) {
             return;
         }
-        let attrs = WindowAttributes::default()
+        let is_transient_overlay = matches!(
+            meta.kind,
+            WindowKind::Popup | WindowKind::Menu | WindowKind::Tooltip
+        );
+        let mut attrs = WindowAttributes::default()
             .with_title(meta.title)
             .with_inner_size(LogicalSize::new(meta.w as f64, meta.h as f64))
             .with_position(LogicalPosition::new(meta.rel_x as f64, meta.rel_y as f64));
+        if is_transient_overlay {
+            attrs = attrs
+                .with_decorations(false)
+                .with_window_level(WindowLevel::AlwaysOnTop);
+        }
         match event_loop.create_window(attrs) {
             Ok(win) => {
                 let win = Arc::new(win);
@@ -196,10 +207,15 @@ impl ApplicationHandler for SeamApp {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
+                let scale = self
+                    .windows_by_remote
+                    .get(&remote_id)
+                    .map(|w| w.scale_factor())
+                    .unwrap_or(1.0);
                 self.conn.send(C2S::PointerMove {
                     win_id: remote_id,
-                    x: position.x as f32,
-                    y: position.y as f32,
+                    x: (position.x / scale) as f32,
+                    y: (position.y / scale) as f32,
                 });
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -213,6 +229,34 @@ impl ApplicationHandler for SeamApp {
                     win_id: remote_id,
                     button: btn,
                     pressed: state == ElementState::Pressed,
+                });
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (dx, dy) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (x, y),
+                    MouseScrollDelta::PixelDelta(p) => (p.x as f32 / 32.0, p.y as f32 / 32.0),
+                };
+                self.conn.send(C2S::PointerScroll {
+                    win_id: remote_id,
+                    dx,
+                    dy,
+                });
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    if let Some(evdev) = winit_keycode_to_evdev(code) {
+                        self.conn.send(C2S::KeyEvent {
+                            keycode: evdev,
+                            pressed: event.state == ElementState::Pressed,
+                            modifiers: 0,
+                        });
+                    }
+                }
+            }
+            WindowEvent::Focused(focused) => {
+                self.conn.send(C2S::WindowFocus {
+                    win_id: remote_id,
+                    focused,
                 });
             }
             WindowEvent::RedrawRequested => {

@@ -11,3 +11,4 @@ str0m.workspace = true
 openh264.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+x11rb.workspace = true

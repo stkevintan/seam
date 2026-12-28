@@ -18,6 +18,7 @@ fn m0_webrtc_atlas_epoch_and_input_roundtrip() {
         atlas_w: 1024,
         atlas_h: 768,
         fps: 20,
+        ..ServerConfig::default()
     })
     .expect("spawn_server");
 

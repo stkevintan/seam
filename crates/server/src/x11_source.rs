@@ -1,0 +1,826 @@
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use seam_atlas::{AtlasSnapshot, SlackShelfAtlas};
+use seam_proto::{AtlasSlot, C2S, S2C, WindowKind, WindowMeta, WindowMetaPatch};
+use x11rb::connection::Connection;
+use x11rb::protocol::composite::{self, Redirect};
+use x11rb::protocol::damage::{self, ReportLevel};
+use x11rb::protocol::xproto::{
+    self, Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConfigureWindowAux,
+    ConnectionExt, EventMask, ImageFormat, InputFocus, MapState, Pixmap, StackMode, Window,
+    WindowClass,
+};
+use x11rb::protocol::xtest;
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+
+use crate::source::WindowSource;
+
+#[derive(Debug, Clone, Copy)]
+struct Atoms {
+    net_wm_name: Atom,
+    utf8_string: Atom,
+    wm_protocols: Atom,
+    wm_delete_window: Atom,
+    net_wm_window_type: Atom,
+    type_menu: Atom,
+    type_dropdown_menu: Atom,
+    type_popup_menu: Atom,
+    type_tooltip: Atom,
+}
+
+impl Atoms {
+    fn intern(conn: &RustConnection) -> Result<Self, String> {
+        let intern = |name: &[u8]| -> Result<Atom, String> {
+            conn.intern_atom(false, name)
+                .map_err(|e| format!("intern_atom send failed: {e}"))?
+                .reply()
+                .map(|r| r.atom)
+                .map_err(|e| format!("intern_atom reply failed: {e}"))
+        };
+        Ok(Self {
+            net_wm_name: intern(b"_NET_WM_NAME")?,
+            utf8_string: intern(b"UTF8_STRING")?,
+            wm_protocols: intern(b"WM_PROTOCOLS")?,
+            wm_delete_window: intern(b"WM_DELETE_WINDOW")?,
+            net_wm_window_type: intern(b"_NET_WM_WINDOW_TYPE")?,
+            type_menu: intern(b"_NET_WM_WINDOW_TYPE_MENU")?,
+            type_dropdown_menu: intern(b"_NET_WM_WINDOW_TYPE_DROPDOWN_MENU")?,
+            type_popup_menu: intern(b"_NET_WM_WINDOW_TYPE_POPUP_MENU")?,
+            type_tooltip: intern(b"_NET_WM_WINDOW_TYPE_TOOLTIP")?,
+        })
+    }
+}
+
+struct TrackedWindow {
+    xwin: Window,
+    meta: WindowMeta,
+    override_redirect: bool,
+    root_x: i16,
+    root_y: i16,
+    damage: Option<damage::Damage>,
+    pixmap: Option<(Pixmap, u16, u16)>,
+    dirty: bool,
+    last_capture: Instant,
+}
+
+/// Real Linux rootless multi-window source backed by X11 Composite + XDamage + XTest.
+/// Works seamlessly with Xvfb, Xwayland, or Xorg inside unprivileged containers.
+pub struct X11CompositeSource {
+    conn: RustConnection,
+    root: Window,
+    atoms: Atoms,
+    atlas: SlackShelfAtlas,
+    atlas_rgba: Vec<u8>,
+    windows: HashMap<u32, TrackedWindow>,
+    damage_to_win: HashMap<damage::Damage, u32>,
+    last_pointer: HashMap<u32, (f32, f32)>,
+    last_epoch: u32,
+}
+
+impl X11CompositeSource {
+    pub fn connect(display: Option<&str>, atlas_w: u16, atlas_h: u16) -> Result<Self, String> {
+        let (conn, screen_num) = RustConnection::connect(display)
+            .map_err(|e| format!("X11 connect({display:?}) failed: {e}"))?;
+        let screen = &conn.setup().roots[screen_num];
+        let root = screen.root;
+
+        // Verify required X11 extensions.
+        let comp_ver = composite::query_version(&conn, 0, 4)
+            .map_err(|e| format!("composite query_version failed: {e}"))?
+            .reply()
+            .map_err(|e| format!("composite reply failed: {e}"))?;
+        let dmg_ver = damage::query_version(&conn, 1, 1)
+            .map_err(|e| format!("damage query_version failed: {e}"))?
+            .reply()
+            .map_err(|e| format!("damage reply failed: {e}"))?;
+        let xtest_ver = xtest::get_version(&conn, 2, 2)
+            .map_err(|e| format!("xtest get_version failed: {e}"))?
+            .reply()
+            .map_err(|e| format!("xtest reply failed: {e}"))?;
+
+        let disp = display.unwrap_or("$DISPLAY");
+        tracing::info!(
+            "X11 connected (display={disp}, root=0x{root:x}, {}x{}): Composite {}.{}, Damage {}.{}, XTest {}.{}",
+            screen.width_in_pixels,
+            screen.height_in_pixels,
+            comp_ver.major_version,
+            comp_ver.minor_version,
+            dmg_ver.major_version,
+            dmg_ver.minor_version,
+            xtest_ver.major_version,
+            xtest_ver.minor_version,
+        );
+
+        // Redirect all child windows (normal toplevels + override-redirect popups/menus) to offscreen pixmaps.
+        composite::redirect_subwindows(&conn, root, Redirect::MANUAL)
+            .map_err(|e| format!("composite redirect_subwindows failed: {e}"))?;
+
+        // Subscribe to window lifecycle events on root.
+        conn.change_window_attributes(
+            root,
+            &ChangeWindowAttributesAux::new()
+                .event_mask(EventMask::SUBSTRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE),
+        )
+        .map_err(|e| format!("root change_window_attributes failed: {e}"))?;
+
+        let atoms = Atoms::intern(&conn)?;
+        let _ = conn.flush();
+
+        let atlas = SlackShelfAtlas::new(atlas_w, atlas_h, Duration::from_secs(5));
+        let atlas_rgba = vec![24u8; atlas_w as usize * atlas_h as usize * 4];
+
+        let mut src = Self {
+            conn,
+            root,
+            atoms,
+            atlas,
+            atlas_rgba,
+            windows: HashMap::new(),
+            damage_to_win: HashMap::new(),
+            last_pointer: HashMap::new(),
+            last_epoch: 0,
+        };
+
+        src.scan_existing_windows();
+        Ok(src)
+    }
+
+    fn scan_existing_windows(&mut self) {
+        let Ok(cookie) = self.conn.query_tree(self.root) else {
+            return;
+        };
+        let Ok(tree) = cookie.reply() else {
+            return;
+        };
+        let now = Instant::now();
+        let mut dummy_events = Vec::new();
+        for xwin in tree.children {
+            self.try_track_window(xwin, now, &mut dummy_events);
+        }
+        let _ = self.conn.flush();
+    }
+
+    fn try_track_window(&mut self, xwin: Window, now: Instant, events: &mut Vec<S2C>) -> bool {
+        if self.windows.contains_key(&xwin) {
+            return false;
+        }
+        let Ok(attr_cookie) = self.conn.get_window_attributes(xwin) else {
+            return false;
+        };
+        let Ok(geom_cookie) = self.conn.get_geometry(xwin) else {
+            return false;
+        };
+        let (Ok(attr), Ok(geom)) = (attr_cookie.reply(), geom_cookie.reply()) else {
+            return false;
+        };
+
+        if attr.class == WindowClass::INPUT_ONLY || attr.map_state != MapState::VIEWABLE {
+            return false;
+        }
+        if geom.width <= 1 || geom.height <= 1 {
+            return false;
+        }
+
+        let (aw, ah) = self.atlas.dimensions();
+        let w = geom.width.min(aw);
+        let h = geom.height.min(ah);
+
+        let title = self.read_window_title(xwin);
+        let app_id = self.read_wm_class(xwin);
+        let parent_id = self.read_transient_for(xwin);
+        let kind = self.detect_window_kind(xwin, attr.override_redirect, parent_id);
+
+        // Subscribe to property & structure events on this window.
+        let _ = self.conn.change_window_attributes(
+            xwin,
+            &ChangeWindowAttributesAux::new()
+                .event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY),
+        );
+
+        // Create XDamage tracker for this window.
+        let dmg_id = self.conn.generate_id().ok();
+        let damage = dmg_id.and_then(|id| {
+            damage::create(&self.conn, id, xwin, ReportLevel::NON_EMPTY)
+                .ok()
+                .map(|_| {
+                    self.damage_to_win.insert(id, xwin);
+                    id
+                })
+        });
+
+        let rel_x = (geom.x as i32).max(40);
+        let rel_y = (geom.y as i32).max(40);
+
+        let meta = WindowMeta {
+            win_id: xwin,
+            kind,
+            parent_id,
+            rel_x,
+            rel_y,
+            w,
+            h,
+            scale: 1.0,
+            title: if title.is_empty() {
+                if app_id.is_empty() {
+                    format!("X11 Window 0x{xwin:x}")
+                } else {
+                    app_id.clone()
+                }
+            } else {
+                title
+            },
+            app_id,
+            accept_focus: !attr.override_redirect,
+            input_region: None,
+        };
+
+        let layout_changed = match self.atlas.upsert_window(xwin, w, h, now) {
+            Ok(changed) => changed,
+            Err(e) => {
+                tracing::warn!("atlas upsert xwin=0x{xwin:x} ({w}x{h}) failed: {e}");
+                false
+            }
+        };
+
+        tracing::info!(
+            "X11 window tracked: id=0x{xwin:x} kind={:?} title={:?} geom=({},{},{}x{}) override_redirect={}",
+            meta.kind,
+            meta.title,
+            geom.x,
+            geom.y,
+            w,
+            h,
+            attr.override_redirect
+        );
+
+        events.push(S2C::WindowCreate(meta.clone()));
+        self.windows.insert(
+            xwin,
+            TrackedWindow {
+                xwin,
+                meta,
+                override_redirect: attr.override_redirect,
+                root_x: geom.x,
+                root_y: geom.y,
+                damage,
+                pixmap: None,
+                dirty: true,
+                last_capture: now - Duration::from_secs(1),
+            },
+        );
+        layout_changed
+    }
+
+    fn untrack_window(&mut self, xwin: Window, now: Instant, events: &mut Vec<S2C>) -> bool {
+        let Some(tw) = self.windows.remove(&xwin) else {
+            return false;
+        };
+        if let Some(dmg) = tw.damage {
+            self.damage_to_win.remove(&dmg);
+            let _ = damage::destroy(&self.conn, dmg);
+        }
+        if let Some((pix, _, _)) = tw.pixmap {
+            let _ = self.conn.free_pixmap(pix);
+        }
+        self.last_pointer.remove(&xwin);
+        tracing::info!("X11 window removed: id=0x{xwin:x} title={:?}", tw.meta.title);
+        events.push(S2C::WindowDestroy { win_id: xwin });
+        self.atlas.hide_window(xwin, now)
+    }
+
+    fn read_window_title(&self, xwin: Window) -> String {
+        if let Some(s) = self.read_string_prop(xwin, self.atoms.net_wm_name, self.atoms.utf8_string)
+        {
+            if !s.is_empty() {
+                return s;
+            }
+        }
+        self.read_string_prop(xwin, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into())
+            .unwrap_or_default()
+    }
+
+    fn read_wm_class(&self, xwin: Window) -> String {
+        let Ok(cookie) = self
+            .conn
+            .get_property(false, xwin, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
+        else {
+            return String::new();
+        };
+        let Ok(reply) = cookie.reply() else {
+            return String::new();
+        };
+        reply
+            .value
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .last()
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .unwrap_or_default()
+    }
+
+    fn read_transient_for(&self, xwin: Window) -> Option<u32> {
+        let reply = self
+            .conn
+            .get_property(
+                false,
+                xwin,
+                AtomEnum::WM_TRANSIENT_FOR,
+                AtomEnum::WINDOW,
+                0,
+                1,
+            )
+            .ok()?
+            .reply()
+            .ok()?;
+        let parent = reply.value32()?.next()?;
+        if parent != 0 && self.windows.contains_key(&parent) {
+            Some(parent)
+        } else {
+            None
+        }
+    }
+
+    fn detect_window_kind(
+        &self,
+        xwin: Window,
+        override_redirect: bool,
+        parent_id: Option<u32>,
+    ) -> WindowKind {
+        if let Ok(cookie) = self.conn.get_property(
+            false,
+            xwin,
+            self.atoms.net_wm_window_type,
+            AtomEnum::ATOM,
+            0,
+            8,
+        ) {
+            if let Ok(reply) = cookie.reply() {
+                if let Some(mut atoms) = reply.value32() {
+                    if let Some(first) = atoms.next() {
+                        if first == self.atoms.type_tooltip {
+                            return WindowKind::Tooltip;
+                        }
+                        if first == self.atoms.type_menu
+                            || first == self.atoms.type_dropdown_menu
+                            || first == self.atoms.type_popup_menu
+                        {
+                            return WindowKind::Menu;
+                        }
+                    }
+                }
+            }
+        }
+        if override_redirect {
+            WindowKind::Popup
+        } else if parent_id.is_some() {
+            WindowKind::Toplevel
+        } else {
+            WindowKind::Toplevel
+        }
+    }
+
+    fn read_string_prop(&self, xwin: Window, prop: Atom, ty: Atom) -> Option<String> {
+        let reply = self
+            .conn
+            .get_property(false, xwin, prop, ty, 0, 1024)
+            .ok()?
+            .reply()
+            .ok()?;
+        if reply.value.is_empty() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&reply.value).into_owned())
+    }
+
+    fn ensure_pixmap(&mut self, xwin: Window, w: u16, h: u16) -> Option<Pixmap> {
+        let tw = self.windows.get_mut(&xwin)?;
+        if let Some((pix, pw, ph)) = tw.pixmap {
+            if pw == w && ph == h {
+                return Some(pix);
+            }
+            let _ = self.conn.free_pixmap(pix);
+            tw.pixmap = None;
+        }
+        let pix = self.conn.generate_id().ok()?;
+        if composite::name_window_pixmap(&self.conn, xwin, pix).is_err() {
+            return None;
+        }
+        tw.pixmap = Some((pix, w, h));
+        Some(pix)
+    }
+
+    fn capture_window_into_atlas(&mut self, slot: &AtlasSlot, now: Instant) {
+        let xwin = slot.win_id;
+        let Some(tw) = self.windows.get(&xwin) else {
+            return;
+        };
+        // Capture if dirty or periodically (every 500ms) as a safety net for apps that don't emit damage.
+        let stale = now.saturating_duration_since(tw.last_capture) >= Duration::from_millis(500);
+        if !tw.dirty && !stale {
+            return;
+        }
+
+        let Some(pix) = self.ensure_pixmap(xwin, slot.w, slot.h) else {
+            return;
+        };
+        let Ok(cookie) = self.conn.get_image(
+            ImageFormat::Z_PIXMAP,
+            pix,
+            0,
+            0,
+            slot.w,
+            slot.h,
+            u32::MAX,
+        ) else {
+            return;
+        };
+        let Ok(img) = cookie.reply() else {
+            // Pixmap may have been invalidated by a concurrent resize/unmap; drop cached handle.
+            if let Some(tw) = self.windows.get_mut(&xwin) {
+                if let Some((old, _, _)) = tw.pixmap.take() {
+                    let _ = self.conn.free_pixmap(old);
+                }
+            }
+            return;
+        };
+
+        let (aw, _ah) = self.atlas.dimensions();
+        let aw = aw as usize;
+        let sx = slot.x as usize;
+        let sy = slot.y as usize;
+        let sw = slot.w as usize;
+        let sh = slot.h as usize;
+
+        let data = &img.data;
+        let expected_32 = sw * sh * 4;
+        let expected_24 = sw * sh * 3;
+
+        if data.len() >= expected_32 {
+            // Standard X11 24/32-bit ZPixmap: BGRX / BGRA (little-endian) -> RGBA
+            for y in 0..sh {
+                let src_row = y * sw * 4;
+                let dst_row = ((sy + y) * aw + sx) * 4;
+                for x in 0..sw {
+                    let s = src_row + x * 4;
+                    let d = dst_row + x * 4;
+                    self.atlas_rgba[d] = data[s + 2]; // R
+                    self.atlas_rgba[d + 1] = data[s + 1]; // G
+                    self.atlas_rgba[d + 2] = data[s]; // B
+                    self.atlas_rgba[d + 3] = 255; // A
+                }
+            }
+        } else if data.len() >= expected_24 {
+            for y in 0..sh {
+                let src_row = y * sw * 3;
+                let dst_row = ((sy + y) * aw + sx) * 4;
+                for x in 0..sw {
+                    let s = src_row + x * 3;
+                    let d = dst_row + x * 4;
+                    self.atlas_rgba[d] = data[s + 2];
+                    self.atlas_rgba[d + 1] = data[s + 1];
+                    self.atlas_rgba[d + 2] = data[s];
+                    self.atlas_rgba[d + 3] = 255;
+                }
+            }
+        }
+
+        if let Some(tw) = self.windows.get_mut(&xwin) {
+            tw.dirty = false;
+            tw.last_capture = now;
+        }
+    }
+
+    fn raise_and_focus(&self, xwin: Window) {
+        if let Some(tw) = self.windows.get(&xwin) {
+            if tw.override_redirect {
+                return;
+            }
+        }
+        let _ = self.conn.configure_window(
+            xwin,
+            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+        );
+        let _ = self
+            .conn
+            .set_input_focus(InputFocus::PARENT, xwin, x11rb::CURRENT_TIME);
+    }
+
+    fn warp_pointer_to_window(&self, xwin: Window, x: f32, y: f32) {
+        if let Some(tw) = self.windows.get(&xwin) {
+            let rx = (tw.root_x as i32 + x.round() as i32).clamp(0, i16::MAX as i32) as i16;
+            let ry = (tw.root_y as i32 + y.round() as i32).clamp(0, i16::MAX as i32) as i16;
+            let _ = xtest::fake_input(
+                &self.conn,
+                xproto::MOTION_NOTIFY_EVENT,
+                0,
+                x11rb::CURRENT_TIME,
+                self.root,
+                rx,
+                ry,
+                0,
+            );
+        }
+    }
+
+    fn send_wm_delete(&self, xwin: Window) {
+        let mut supports_delete = false;
+        if let Ok(cookie) = self.conn.get_property(
+            false,
+            xwin,
+            self.atoms.wm_protocols,
+            AtomEnum::ATOM,
+            0,
+            32,
+        ) {
+            if let Ok(reply) = cookie.reply() {
+                if let Some(mut atoms) = reply.value32() {
+                    if atoms.any(|a| a == self.atoms.wm_delete_window) {
+                        supports_delete = true;
+                    }
+                }
+            }
+        }
+
+        if supports_delete {
+            let ev = ClientMessageEvent::new(
+                32,
+                xwin,
+                self.atoms.wm_protocols,
+                [self.atoms.wm_delete_window, x11rb::CURRENT_TIME, 0, 0, 0],
+            );
+            let _ = self
+                .conn
+                .send_event(false, xwin, EventMask::NO_EVENT, ev);
+        } else {
+            let _ = self.conn.kill_client(xwin);
+        }
+    }
+}
+
+impl WindowSource for X11CompositeSource {
+    fn initial_messages(&self) -> Vec<S2C> {
+        let mut msgs = Vec::new();
+        let mut ids: Vec<u32> = self.windows.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            if let Some(tw) = self.windows.get(&id) {
+                msgs.push(S2C::WindowCreate(tw.meta.clone()));
+            }
+        }
+        let snap = self.atlas.snapshot();
+        msgs.push(S2C::AtlasLayout {
+            epoch: snap.epoch,
+            atlas_w: snap.atlas_w,
+            atlas_h: snap.atlas_h,
+            slots: snap.slots,
+        });
+        msgs
+    }
+
+    fn step_frame(&mut self) -> (Vec<S2C>, AtlasSnapshot) {
+        let now = Instant::now();
+        let mut events = Vec::new();
+        let mut layout_changed = false;
+
+        // Drain all pending X11 events without blocking.
+        while let Ok(Some(ev)) = self.conn.poll_for_event() {
+            match ev {
+                Event::MapNotify(e) => {
+                    if self.try_track_window(e.window, now, &mut events) {
+                        layout_changed = true;
+                    }
+                }
+                Event::UnmapNotify(e) => {
+                    if self.untrack_window(e.window, now, &mut events) {
+                        layout_changed = true;
+                    }
+                }
+                Event::DestroyNotify(e) => {
+                    if self.untrack_window(e.window, now, &mut events) {
+                        layout_changed = true;
+                    }
+                }
+                Event::ConfigureNotify(e) => {
+                    let (aw, ah) = self.atlas.dimensions();
+                    let w = e.width.min(aw).max(1);
+                    let h = e.height.min(ah).max(1);
+                    if let Some(tw) = self.windows.get_mut(&e.window) {
+                        tw.root_x = e.x;
+                        tw.root_y = e.y;
+                        let size_changed = tw.meta.w != w || tw.meta.h != h;
+                        if size_changed {
+                            tw.meta.w = w;
+                            tw.meta.h = h;
+                            tw.dirty = true;
+                            if let Some((old, _, _)) = tw.pixmap.take() {
+                                let _ = self.conn.free_pixmap(old);
+                            }
+                            if let Ok(true) = self.atlas.upsert_window(e.window, w, h, now) {
+                                layout_changed = true;
+                            }
+                            events.push(S2C::WindowUpdate(WindowMetaPatch {
+                                win_id: e.window,
+                                rel_x: None,
+                                rel_y: None,
+                                w: Some(w),
+                                h: Some(h),
+                                title: None,
+                            }));
+                        }
+                    }
+                }
+                Event::PropertyNotify(e) => {
+                    if (e.atom == self.atoms.net_wm_name || e.atom == AtomEnum::WM_NAME.into())
+                        && self.windows.contains_key(&e.window)
+                    {
+                        let title = self.read_window_title(e.window);
+                        if let Some(tw) = self.windows.get_mut(&e.window) {
+                            if !title.is_empty() && tw.meta.title != title {
+                                tw.meta.title = title.clone();
+                                events.push(S2C::WindowUpdate(WindowMetaPatch {
+                                    win_id: e.window,
+                                    rel_x: None,
+                                    rel_y: None,
+                                    w: None,
+                                    h: None,
+                                    title: Some(title),
+                                }));
+                            }
+                        }
+                    }
+                }
+                Event::DamageNotify(e) => {
+                    let _ = damage::subtract(&self.conn, e.damage, 0u32, 0u32);
+                    if let Some(&win_id) = self.damage_to_win.get(&e.damage) {
+                        if let Some(tw) = self.windows.get_mut(&win_id) {
+                            tw.dirty = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let snap = self.atlas.snapshot();
+        if layout_changed || snap.epoch != self.last_epoch {
+            self.last_epoch = snap.epoch;
+            // Clear atlas on layout change and force repaint of all visible windows into their slots.
+            self.atlas_rgba.fill(24);
+            for tw in self.windows.values_mut() {
+                tw.dirty = true;
+            }
+            if layout_changed {
+                events.push(S2C::AtlasLayout {
+                    epoch: snap.epoch,
+                    atlas_w: snap.atlas_w,
+                    atlas_h: snap.atlas_h,
+                    slots: snap.slots.clone(),
+                });
+            }
+        }
+
+        for slot in &snap.slots {
+            self.capture_window_into_atlas(slot, now);
+        }
+        let _ = self.conn.flush();
+
+        (events, snap)
+    }
+
+    fn atlas_rgba(&self) -> &[u8] {
+        &self.atlas_rgba
+    }
+
+    fn atlas_dims(&self) -> (usize, usize) {
+        let (w, h) = self.atlas.dimensions();
+        (w as usize, h as usize)
+    }
+
+    fn handle_input(&mut self, msg: C2S) -> Vec<S2C> {
+        match msg {
+            C2S::PointerMove { win_id, x, y } => {
+                self.last_pointer.insert(win_id, (x, y));
+                self.warp_pointer_to_window(win_id, x, y);
+            }
+            C2S::PointerButton {
+                win_id,
+                button,
+                pressed,
+            } => {
+                // Seam button convention: 1=left, 2=right, 3=middle -> X11: 1=left, 2=middle, 3=right.
+                let x11_btn = match button {
+                    1 => 1u8,
+                    2 => 3u8,
+                    3 => 2u8,
+                    other => other as u8,
+                };
+                if x11_btn == 0 {
+                    return Vec::new();
+                }
+                if pressed {
+                    self.raise_and_focus(win_id);
+                }
+                if let Some(&(x, y)) = self.last_pointer.get(&win_id) {
+                    self.warp_pointer_to_window(win_id, x, y);
+                }
+                let ty = if pressed {
+                    xproto::BUTTON_PRESS_EVENT
+                } else {
+                    xproto::BUTTON_RELEASE_EVENT
+                };
+                let _ = xtest::fake_input(
+                    &self.conn,
+                    ty,
+                    x11_btn,
+                    x11rb::CURRENT_TIME,
+                    self.root,
+                    0,
+                    0,
+                    0,
+                );
+            }
+            C2S::PointerScroll { win_id, dx, dy } => {
+                if let Some(&(x, y)) = self.last_pointer.get(&win_id) {
+                    self.warp_pointer_to_window(win_id, x, y);
+                }
+                let emit_btn = |btn: u8| {
+                    let _ = xtest::fake_input(
+                        &self.conn,
+                        xproto::BUTTON_PRESS_EVENT,
+                        btn,
+                        x11rb::CURRENT_TIME,
+                        self.root,
+                        0,
+                        0,
+                        0,
+                    );
+                    let _ = xtest::fake_input(
+                        &self.conn,
+                        xproto::BUTTON_RELEASE_EVENT,
+                        btn,
+                        x11rb::CURRENT_TIME,
+                        self.root,
+                        0,
+                        0,
+                        0,
+                    );
+                };
+                if dy > 0.1 {
+                    emit_btn(4);
+                } else if dy < -0.1 {
+                    emit_btn(5);
+                }
+                if dx < -0.1 {
+                    emit_btn(6);
+                } else if dx > 0.1 {
+                    emit_btn(7);
+                }
+            }
+            C2S::KeyEvent {
+                keycode, pressed, ..
+            } => {
+                // Linux evdev keycode -> X11 keycode (+8 offset on standard Xorg/Xvfb evdev keymap).
+                let x11_code = keycode.saturating_add(8);
+                if keycode > 0 && x11_code <= 255 {
+                    let ty = if pressed {
+                        xproto::KEY_PRESS_EVENT
+                    } else {
+                        xproto::KEY_RELEASE_EVENT
+                    };
+                    let _ = xtest::fake_input(
+                        &self.conn,
+                        ty,
+                        x11_code as u8,
+                        x11rb::CURRENT_TIME,
+                        self.root,
+                        0,
+                        0,
+                        0,
+                    );
+                }
+            }
+            C2S::WindowFocus { win_id, focused } => {
+                if focused {
+                    self.raise_and_focus(win_id);
+                }
+            }
+            C2S::WindowResize { win_id, w, h, .. } => {
+                let (aw, ah) = self.atlas.dimensions();
+                let w = w.clamp(64, aw) as u32;
+                let h = h.clamp(48, ah) as u32;
+                let _ = self.conn.configure_window(
+                    win_id,
+                    &ConfigureWindowAux::new().width(w).height(h),
+                );
+            }
+            C2S::WindowClose { win_id } => {
+                self.send_wm_delete(win_id);
+            }
+            _ => {}
+        }
+        let _ = self.conn.flush();
+        Vec::new()
+    }
+}

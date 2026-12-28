@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use seam_atlas::{AtlasSnapshot, SlackShelfAtlas};
-use seam_proto::{AtlasSlot, S2C, WindowKind, WindowMeta, WindowMetaPatch};
+use seam_proto::{AtlasSlot, C2S, S2C, WindowKind, WindowMeta, WindowMetaPatch};
+
+use crate::source::WindowSource;
 
 #[derive(Debug, Clone)]
 struct DemoWindow {
@@ -22,6 +24,7 @@ pub struct DemoScene {
     frame_idx: u64,
     start: Instant,
     total_clicks: u64,
+    last_pointer: (u32, f32, f32),
 }
 
 impl DemoScene {
@@ -112,6 +115,7 @@ impl DemoScene {
             frame_idx: 0,
             start: now,
             total_clicks: 0,
+            last_pointer: (1, 0.0, 0.0),
         }
     }
 
@@ -250,7 +254,55 @@ impl DemoScene {
         let (w, h) = self.atlas.dimensions();
         (w as usize, h as usize)
     }
+}
 
+impl WindowSource for DemoScene {
+    fn initial_messages(&self) -> Vec<S2C> {
+        DemoScene::initial_messages(self)
+    }
+
+    fn step_frame(&mut self) -> (Vec<S2C>, AtlasSnapshot) {
+        DemoScene::step_frame(self)
+    }
+
+    fn atlas_rgba(&self) -> &[u8] {
+        DemoScene::atlas_rgba(self)
+    }
+
+    fn atlas_dims(&self) -> (usize, usize) {
+        DemoScene::atlas_dims(self)
+    }
+
+    fn handle_input(&mut self, msg: C2S) -> Vec<S2C> {
+        match msg {
+            C2S::PointerMove { win_id, x, y } => {
+                self.last_pointer = (win_id, x, y);
+                Vec::new()
+            }
+            C2S::PointerButton {
+                win_id,
+                button,
+                pressed,
+            } => {
+                let (px, py) = if self.last_pointer.0 == win_id {
+                    (self.last_pointer.1, self.last_pointer.2)
+                } else {
+                    (60.0, 60.0)
+                };
+                self.on_pointer_button(win_id, px, py, pressed);
+                tracing::info!(
+                    "pointer button win={win_id} btn={button} pressed={pressed} at=({px:.1},{py:.1}) total_clicks={}",
+                    self.total_clicks()
+                );
+                Vec::new()
+            }
+            C2S::WindowResize { win_id, w, h, .. } => self.on_window_resize(win_id, w, h),
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl DemoScene {
     fn render_atlas(&mut self, snap: &AtlasSnapshot, now: Instant) {
         let aw = snap.atlas_w as usize;
         // Clear to dark neutral background.
