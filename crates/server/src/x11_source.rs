@@ -1,11 +1,15 @@
 use std::collections::HashMap;
 use std::io::Write;
+use std::net::UdpSocket;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use seam_atlas::{AtlasSnapshot, SlackShelfAtlas};
-use seam_proto::{AtlasSlot, C2S, S2C, WindowKind, WindowMeta, WindowMetaPatch};
+use seam_proto::{
+    fnv1a64, split_bulk_s2c, AtlasSlot, BulkAssembler, BulkKind, C2S, S2C, WindowKind, WindowMeta,
+    WindowMetaPatch,
+};
 use x11rb::connection::Connection;
 use x11rb::protocol::composite::{self, Redirect};
 use x11rb::protocol::damage::{self, ReportLevel};
@@ -80,9 +84,23 @@ pub struct X11CompositeSource {
     damage_to_win: HashMap<damage::Damage, u32>,
     last_pointer: HashMap<u32, (f32, f32)>,
     focused_window: Option<u32>,
-    clip_rx: Receiver<String>,
-    clip_set_tx: Sender<String>,
+    clip_rx: Receiver<ClipboardEvent>,
+    clip_set_tx: Sender<ClipboardCmd>,
+    notify_sock: Option<UdpSocket>,
+    bulk_rx: BulkAssembler,
+    next_transfer_id: u32,
     last_epoch: u32,
+}
+
+enum ClipboardEvent {
+    Text(String),
+    ImagePng(Vec<u8>),
+}
+
+enum ClipboardCmd {
+    SetText(String),
+    SetImagePng(Vec<u8>),
+    SetUriList(String),
 }
 
 impl X11CompositeSource {
@@ -141,6 +159,12 @@ impl X11CompositeSource {
             .or_else(|| std::env::var("DISPLAY").ok())
             .unwrap_or_else(|| ":0".to_string());
         let (clip_rx, clip_set_tx) = spawn_x11_clipboard_worker(display_name.clone());
+        let notify_sock = UdpSocket::bind("127.0.0.1:58189")
+            .and_then(|s| {
+                s.set_nonblocking(true)?;
+                Ok(s)
+            })
+            .ok();
 
         let mut src = Self {
             conn,
@@ -155,6 +179,9 @@ impl X11CompositeSource {
             focused_window: None,
             clip_rx,
             clip_set_tx,
+            notify_sock,
+            bulk_rx: BulkAssembler::default(),
+            next_transfer_id: 1,
             last_epoch: 0,
         };
 
@@ -512,17 +539,35 @@ impl X11CompositeSource {
         let expected_24 = sw * sh * 3;
 
         if data.len() >= expected_32 {
-            // Standard X11 24/32-bit ZPixmap: BGRX / BGRA (little-endian) -> RGBA
+            // Standard X11 24/32-bit ZPixmap: BGRX (depth 24) or premultiplied BGRA (depth 32).
+            // Composite 32-bit ARGB alpha over a neutral light surface so WeChat/Qt rounded
+            // menus and drop shadows don't show solid black borders.
+            let has_alpha = img.depth == 32;
+            const BG: u16 = 246;
             for y in 0..sh {
                 let src_row = y * sw * 4;
                 let dst_row = ((sy + y) * aw + sx) * 4;
                 for x in 0..sw {
                     let s = src_row + x * 4;
                     let d = dst_row + x * 4;
-                    self.atlas_rgba[d] = data[s + 2]; // R
-                    self.atlas_rgba[d + 1] = data[s + 1]; // G
-                    self.atlas_rgba[d + 2] = data[s]; // B
-                    self.atlas_rgba[d + 3] = 255; // A
+                    let b = data[s];
+                    let g = data[s + 1];
+                    let r = data[s + 2];
+                    if has_alpha {
+                        let a = data[s + 3];
+                        if a < 255 {
+                            let inv = (255 - a) as u16;
+                            self.atlas_rgba[d] = r.saturating_add(((BG * inv) / 255) as u8);
+                            self.atlas_rgba[d + 1] = g.saturating_add(((BG * inv) / 255) as u8);
+                            self.atlas_rgba[d + 2] = b.saturating_add(((BG * inv) / 255) as u8);
+                            self.atlas_rgba[d + 3] = 255;
+                            continue;
+                        }
+                    }
+                    self.atlas_rgba[d] = r;
+                    self.atlas_rgba[d + 1] = g;
+                    self.atlas_rgba[d + 2] = b;
+                    self.atlas_rgba[d + 3] = 255;
                 }
             }
         } else if data.len() >= expected_24 {
@@ -739,8 +784,44 @@ impl WindowSource for X11CompositeSource {
         for slot in &snap.slots {
             self.capture_window_into_atlas(slot, now);
         }
-        while let Ok(text) = self.clip_rx.try_recv() {
-            events.push(S2C::ClipboardUpdate { text });
+        while let Ok(ev) = self.clip_rx.try_recv() {
+            match ev {
+                ClipboardEvent::Text(text) => events.push(S2C::ClipboardUpdate { text }),
+                ClipboardEvent::ImagePng(bytes) => {
+                    let tid = self.next_transfer_id;
+                    self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
+                    let chunks = split_bulk_s2c(
+                        tid,
+                        BulkKind::ClipboardImagePng,
+                        "clipboard.png",
+                        &bytes,
+                    );
+                    tracing::info!(
+                        "sending X11 PNG clipboard to client: {} bytes ({} chunks)",
+                        bytes.len(),
+                        chunks.len()
+                    );
+                    events.extend(chunks);
+                }
+            }
+        }
+        if let Some(ref sock) = self.notify_sock {
+            let mut nbuf = [0u8; 4096];
+            while let Ok(n) = sock.recv(&mut nbuf) {
+                if let Ok(line) = std::str::from_utf8(&nbuf[..n]) {
+                    let mut parts = line.splitn(3, '\t');
+                    let app_name = parts.next().unwrap_or("").trim().to_string();
+                    let summary = parts.next().unwrap_or("").trim().to_string();
+                    let body = parts.next().unwrap_or("").trim().to_string();
+                    if !summary.is_empty() || !body.is_empty() {
+                        events.push(S2C::DesktopNotification {
+                            app_name,
+                            summary,
+                            body,
+                        });
+                    }
+                }
+            }
         }
         let _ = self.conn.flush();
 
@@ -891,7 +972,71 @@ impl WindowSource for X11CompositeSource {
                 }
             }
             C2S::ClipboardUpdate { text } => {
-                let _ = self.clip_set_tx.send(text);
+                let _ = self.clip_set_tx.send(ClipboardCmd::SetText(text));
+            }
+            C2S::BulkChunk {
+                transfer_id,
+                kind,
+                win_id,
+                name,
+                total_len,
+                offset,
+                data,
+            } => {
+                if let Some(done) = self.bulk_rx.push(
+                    transfer_id,
+                    kind,
+                    win_id,
+                    name,
+                    total_len,
+                    offset,
+                    &data,
+                ) {
+                    match done.kind {
+                        BulkKind::ClipboardImagePng => {
+                            tracing::info!(
+                                "received client PNG clipboard: {} bytes",
+                                done.bytes.len()
+                            );
+                            let _ = self.clip_set_tx.send(ClipboardCmd::SetImagePng(done.bytes));
+                        }
+                        BulkKind::FileDrop => {
+                            let drop_dir = std::path::Path::new("/tmp/seam-drops");
+                            let _ = std::fs::create_dir_all(drop_dir);
+                            let safe_name: String = std::path::Path::new(&done.name)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("dropped-file")
+                                .chars()
+                                .map(|c| {
+                                    if c.is_ascii_control() || c == '/' || c == '\\' {
+                                        '_'
+                                    } else {
+                                        c
+                                    }
+                                })
+                                .collect();
+                            let dest = drop_dir.join(&safe_name);
+                            if let Err(e) = std::fs::write(&dest, &done.bytes) {
+                                tracing::warn!("failed writing dropped file {dest:?}: {e}");
+                            } else {
+                                tracing::info!(
+                                    "saved dropped file ({} bytes) to {} (target win=0x{:x})",
+                                    done.bytes.len(),
+                                    dest.display(),
+                                    done.win_id
+                                );
+                                // Put file URI into X11 clipboard (text/uri-list) so Ctrl+V in WeChat
+                                // or any Linux app immediately attaches/pastes the dropped file.
+                                let uri = format!("file://{}\r\n", dest.display());
+                                let _ = self.clip_set_tx.send(ClipboardCmd::SetUriList(uri));
+                                if done.win_id != 0 {
+                                    self.raise_and_focus(done.win_id);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -900,58 +1045,130 @@ impl WindowSource for X11CompositeSource {
     }
 }
 
-/// Background worker that watches X11 `CLIPBOARD` via `xclip` and applies incoming client clipboard updates
-/// without ever blocking the 30fps compositor loop.
-fn spawn_x11_clipboard_worker(display: String) -> (Receiver<String>, Sender<String>) {
-    let (out_tx, out_rx) = mpsc::channel::<String>();
-    let (in_tx, in_rx) = mpsc::channel::<String>();
+/// Background worker that watches X11 `CLIPBOARD` (both UTF-8 text and `image/png`) via `xclip`
+/// and applies incoming client clipboard updates without blocking the 30fps compositor loop.
+fn spawn_x11_clipboard_worker(display: String) -> (Receiver<ClipboardEvent>, Sender<ClipboardCmd>) {
+    let (out_tx, out_rx) = mpsc::channel::<ClipboardEvent>();
+    let (in_tx, in_rx) = mpsc::channel::<ClipboardCmd>();
 
     let _ = std::thread::Builder::new()
         .name("seam-x11-clipboard".into())
         .spawn(move || {
-            let mut last_seen = String::new();
+            let mut last_text = String::new();
+            let mut last_img_hash: u64 = 0;
             let mut last_poll = Instant::now();
             loop {
                 // Apply any inbound clipboard writes from client first.
-                let mut latest_in = None;
-                while let Ok(txt) = in_rx.try_recv() {
-                    latest_in = Some(txt);
-                }
-                if let Some(txt) = latest_in {
-                    if txt != last_seen {
-                        last_seen = txt.clone();
-                        if let Ok(mut child) = Command::new("xclip")
-                            .env("DISPLAY", &display)
-                            .args(["-i", "-selection", "clipboard"])
-                            .stdin(Stdio::piped())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .spawn()
-                        {
-                            if let Some(mut stdin) = child.stdin.take() {
-                                let _ = stdin.write_all(txt.as_bytes());
+                while let Ok(cmd) = in_rx.try_recv() {
+                    match cmd {
+                        ClipboardCmd::SetText(txt) => {
+                            if txt != last_text {
+                                last_text = txt.clone();
+                                if let Ok(mut child) = Command::new("xclip")
+                                    .env("DISPLAY", &display)
+                                    .args(["-i", "-selection", "clipboard"])
+                                    .stdin(Stdio::piped())
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .spawn()
+                                {
+                                    if let Some(mut stdin) = child.stdin.take() {
+                                        let _ = stdin.write_all(txt.as_bytes());
+                                    }
+                                    let _ = child.wait();
+                                }
                             }
-                            let _ = child.wait();
+                        }
+                        ClipboardCmd::SetImagePng(png_bytes) => {
+                            let h = fnv1a64(&png_bytes);
+                            if h != last_img_hash {
+                                last_img_hash = h;
+                                if let Ok(mut child) = Command::new("xclip")
+                                    .env("DISPLAY", &display)
+                                    .args(["-i", "-selection", "clipboard", "-t", "image/png"])
+                                    .stdin(Stdio::piped())
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .spawn()
+                                {
+                                    if let Some(mut stdin) = child.stdin.take() {
+                                        let _ = stdin.write_all(&png_bytes);
+                                    }
+                                    let _ = child.wait();
+                                }
+                            }
+                        }
+                        ClipboardCmd::SetUriList(uri_list) => {
+                            if let Ok(mut child) = Command::new("xclip")
+                                .env("DISPLAY", &display)
+                                .args(["-i", "-selection", "clipboard", "-t", "text/uri-list"])
+                                .stdin(Stdio::piped())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .spawn()
+                            {
+                                if let Some(mut stdin) = child.stdin.take() {
+                                    let _ = stdin.write_all(uri_list.as_bytes());
+                                }
+                                let _ = child.wait();
+                            }
                         }
                     }
                 }
 
-                // Poll X11 CLIPBOARD every 400ms.
-                if last_poll.elapsed() >= Duration::from_millis(400) {
+                // Poll X11 CLIPBOARD TARGETS every 450ms to distinguish image/png vs UTF-8 text.
+                if last_poll.elapsed() >= Duration::from_millis(450) {
                     last_poll = Instant::now();
-                    if let Ok(out) = Command::new("xclip")
+                    let targets = Command::new("xclip")
                         .env("DISPLAY", &display)
-                        .args(["-o", "-selection", "clipboard"])
+                        .args(["-o", "-selection", "clipboard", "-t", "TARGETS"])
                         .stdin(Stdio::null())
                         .stderr(Stdio::null())
                         .output()
-                    {
-                        if out.status.success() {
-                            if let Ok(txt) = String::from_utf8(out.stdout) {
-                                if !txt.is_empty() && txt != last_seen {
-                                    last_seen = txt.clone();
-                                    if out_tx.send(txt).is_err() {
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                        .unwrap_or_default();
+
+                    let has_png = targets.lines().any(|l| l.trim() == "image/png");
+                    let has_text = targets.lines().any(|l| {
+                        let t = l.trim();
+                        t == "UTF8_STRING" || t == "text/plain;charset=utf-8" || t == "STRING"
+                    });
+
+                    if has_png {
+                        if let Ok(out) = Command::new("xclip")
+                            .env("DISPLAY", &display)
+                            .args(["-o", "-selection", "clipboard", "-t", "image/png"])
+                            .stdin(Stdio::null())
+                            .stderr(Stdio::null())
+                            .output()
+                        {
+                            if out.status.success() && !out.stdout.is_empty() {
+                                let h = fnv1a64(&out.stdout);
+                                if h != last_img_hash {
+                                    last_img_hash = h;
+                                    if out_tx.send(ClipboardEvent::ImagePng(out.stdout)).is_err() {
                                         break;
+                                    }
+                                }
+                            }
+                        }
+                    } else if has_text {
+                        if let Ok(out) = Command::new("xclip")
+                            .env("DISPLAY", &display)
+                            .args(["-o", "-selection", "clipboard"])
+                            .stdin(Stdio::null())
+                            .stderr(Stdio::null())
+                            .output()
+                        {
+                            if out.status.success() {
+                                if let Ok(txt) = String::from_utf8(out.stdout) {
+                                    if !txt.is_empty() && txt != last_text {
+                                        last_text = txt.clone();
+                                        if out_tx.send(ClipboardEvent::Text(txt)).is_err() {
+                                            break;
+                                        }
                                     }
                                 }
                             }

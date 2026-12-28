@@ -7,6 +7,17 @@ pub const DC_INPUT: &str = "dc-input";
 pub const DC_POINTER: &str = "dc-pointer";
 pub const DC_BULK: &str = "dc-bulk";
 
+/// Chunk payload size for `BulkChunk` transfers over `dc-bulk` (well below SCTP MTU/limits).
+pub const BULK_CHUNK_SIZE: usize = 16 * 1024;
+/// Safety ceiling for a single bulk transfer (32 MiB).
+pub const MAX_BULK_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BulkKind {
+    ClipboardImagePng,
+    FileDrop,
+}
+
 /// Fixed 16-byte UUID for Seam H.264 SEI User Data Unregistered (payloadType = 5).
 /// Carries the exact `layout_epoch: u32` inside each encoded video Access Unit.
 pub const SEAM_EPOCH_SEI_UUID: [u8; 16] = [
@@ -137,6 +148,19 @@ pub enum S2C {
     ClipboardUpdate {
         text: String,
     },
+    BulkChunk {
+        transfer_id: u32,
+        kind: BulkKind,
+        name: String,
+        total_len: u32,
+        offset: u32,
+        data: Vec<u8>,
+    },
+    DesktopNotification {
+        app_name: String,
+        summary: String,
+        body: String,
+    },
     Pong {
         seq: u64,
     },
@@ -198,6 +222,15 @@ pub enum C2S {
     },
     ClipboardUpdate {
         text: String,
+    },
+    BulkChunk {
+        transfer_id: u32,
+        kind: BulkKind,
+        win_id: u32,
+        name: String,
+        total_len: u32,
+        offset: u32,
+        data: Vec<u8>,
     },
     Ping {
         seq: u64,
@@ -349,6 +382,142 @@ fn unescape_rbsp(ebsp: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Fast non-cryptographic 64-bit FNV-1a hash used to deduplicate clipboard images.
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+pub fn split_bulk_s2c(transfer_id: u32, kind: BulkKind, name: &str, bytes: &[u8]) -> Vec<S2C> {
+    if bytes.is_empty() || bytes.len() > MAX_BULK_BYTES {
+        return Vec::new();
+    }
+    let total_len = bytes.len() as u32;
+    let mut out = Vec::with_capacity((bytes.len() + BULK_CHUNK_SIZE - 1) / BULK_CHUNK_SIZE);
+    for (idx, chunk) in bytes.chunks(BULK_CHUNK_SIZE).enumerate() {
+        out.push(S2C::BulkChunk {
+            transfer_id,
+            kind,
+            name: if idx == 0 {
+                name.to_string()
+            } else {
+                String::new()
+            },
+            total_len,
+            offset: (idx * BULK_CHUNK_SIZE) as u32,
+            data: chunk.to_vec(),
+        });
+    }
+    out
+}
+
+pub fn split_bulk_c2s(
+    transfer_id: u32,
+    kind: BulkKind,
+    win_id: u32,
+    name: &str,
+    bytes: &[u8],
+) -> Vec<C2S> {
+    if bytes.is_empty() || bytes.len() > MAX_BULK_BYTES {
+        return Vec::new();
+    }
+    let total_len = bytes.len() as u32;
+    let mut out = Vec::with_capacity((bytes.len() + BULK_CHUNK_SIZE - 1) / BULK_CHUNK_SIZE);
+    for (idx, chunk) in bytes.chunks(BULK_CHUNK_SIZE).enumerate() {
+        out.push(C2S::BulkChunk {
+            transfer_id,
+            kind,
+            win_id,
+            name: if idx == 0 {
+                name.to_string()
+            } else {
+                String::new()
+            },
+            total_len,
+            offset: (idx * BULK_CHUNK_SIZE) as u32,
+            data: chunk.to_vec(),
+        });
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedBulk {
+    pub kind: BulkKind,
+    pub win_id: u32,
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
+struct InFlightBulk {
+    kind: BulkKind,
+    win_id: u32,
+    name: String,
+    total_len: usize,
+    buf: Vec<u8>,
+    received: usize,
+}
+
+#[derive(Default)]
+pub struct BulkAssembler {
+    in_flight: std::collections::HashMap<u32, InFlightBulk>,
+}
+
+impl BulkAssembler {
+    pub fn push(
+        &mut self,
+        transfer_id: u32,
+        kind: BulkKind,
+        win_id: u32,
+        name: String,
+        total_len: u32,
+        offset: u32,
+        data: &[u8],
+    ) -> Option<CompletedBulk> {
+        let total = total_len as usize;
+        let off = offset as usize;
+        if total == 0 || total > MAX_BULK_BYTES || off.checked_add(data.len())? > total {
+            return None;
+        }
+        // Keep bounded memory if stale transfers accumulate.
+        if self.in_flight.len() >= 16 && !self.in_flight.contains_key(&transfer_id) {
+            self.in_flight.clear();
+        }
+        let entry = self.in_flight.entry(transfer_id).or_insert_with(|| InFlightBulk {
+            kind,
+            win_id,
+            name: name.clone(),
+            total_len: total,
+            buf: vec![0u8; total],
+            received: 0,
+        });
+        if entry.total_len != total || entry.kind != kind {
+            self.in_flight.remove(&transfer_id);
+            return None;
+        }
+        if entry.name.is_empty() && !name.is_empty() {
+            entry.name = name;
+        }
+        entry.buf[off..off + data.len()].copy_from_slice(data);
+        entry.received = entry.received.saturating_add(data.len());
+        if entry.received >= entry.total_len {
+            let done = self.in_flight.remove(&transfer_id)?;
+            Some(CompletedBulk {
+                kind: done.kind,
+                win_id: done.win_id,
+                name: done.name,
+                bytes: done.buf,
+            })
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,5 +557,35 @@ mod tests {
             au.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84]); // fake IDR
             assert_eq!(extract_epoch_from_annexb(&au), Some(epoch));
         }
+    }
+
+    #[test]
+    fn bulk_chunk_split_and_reassemble() {
+        let payload: Vec<u8> = (0..(BULK_CHUNK_SIZE * 2 + 137))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let chunks = split_bulk_c2s(9, BulkKind::FileDrop, 0x42, "photo.png", &payload);
+        assert_eq!(chunks.len(), 3);
+        let mut asm = BulkAssembler::default();
+        let mut done = None;
+        for ch in chunks {
+            if let C2S::BulkChunk {
+                transfer_id,
+                kind,
+                win_id,
+                name,
+                total_len,
+                offset,
+                data,
+            } = ch
+            {
+                done = asm.push(transfer_id, kind, win_id, name, total_len, offset, &data);
+            }
+        }
+        let done = done.expect("completed bulk");
+        assert_eq!(done.kind, BulkKind::FileDrop);
+        assert_eq!(done.win_id, 0x42);
+        assert_eq!(done.name, "photo.png");
+        assert_eq!(done.bytes, payload);
     }
 }

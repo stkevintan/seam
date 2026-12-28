@@ -11,6 +11,7 @@ use str0m::media::{MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Event, IceConnectionState, Input, Output, Rtc};
 
+use crate::audio::spawn_pulse_pcmu_capture;
 use crate::encoder::create_encoder;
 use crate::scene::DemoScene;
 use crate::source::WindowSource;
@@ -47,7 +48,10 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
             }
         }
     };
+    let audio_rx = spawn_pulse_pcmu_capture();
+    let mut audio_pts: u64 = 0;
     let mut video_mid: Option<Mid> = None;
+    let mut audio_mid: Option<Mid> = None;
     let mut ctrl_ch: Option<ChannelId> = None;
     let mut input_ch: Option<ChannelId> = None;
     let mut pointer_ch: Option<ChannelId> = None;
@@ -63,13 +67,30 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
     loop {
         let now = Instant::now();
 
+        // Drain any captured PulseAudio PCMU frames (20ms / 160 samples @ 8kHz).
+        if let (Some(mid), Some(rx)) = (audio_mid, audio_rx.as_ref()) {
+            while let Ok(pkt) = rx.try_recv() {
+                if let Some(writer) = rtc.writer(mid) {
+                    let pt = writer
+                        .payload_params()
+                        .find(|p| p.spec().codec == str0m::format::Codec::PCMU)
+                        .map(|p| p.pt());
+                    if let Some(pt) = pt {
+                        let time = MediaTime::new(audio_pts, str0m::media::Frequency::EIGHT_KHZ);
+                        audio_pts = audio_pts.saturating_add(pkt.len() as u64);
+                        let _ = writer.write(pt, now, time, pkt);
+                    }
+                }
+            }
+        }
+
         // Produce next video frame if media & ctrl channel are ready.
         if sent_initial && now >= next_frame_at {
             next_frame_at = now + frame_interval;
             let (events, snap) = source.step_frame();
             for ev in events {
                 let target = match &ev {
-                    S2C::ClipboardUpdate { .. } => bulk_ch.or(ctrl_ch),
+                    S2C::ClipboardUpdate { .. } | S2C::BulkChunk { .. } => bulk_ch.or(ctrl_ch),
                     _ => ctrl_ch,
                 };
                 if let Some(cid) = target {
@@ -129,6 +150,10 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
                         tracing::info!("video media added: {:?}", m.mid);
                         video_mid = Some(m.mid);
                     }
+                    Event::MediaAdded(m) if m.kind == MediaKind::Audio => {
+                        tracing::info!("audio media added: {:?}", m.mid);
+                        audio_mid = Some(m.mid);
+                    }
                     Event::KeyframeRequest(_) => {
                         encoder.force_keyframe();
                     }
@@ -145,7 +170,7 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
                                             session_id: 1,
                                             video_codec: VideoCodec::H264,
                                             chroma: ChromaFormat::Yuv420,
-                                            supports_audio: false,
+                                            supports_audio: audio_rx.is_some(),
                                         },
                                     );
                                     for m in source.initial_messages() {

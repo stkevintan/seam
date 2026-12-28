@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod encoder;
 pub mod scene;
 pub mod session;

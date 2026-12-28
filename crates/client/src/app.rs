@@ -1,8 +1,12 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use seam_proto::{AtlasSlot, C2S, S2C, WindowKind, WindowMeta};
+use seam_proto::{
+    fnv1a64, split_bulk_c2s, AtlasSlot, BulkAssembler, BulkKind, C2S, MAX_BULK_BYTES, S2C,
+    WindowKind, WindowMeta,
+};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
@@ -32,7 +36,10 @@ struct SeamApp {
     latest_epoch: Option<u32>,
     clipboard: Option<arboard::Clipboard>,
     last_clipboard: String,
+    last_clipboard_img_hash: u64,
     last_clipboard_poll: Instant,
+    bulk_rx: BulkAssembler,
+    next_transfer_id: u32,
     /// Per-window deadline until which local `WindowEvent::Resized` is NOT
     /// forwarded as `C2S::WindowResize` (suppresses Windows transient WM_CREATE
     /// size spikes and server-initiated `WindowUpdate` echo loops).
@@ -58,16 +65,26 @@ impl SeamApp {
             latest_epoch: None,
             clipboard,
             last_clipboard: String::new(),
+            last_clipboard_img_hash: 0,
             last_clipboard_poll: Instant::now() - Duration::from_secs(1),
+            bulk_rx: BulkAssembler::default(),
+            next_transfer_id: 1,
             suppress_resize_until: HashMap::new(),
         }
     }
 
+    fn next_tid(&mut self) -> u32 {
+        let id = self.next_transfer_id;
+        self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
+        id
+    }
+
     fn poll_local_clipboard(&mut self) {
-        if self.last_clipboard_poll.elapsed() < Duration::from_millis(400) {
+        if self.last_clipboard_poll.elapsed() < Duration::from_millis(450) {
             return;
         }
         self.last_clipboard_poll = Instant::now();
+        let mut pending_png: Option<Vec<u8>> = None;
         if let Some(cb) = self.clipboard.as_mut() {
             if let Ok(text) = cb.get_text() {
                 if !text.is_empty() && text != self.last_clipboard {
@@ -75,6 +92,36 @@ impl SeamApp {
                     tracing::debug!("clipboard sync client->server ({} bytes)", text.len());
                     self.conn.send(C2S::ClipboardUpdate { text });
                 }
+            } else if let Ok(img) = cb.get_image() {
+                let h = fnv1a64(&img.bytes) ^ ((img.width as u64) << 32) ^ (img.height as u64);
+                if h != self.last_clipboard_img_hash && img.width > 0 && img.height > 0 {
+                    self.last_clipboard_img_hash = h;
+                    if let Some(png_bytes) =
+                        encode_rgba_to_png(img.width as u32, img.height as u32, &img.bytes)
+                    {
+                        if png_bytes.len() <= MAX_BULK_BYTES {
+                            pending_png = Some(png_bytes);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(png_bytes) = pending_png {
+            let tid = self.next_tid();
+            let chunks = split_bulk_c2s(
+                tid,
+                BulkKind::ClipboardImagePng,
+                0,
+                "clipboard.png",
+                &png_bytes,
+            );
+            tracing::info!(
+                "image clipboard sync client->server: {} bytes ({} chunks)",
+                png_bytes.len(),
+                chunks.len()
+            );
+            for c in chunks {
+                self.conn.send(c);
             }
         }
     }
@@ -176,6 +223,53 @@ impl SeamApp {
                         }
                     }
                 }
+            }
+            S2C::BulkChunk {
+                transfer_id,
+                kind,
+                name,
+                total_len,
+                offset,
+                data,
+            } => {
+                if let Some(done) = self.bulk_rx.push(
+                    transfer_id,
+                    kind,
+                    0,
+                    name,
+                    total_len,
+                    offset,
+                    &data,
+                ) {
+                    if done.kind == BulkKind::ClipboardImagePng {
+                        if let Some((w, h, rgba)) = decode_png_to_rgba(&done.bytes) {
+                            let h_val = fnv1a64(&rgba) ^ ((w as u64) << 32) ^ (h as u64);
+                            self.last_clipboard_img_hash = h_val;
+                            if let Some(cb) = self.clipboard.as_mut() {
+                                let img = arboard::ImageData {
+                                    width: w,
+                                    height: h,
+                                    bytes: Cow::Owned(rgba),
+                                };
+                                if let Err(e) = cb.set_image(img) {
+                                    tracing::warn!("set local image clipboard failed: {e}");
+                                } else {
+                                    tracing::info!(
+                                        "image clipboard sync server->client applied ({w}x{h})"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            S2C::DesktopNotification {
+                app_name,
+                summary,
+                body,
+            } => {
+                tracing::info!("desktop notification [{app_name}] {summary}: {body}");
+                show_desktop_notification(&app_name, &summary, &body);
             }
             _ => {}
         }
@@ -389,6 +483,35 @@ impl ApplicationHandler for SeamApp {
                 }
                 _ => {}
             },
+            WindowEvent::DroppedFile(path) => {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    if !bytes.is_empty() && bytes.len() <= MAX_BULK_BYTES {
+                        let name = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("dropped-file")
+                            .to_string();
+                        let tid = self.next_tid();
+                        let chunks = split_bulk_c2s(
+                            tid,
+                            BulkKind::FileDrop,
+                            remote_id,
+                            &name,
+                            &bytes,
+                        );
+                        tracing::info!(
+                            "file drop client->server: {} ({} bytes, {} chunks) -> win=0x{:x}",
+                            name,
+                            bytes.len(),
+                            chunks.len(),
+                            remote_id
+                        );
+                        for c in chunks {
+                            self.conn.send(c);
+                        }
+                    }
+                }
+            }
             WindowEvent::RedrawRequested => {
                 if let Some(layout) = self.find_layout(self.latest_epoch).cloned() {
                     if let Some(slot) = layout.slots.iter().find(|s| s.win_id == remote_id) {
@@ -408,4 +531,99 @@ pub fn run_gui(conn: ClientConnection, force_software: bool) -> Result<(), Strin
     event_loop
         .run_app(&mut app)
         .map_err(|e| format!("event loop failed: {e}"))
+}
+
+fn encode_rgba_to_png(w: u32, h: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().ok()?;
+        writer.write_image_data(rgba).ok()?;
+    }
+    Some(out)
+}
+
+fn decode_png_to_rgba(png_bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    let mut dec = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    let mut reader = dec.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let raw = &buf[..info.buffer_size()];
+    let w = info.width as usize;
+    let h = info.height as usize;
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => raw.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity(w * h * 4);
+            for chunk in raw.chunks_exact(3) {
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity(w * h * 4);
+            for chunk in raw.chunks_exact(2) {
+                out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity(w * h * 4);
+            for &g in raw {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        _ => return None,
+    };
+    Some((w, h, rgba))
+}
+
+fn show_desktop_notification(app_name: &str, summary: &str, body: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        let title = if app_name.is_empty() {
+            summary.to_string()
+        } else {
+            format!("{app_name} · {summary}")
+        };
+        let esc = |s: &str| s.replace('\'', "''").replace(['\r', '\n'], " ");
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             $n = New-Object System.Windows.Forms.NotifyIcon; \
+             $n.Icon = [System.Drawing.SystemIcons]::Information; \
+             $n.Visible = $true; \
+             $n.ShowBalloonTip(5000, '{}', '{}', [System.Windows.Forms.ToolTipIcon]::Info); \
+             Start-Sleep -Seconds 6; $n.Dispose()",
+            esc(&title),
+            esc(body)
+        );
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let title = if app_name.is_empty() {
+            summary.to_string()
+        } else {
+            format!("{app_name}: {summary}")
+        };
+        let _ = std::process::Command::new("notify-send")
+            .args([&title, body])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (app_name, summary, body);
+    }
 }

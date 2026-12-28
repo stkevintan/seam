@@ -11,10 +11,11 @@ use seam_proto::{
 };
 use str0m::change::SdpAnswer;
 use str0m::channel::{ChannelConfig, ChannelId, Reliability};
-use str0m::media::{Direction, MediaKind};
+use str0m::media::{Direction, MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, RtcConfig};
 
+use crate::audio::AudioPlayer;
 use crate::decoder::{DecodedFrame, OpenH264Decoder, VideoDecoder};
 
 #[derive(Debug)]
@@ -51,6 +52,7 @@ impl ClientConnection {
 
         let mut api = rtc.sdp_api();
         let _video_mid = api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        let audio_mid = api.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
         let ctrl_id = api.add_channel(DC_CTRL.into());
         let input_id = api.add_channel(DC_INPUT.into());
         let pointer_id = api.add_channel_with_config(ChannelConfig {
@@ -79,6 +81,7 @@ impl ClientConnection {
                 run_client_loop(
                     rtc,
                     socket,
+                    audio_mid,
                     ctrl_id,
                     input_id,
                     pointer_id,
@@ -120,6 +123,7 @@ impl Drop for ClientConnection {
 fn run_client_loop(
     mut rtc: str0m::Rtc,
     socket: UdpSocket,
+    audio_mid: Mid,
     ctrl_id: ChannelId,
     input_id: ChannelId,
     pointer_id: ChannelId,
@@ -135,6 +139,7 @@ fn run_client_loop(
             return;
         }
     };
+    let mut audio_player = AudioPlayer::try_new();
     let local_addr = socket.local_addr().unwrap();
     let mut buf = vec![0u8; 65536];
     let mut open_channels = 0u8;
@@ -145,7 +150,7 @@ fn run_client_loop(
             let target = match &cmd {
                 C2S::PointerMove { .. } => pointer_id,
                 C2S::Ping { .. } | C2S::ClientHello { .. } => ctrl_id,
-                C2S::ClipboardUpdate { .. } => bulk_id,
+                C2S::ClipboardUpdate { .. } | C2S::BulkChunk { .. } => bulk_id,
                 _ => input_id,
             };
             if let Ok(bytes) = encode_c2s(&cmd) {
@@ -180,13 +185,17 @@ fn run_client_loop(
                         }
                     }
                     Event::MediaData(data) => {
-                        let epoch = extract_epoch_from_annexb(&data.data);
-                        match decoder.decode_annexb(&data.data) {
-                            Ok(Some(frame)) => {
-                                let _ = ev_tx.send(ClientEvent::VideoFrame { epoch, frame });
+                        if data.mid == audio_mid {
+                            audio_player.push_pcmu(&data.data);
+                        } else {
+                            let epoch = extract_epoch_from_annexb(&data.data);
+                            match decoder.decode_annexb(&data.data) {
+                                Ok(Some(frame)) => {
+                                    let _ = ev_tx.send(ClientEvent::VideoFrame { epoch, frame });
+                                }
+                                Ok(None) => {}
+                                Err(e) => tracing::debug!("decode error: {e}"),
                             }
-                            Ok(None) => {}
-                            Err(e) => tracing::debug!("decode error: {e}"),
                         }
                     }
                     _ => {}
