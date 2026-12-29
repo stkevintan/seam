@@ -46,7 +46,7 @@ fn main() {
 
     let local_ip = local_ip.unwrap_or_else(|| detect_outbound_ip(server));
     tracing::info!(
-        "seam-client {} (m3-v1) connecting to seam-server at {server} from local IP {local_ip} ...",
+        "seam-client {} (m3-v2) connecting to seam-server at {server} from local IP {local_ip} ...",
         env!("CARGO_PKG_VERSION")
     );
     let conn = ClientConnection::connect(server, local_ip, auth_token.as_deref())

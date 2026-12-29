@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::net::UdpSocket;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use seam_atlas::{AtlasSnapshot, SlackShelfAtlas};
@@ -71,6 +73,16 @@ struct TrackedWindow {
     last_capture: Instant,
 }
 
+#[derive(Clone)]
+struct TrayItem {
+    id: String,
+    title: String,
+    tooltip: String,
+    icon_w: u16,
+    icon_h: u16,
+    icon_rgba: Vec<u8>,
+}
+
 /// Real Linux rootless multi-window source backed by X11 Composite + XDamage + XTest.
 /// Works seamlessly with Xvfb, Xwayland, or Xorg inside unprivileged containers.
 pub struct X11CompositeSource {
@@ -89,7 +101,11 @@ pub struct X11CompositeSource {
     focused_window: Option<u32>,
     clip_rx: Receiver<ClipboardEvent>,
     clip_set_tx: Sender<ClipboardCmd>,
+    ime_restore_gen: Arc<AtomicU64>,
+    ime_saved_clip: Arc<Mutex<Option<String>>>,
     notify_sock: Option<UdpSocket>,
+    tray_sock: Option<UdpSocket>,
+    tray_items: HashMap<String, TrayItem>,
     bulk_rx: BulkAssembler,
     next_transfer_id: u32,
     last_epoch: u32,
@@ -103,6 +119,7 @@ enum ClipboardEvent {
 
 enum ClipboardCmd {
     SetText(String),
+    SuppressText(String),
     SetImagePng(Vec<u8>),
     SetUriList(String),
 }
@@ -171,6 +188,15 @@ impl X11CompositeSource {
                 Ok(s)
             })
             .ok();
+        let tray_sock = UdpSocket::bind("127.0.0.1:58190")
+            .and_then(|s| {
+                s.set_nonblocking(true)?;
+                Ok(s)
+            })
+            .ok();
+        if let Some(ref s) = tray_sock {
+            let _ = s.send_to(b"sync", "127.0.0.1:58191");
+        }
 
         let mut src = Self {
             conn,
@@ -188,7 +214,11 @@ impl X11CompositeSource {
             focused_window: None,
             clip_rx,
             clip_set_tx,
+            ime_restore_gen: Arc::new(AtomicU64::new(0)),
+            ime_saved_clip: Arc::new(Mutex::new(None)),
             notify_sock,
+            tray_sock,
+            tray_items: HashMap::new(),
             bulk_rx: BulkAssembler::default(),
             next_transfer_id: 1,
             last_epoch: 0,
@@ -707,6 +737,19 @@ impl WindowSource for X11CompositeSource {
             atlas_h: snap.atlas_h,
             slots: snap.slots,
         });
+        for item in self.tray_items.values() {
+            msgs.push(S2C::TrayUpdate {
+                id: item.id.clone(),
+                title: item.title.clone(),
+                tooltip: item.tooltip.clone(),
+                icon_w: item.icon_w,
+                icon_h: item.icon_h,
+                icon_rgba: item.icon_rgba.clone(),
+            });
+        }
+        if let Some(ref s) = self.tray_sock {
+            let _ = s.send_to(b"sync", "127.0.0.1:58191");
+        }
         msgs
     }
 
@@ -867,6 +910,40 @@ impl WindowSource for X11CompositeSource {
                             body,
                         });
                     }
+                }
+            }
+        }
+        if let Some(ref sock) = self.tray_sock {
+            let mut tbuf = vec![0u8; 65536];
+            while let Ok(n) = sock.recv(&mut tbuf) {
+                if let Some(ev) = parse_tray_datagram(&tbuf[..n]) {
+                    match &ev {
+                        S2C::TrayUpdate {
+                            id,
+                            title,
+                            tooltip,
+                            icon_w,
+                            icon_h,
+                            icon_rgba,
+                        } => {
+                            self.tray_items.insert(
+                                id.clone(),
+                                TrayItem {
+                                    id: id.clone(),
+                                    title: title.clone(),
+                                    tooltip: tooltip.clone(),
+                                    icon_w: *icon_w,
+                                    icon_h: *icon_h,
+                                    icon_rgba: icon_rgba.clone(),
+                                },
+                            );
+                        }
+                        S2C::TrayRemove { id } => {
+                            self.tray_items.remove(id);
+                        }
+                        _ => {}
+                    }
+                    events.push(ev);
                 }
             }
         }
@@ -1037,7 +1114,36 @@ impl WindowSource for X11CompositeSource {
                     tracing::info!("C2S::ImeCommit win=0x{:x} len={} bytes", win_id, text.len());
                     self.raise_and_focus(win_id);
                     let _ = self.conn.flush();
-                    let _ = self.clip_set_tx.send(ClipboardCmd::SetText(text.clone()));
+
+                    // Snapshot existing clipboard text once per typing burst so IME paste
+                    // doesn't clobber what the user had copied.
+                    let restore_gen = self.ime_restore_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    {
+                        let mut saved = self.ime_saved_clip.lock().unwrap();
+                        if saved.is_none() {
+                            if let Ok(out) = Command::new("xclip")
+                                .env("DISPLAY", &self.display_name)
+                                .env("LC_ALL", "C.UTF-8")
+                                .args(["-selection", "clipboard", "-out"])
+                                .stdin(Stdio::null())
+                                .stderr(Stdio::null())
+                                .output()
+                            {
+                                if out.status.success()
+                                    && !out.stdout.is_empty()
+                                    && out.stdout.len() <= 256 * 1024
+                                {
+                                    if let Ok(prev) = String::from_utf8(out.stdout) {
+                                        if prev != text {
+                                            *saved = Some(prev);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let _ = self.clip_set_tx.send(ClipboardCmd::SuppressText(text.clone()));
                     let mut pasted = false;
                     if let Ok(mut child) = Command::new("xclip")
                         .env("DISPLAY", &self.display_name)
@@ -1074,7 +1180,39 @@ impl WindowSource for X11CompositeSource {
                             pasted = true;
                         }
                     }
-                    if !pasted {
+                    if pasted {
+                        let gen_ref = self.ime_restore_gen.clone();
+                        let saved_ref = self.ime_saved_clip.clone();
+                        let clip_tx = self.clip_set_tx.clone();
+                        let disp = self.display_name.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(180));
+                            if gen_ref.load(Ordering::SeqCst) != restore_gen {
+                                return;
+                            }
+                            let prev = saved_ref.lock().unwrap().take();
+                            if let Some(prev_text) = prev {
+                                let _ = clip_tx.send(ClipboardCmd::SuppressText(prev_text.clone()));
+                                if let Ok(mut child) = Command::new("xclip")
+                                    .env("DISPLAY", &disp)
+                                    .env("LC_ALL", "C.UTF-8")
+                                    .args(["-selection", "clipboard", "-in"])
+                                    .stdin(Stdio::piped())
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .spawn()
+                                {
+                                    if let Some(mut stdin) = child.stdin.take() {
+                                        let _ = std::io::Write::write_all(
+                                            &mut stdin,
+                                            prev_text.as_bytes(),
+                                        );
+                                    }
+                                    let _ = child.wait();
+                                }
+                            }
+                        });
+                    } else {
                         let disp = self.display_name.clone();
                         let _ = Command::new("xdotool")
                             .env("DISPLAY", disp)
@@ -1085,6 +1223,20 @@ impl WindowSource for X11CompositeSource {
                             .stderr(Stdio::null())
                             .spawn();
                     }
+                }
+            }
+            C2S::TrayActivate { id, x, y } => {
+                tracing::info!("C2S::TrayActivate id={id} ({x},{y})");
+                if let Some(ref sock) = self.tray_sock {
+                    let msg = format!("activate\t{id}\t{x}\t{y}");
+                    let _ = sock.send_to(msg.as_bytes(), "127.0.0.1:58191");
+                }
+                if let Some((&win_id, _)) = self
+                    .windows
+                    .iter()
+                    .find(|(_, tw)| !tw.override_redirect && tw.meta.kind == WindowKind::Toplevel)
+                {
+                    self.raise_and_focus(win_id);
                 }
             }
             C2S::ClipboardUpdate { text } => {
@@ -1161,6 +1313,51 @@ impl WindowSource for X11CompositeSource {
     }
 }
 
+/// Parse compact binary UDP datagrams from `seam-tray-bridge.py`:
+/// - Type 1 (upsert): [1][id_len:u16be][title_len:u16be][tooltip_len:u16be][w:u16be][h:u16be][id][title][tooltip][rgba]
+/// - Type 2 (remove): [2][id_len:u16be][id]
+fn parse_tray_datagram(buf: &[u8]) -> Option<S2C> {
+    let tag = *buf.first()?;
+    match tag {
+        1 => {
+            if buf.len() < 11 {
+                return None;
+            }
+            let id_len = u16::from_be_bytes([buf[1], buf[2]]) as usize;
+            let title_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+            let tooltip_len = u16::from_be_bytes([buf[5], buf[6]]) as usize;
+            let icon_w = u16::from_be_bytes([buf[7], buf[8]]);
+            let icon_h = u16::from_be_bytes([buf[9], buf[10]]);
+            let mut off = 11usize;
+            let id = std::str::from_utf8(buf.get(off..off + id_len)?).ok()?.to_string();
+            off += id_len;
+            let title = std::str::from_utf8(buf.get(off..off + title_len)?).ok()?.to_string();
+            off += title_len;
+            let tooltip = std::str::from_utf8(buf.get(off..off + tooltip_len)?).ok()?.to_string();
+            off += tooltip_len;
+            let expected_rgba = icon_w as usize * icon_h as usize * 4;
+            let icon_rgba = buf.get(off..off + expected_rgba)?.to_vec();
+            Some(S2C::TrayUpdate {
+                id,
+                title,
+                tooltip,
+                icon_w,
+                icon_h,
+                icon_rgba,
+            })
+        }
+        2 => {
+            if buf.len() < 3 {
+                return None;
+            }
+            let id_len = u16::from_be_bytes([buf[1], buf[2]]) as usize;
+            let id = std::str::from_utf8(buf.get(3..3 + id_len)?).ok()?.to_string();
+            Some(S2C::TrayRemove { id })
+        }
+        _ => None,
+    }
+}
+
 /// Background worker that watches X11 `CLIPBOARD` (both UTF-8 text and `image/png`) via `xclip`
 /// and applies incoming client clipboard updates without blocking the 30fps compositor loop.
 fn spawn_x11_clipboard_worker(display: String) -> (Receiver<ClipboardEvent>, Sender<ClipboardCmd>) {
@@ -1177,6 +1374,9 @@ fn spawn_x11_clipboard_worker(display: String) -> (Receiver<ClipboardEvent>, Sen
                 // Apply any inbound clipboard writes from client first.
                 while let Ok(cmd) = in_rx.try_recv() {
                     match cmd {
+                        ClipboardCmd::SuppressText(txt) => {
+                            last_text = txt;
+                        }
                         ClipboardCmd::SetText(txt) => {
                             if txt != last_text {
                                 last_text = txt.clone();

@@ -66,12 +66,18 @@ struct SeamApp {
     last_resize_flush: Instant,
     /// Latest local logical cursor position per window, re-sent reliably before clicks/scrolls.
     last_cursor: HashMap<u32, (f32, f32)>,
+    /// Last left-click logical position per window so the OS IME candidate box stays anchored.
+    last_click_pos: HashMap<u32, (f32, f32)>,
     /// True while the OS IME has an active preedit composition string (suppresses raw pinyin KeyEvents).
     ime_composing: bool,
     /// Physical keys suppressed on press by the OS IME so their matching release is also suppressed.
     suppressed_keys: HashSet<KeyCode>,
     /// Current OS modifier state (so Ctrl/Alt/Super shortcuts are never suppressed as IME keys).
     modifiers: ModifiersState,
+    #[cfg(windows)]
+    tray_icons: HashMap<String, tray_icon::TrayIcon>,
+    #[cfg(windows)]
+    tray_id_by_icon_id: HashMap<tray_icon::TrayIconId, String>,
 }
 
 impl SeamApp {
@@ -106,9 +112,14 @@ impl SeamApp {
             pending_resize: HashMap::new(),
             last_resize_flush: Instant::now() - Duration::from_secs(1),
             last_cursor: HashMap::new(),
+            last_click_pos: HashMap::new(),
             ime_composing: false,
             suppressed_keys: HashSet::new(),
             modifiers: ModifiersState::empty(),
+            #[cfg(windows)]
+            tray_icons: HashMap::new(),
+            #[cfg(windows)]
+            tray_id_by_icon_id: HashMap::new(),
         }
     }
 
@@ -328,6 +339,19 @@ impl SeamApp {
                 tracing::info!("desktop notification [{app_name}] {summary}: {body}");
                 show_desktop_notification(&app_name, &summary, &body);
             }
+            S2C::TrayUpdate {
+                id,
+                title,
+                tooltip,
+                icon_w,
+                icon_h,
+                icon_rgba,
+            } => {
+                self.upsert_tray_icon(id, title, tooltip, icon_w, icon_h, icon_rgba);
+            }
+            S2C::TrayRemove { id } => {
+                self.remove_tray_icon(&id);
+            }
             _ => {}
         }
     }
@@ -441,6 +465,11 @@ impl SeamApp {
                     self.active_layout = None;
                     self.suppressed_keys.clear();
                     self.ime_composing = false;
+                    #[cfg(windows)]
+                    {
+                        self.tray_icons.clear();
+                        self.tray_id_by_icon_id.clear();
+                    }
                     self.disconnected = true;
                     self.reconnect_attempt = 1;
                     self.reconnect_at = Some(Instant::now() + Duration::from_secs(1));
@@ -449,6 +478,8 @@ impl SeamApp {
                 ClientEvent::Connected => {}
             }
         }
+
+        self.poll_tray_events();
 
         if let Some((epoch, frame)) = latest_frame {
             self.renderer.upload_frame(&frame);
@@ -471,6 +502,108 @@ impl SeamApp {
             }
         }
     }
+
+    fn sync_ime_cursor_area(&self, remote_id: u32) {
+        if let Some(win) = self.windows_by_remote.get(&remote_id) {
+            if let Some(&(x, y)) = self.last_click_pos.get(&remote_id) {
+                win.set_ime_cursor_area(
+                    LogicalPosition::new(x as f64, y as f64),
+                    LogicalSize::new(1.0, 24.0),
+                );
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn upsert_tray_icon(
+        &mut self,
+        id: String,
+        title: String,
+        tooltip: String,
+        icon_w: u16,
+        icon_h: u16,
+        icon_rgba: Vec<u8>,
+    ) {
+        let tip = if !tooltip.is_empty() { tooltip } else { title };
+        let Ok(icon) = tray_icon::Icon::from_rgba(icon_rgba, icon_w as u32, icon_h as u32) else {
+            return;
+        };
+        if let Some(existing) = self.tray_icons.get(&id) {
+            let _ = existing.set_icon(Some(icon));
+            let _ = existing.set_tooltip(Some(tip));
+            return;
+        }
+        match tray_icon::TrayIconBuilder::new()
+            .with_icon(icon)
+            .with_tooltip(tip)
+            .build()
+        {
+            Ok(tray) => {
+                tracing::info!("Windows system tray icon created for remote SNI '{id}'");
+                self.tray_id_by_icon_id.insert(tray.id().clone(), id.clone());
+                self.tray_icons.insert(id, tray);
+            }
+            Err(e) => tracing::warn!("create Windows tray icon failed: {e}"),
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn upsert_tray_icon(
+        &mut self,
+        _id: String,
+        _title: String,
+        _tooltip: String,
+        _icon_w: u16,
+        _icon_h: u16,
+        _icon_rgba: Vec<u8>,
+    ) {
+    }
+
+    #[cfg(windows)]
+    fn remove_tray_icon(&mut self, id: &str) {
+        if let Some(tray) = self.tray_icons.remove(id) {
+            self.tray_id_by_icon_id.remove(tray.id());
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn remove_tray_icon(&mut self, _id: &str) {}
+
+    #[cfg(windows)]
+    fn poll_tray_events(&mut self) {
+        while let Ok(ev) = tray_icon::TrayIconEvent::receiver().try_recv() {
+            if let tray_icon::TrayIconEvent::Click {
+                id,
+                button: tray_icon::MouseButton::Left,
+                button_state: tray_icon::MouseButtonState::Up,
+                ..
+            } = ev
+            {
+                if let Some(remote_tray_id) = self.tray_id_by_icon_id.get(&id).cloned() {
+                    tracing::info!("tray left-click -> C2S::TrayActivate '{remote_tray_id}'");
+                    self.conn.send_reliable(C2S::TrayActivate {
+                        id: remote_tray_id,
+                        x: 0,
+                        y: 0,
+                    });
+                    // Also unminimize & focus the main local window immediately.
+                    if let Some((&win_id, _)) = self
+                        .meta_by_remote
+                        .iter()
+                        .find(|(_, m)| m.kind == WindowKind::Toplevel)
+                    {
+                        if let Some(win) = self.windows_by_remote.get(&win_id) {
+                            win.set_minimized(false);
+                            win.focus_window();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn poll_tray_events(&mut self) {}
 
     fn flush_pending_resizes(&mut self) {
         if self.pending_resize.is_empty()
@@ -586,12 +719,8 @@ impl ApplicationHandler for SeamApp {
                         y,
                     });
                     if button == MouseButton::Left && state == ElementState::Pressed {
-                        if let Some(win) = self.windows_by_remote.get(&remote_id) {
-                            win.set_ime_cursor_area(
-                                LogicalPosition::new(x as f64, y as f64),
-                                LogicalSize::new(1.0, 24.0),
-                            );
-                        }
+                        self.last_click_pos.insert(remote_id, (x, y));
+                        self.sync_ime_cursor_area(remote_id);
                     }
                 }
                 self.conn.send(C2S::PointerButton {
@@ -652,7 +781,9 @@ impl ApplicationHandler for SeamApp {
                 }
             }
             WindowEvent::Focused(focused) => {
-                if !focused {
+                if focused {
+                    self.sync_ime_cursor_area(remote_id);
+                } else {
                     self.ime_composing = false;
                     self.suppressed_keys.clear();
                     self.modifiers = ModifiersState::empty();
@@ -665,6 +796,7 @@ impl ApplicationHandler for SeamApp {
             WindowEvent::Ime(ime) => match ime {
                 Ime::Enabled => {
                     self.ime_composing = true;
+                    self.sync_ime_cursor_area(remote_id);
                 }
                 Ime::Commit(text) => {
                     self.ime_composing = false;
@@ -678,6 +810,9 @@ impl ApplicationHandler for SeamApp {
                 }
                 Ime::Preedit(text, cursor) => {
                     self.ime_composing = !text.is_empty();
+                    if self.ime_composing {
+                        self.sync_ime_cursor_area(remote_id);
+                    }
                     self.conn.send(C2S::ImePreedit {
                         win_id: remote_id,
                         text,
