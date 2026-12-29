@@ -165,7 +165,7 @@ pub fn spawn_pulse_pcmu_mic_sink() -> Option<SyncSender<Vec<u8>>> {
                     ])
                     .stdin(Stdio::piped())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::piped())
+                    .stderr(Stdio::null())
                     .spawn()
                 {
                     Ok(c) => c,

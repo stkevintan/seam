@@ -25,6 +25,7 @@ fn main() {
     let mut tls_cert: Option<PathBuf> = None;
     let mut tls_key: Option<PathBuf> = None;
     let mut tls_self_signed = false;
+    let mut tls_sans: Vec<String> = Vec::new();
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -113,6 +114,13 @@ fn main() {
                 }
             }
             "--tls-self-signed" => tls_self_signed = true,
+            "--tls-san" => {
+                if let Some(v) = args.next() {
+                    if !v.is_empty() {
+                        tls_sans.push(v);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -125,7 +133,7 @@ fn main() {
         (Some(_), None, _) | (None, Some(_), _) => {
             panic!("--tls-cert and --tls-key must be provided together");
         }
-        (None, None, true) => Some(TlsServerConfig::SelfSigned { sans: Vec::new() }),
+        (None, None, true) => Some(TlsServerConfig::SelfSigned { sans: tls_sans }),
         (None, None, false) => None,
     };
 

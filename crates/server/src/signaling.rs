@@ -125,12 +125,19 @@ pub fn serve_loop(
                     let res = match tls_cfg {
                         Some(arc) => match ServerConnection::new(arc) {
                             Ok(conn) => {
-                                let tls_stream = StreamOwned::new(conn, s);
-                                handle_http(tls_stream, peer_addr, local_addr, cfg)
+                                let mut tls_stream = StreamOwned::new(conn, s);
+                                let res =
+                                    handle_http(&mut tls_stream, peer_addr, local_addr, cfg);
+                                tls_stream.conn.send_close_notify();
+                                let _ = tls_stream.flush();
+                                res
                             }
                             Err(e) => Err(format!("TLS connection init failed: {e}")),
                         },
-                        None => handle_http(s, peer_addr, local_addr, cfg),
+                        None => {
+                            let mut plain = s;
+                            handle_http(&mut plain, peer_addr, local_addr, cfg)
+                        }
                     };
                     if let Err(e) = res {
                         tracing::warn!("signaling request error: {e}");
@@ -145,13 +152,13 @@ pub fn serve_loop(
 }
 
 fn handle_http<S: Read + Write>(
-    mut stream: S,
+    stream: &mut S,
     peer_addr: Option<SocketAddr>,
     local_addr: Option<SocketAddr>,
     config: ServerConfig,
 ) -> Result<(), String> {
     let raw_offer_sdp = {
-        let mut reader = BufReader::new(&mut stream);
+        let mut reader = BufReader::new(&mut *stream);
         let mut req_line = String::new();
         reader.read_line(&mut req_line).map_err(|e| e.to_string())?;
         if !req_line.starts_with("POST /offer") {

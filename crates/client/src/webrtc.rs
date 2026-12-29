@@ -467,7 +467,11 @@ fn http_post_offer(
         let conn = rustls::ClientConnection::new(client_config, server_name)
             .map_err(|e| format!("TLS client init failed: {e}"))?;
         let mut tls_stream = rustls::StreamOwned::new(conn, tcp);
-        let host_hdr = format!("{}:{}", tls_cfg.server_name, addr.port());
+        let host_hdr = if tls_cfg.server_name.contains(':') {
+            format!("[{}]:{}", tls_cfg.server_name, addr.port())
+        } else {
+            format!("{}:{}", tls_cfg.server_name, addr.port())
+        };
         http_post_offer_io(&mut tls_stream, &host_hdr, offer_sdp, auth_token)
     } else {
         http_post_offer_io(&mut tcp, &addr.to_string(), offer_sdp, auth_token)
@@ -495,14 +499,35 @@ fn http_post_offer_io<S: Read + Write>(
     let _ = stream.flush();
 
     let mut resp = String::new();
+    let mut saw_unexpected_eof = false;
     match stream.read_to_string(&mut resp) {
         Ok(_) => {}
-        Err(e) if e.kind() == ErrorKind::UnexpectedEof && resp.contains("\r\n\r\n") => {}
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+            saw_unexpected_eof = true;
+        }
         Err(e) => return Err(format!("read answer failed: {e}")),
     }
     let (head, body) = resp
         .split_once("\r\n\r\n")
         .ok_or_else(|| "malformed HTTP response from signaling server".to_string())?;
+    let content_len = head.lines().skip(1).find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        if k.eq_ignore_ascii_case("content-length") {
+            v.trim().parse::<usize>().ok()
+        } else {
+            None
+        }
+    });
+    if let Some(expected) = content_len {
+        if body.len() < expected {
+            return Err(format!(
+                "truncated HTTP response from signaling server ({} < {expected} bytes)",
+                body.len()
+            ));
+        }
+    } else if saw_unexpected_eof {
+        return Err("unexpected EOF reading signaling response without Content-Length".to_string());
+    }
     if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
         return Err(format!(
             "signaling error: {}",
