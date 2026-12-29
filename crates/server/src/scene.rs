@@ -206,6 +206,7 @@ impl DemoScene {
                     rel_y: None,
                     w: Some(target_w2.0),
                     h: Some(target_w2.1),
+                    scale: None,
                     title: None,
                 }));
             }

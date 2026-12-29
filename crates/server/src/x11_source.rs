@@ -962,6 +962,7 @@ impl WindowSource for X11CompositeSource {
                                     rel_y: None,
                                     w: Some(w),
                                     h: Some(h),
+                                    scale: None,
                                     title: None,
                                 }));
                             }
@@ -1013,6 +1014,7 @@ impl WindowSource for X11CompositeSource {
                                         rel_y: None,
                                         w: None,
                                         h: None,
+                                        scale: None,
                                         title: Some(title),
                                     }));
                                 }
