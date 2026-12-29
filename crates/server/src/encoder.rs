@@ -259,7 +259,14 @@ impl VideoEncoder for NvencEncoder {
         // Wait briefly for ffmpeg/NVENC to finish the submitted frame on this
         // dedicated worker thread so dirty-only scheduling doesn't leave the
         // final frame of a UI burst sitting in `self.rx` until the 2s keepalive.
-        if let Ok(annex_b) = self.rx.recv_timeout(Duration::from_millis(50)) {
+        // Allow extra time on the first frame after cold start / PLI restart
+        // while ffmpeg initializes CUDA/NVENC (~150-350ms).
+        let wait = if self.frames_sent == 1 {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(50)
+        };
+        if let Ok(annex_b) = self.rx.recv_timeout(wait) {
             let ep = self.pending_epochs.pop_front().unwrap_or(epoch);
             out.push(EncodedFrame { epoch: ep, annex_b });
         }
