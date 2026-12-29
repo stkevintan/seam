@@ -394,18 +394,18 @@ mod macos_impl {
     }
 
     unsafe extern "C" fn vt_output_callback(
-        _decompression_output_ref_con: *mut c_void,
-        source_frame_ref_con: *mut c_void,
+        decompression_output_ref_con: *mut c_void,
+        _source_frame_ref_con: *mut c_void,
         status: OSStatus,
         _info_flags: u32,
         image_buffer: CVImageBufferRef,
         _pts: CMTime,
         _duration: CMTime,
     ) {
-        if source_frame_ref_con.is_null() {
+        if decompression_output_ref_con.is_null() {
             return;
         }
-        let slot = unsafe { &mut *(source_frame_ref_con as *mut CallbackSlot) };
+        let slot = unsafe { &mut *(decompression_output_ref_con as *mut CallbackSlot) };
         if status != 0 {
             slot.result = Some(Err(format!("VideoToolbox decode callback OSStatus={status}")));
             return;
@@ -507,6 +507,11 @@ mod macos_impl {
         pps: Option<Vec<u8>>,
         format_desc: CMFormatDescriptionRef,
         session: VTDecompressionSessionRef,
+        // Heap-allocated callback slot passed as `decompression_output_ref_con` so its address
+        // stays valid across moves of `VtH264Decoder` and across deferred VideoToolbox DPB
+        // flushes (e.g. during `teardown_session()`). Reclaimed in `Drop` only after the session
+        // has been waited on and invalidated.
+        output_slot: *mut CallbackSlot,
     }
 
     // All VideoToolbox session calls are serialized by `&mut self` on the decoder thread.
@@ -514,11 +519,13 @@ mod macos_impl {
 
     impl VtH264Decoder {
         pub fn new() -> Result<Self, String> {
+            let output_slot = Box::into_raw(Box::new(CallbackSlot { result: None }));
             Ok(Self {
                 sps: None,
                 pps: None,
                 format_desc: ptr::null(),
                 session: ptr::null_mut(),
+                output_slot,
             })
         }
 
@@ -534,6 +541,10 @@ mod macos_impl {
             if !self.format_desc.is_null() {
                 unsafe { CFRelease(self.format_desc) };
                 self.format_desc = ptr::null();
+            }
+            // Discard any frame flushed while waiting on the torn-down session.
+            unsafe {
+                (*self.output_slot).result = None;
             }
         }
 
@@ -597,7 +608,7 @@ mod macos_impl {
 
             let cb_record = VTDecompressionOutputCallbackRecord {
                 decompression_output_callback: Some(vt_output_callback),
-                decompression_output_ref_con: ptr::null_mut(),
+                decompression_output_ref_con: self.output_slot as *mut c_void,
             };
 
             let mut session: VTDecompressionSessionRef = ptr::null_mut();
@@ -636,7 +647,15 @@ mod macos_impl {
 
     impl Drop for VtH264Decoder {
         fn drop(&mut self) {
+            // Wait for and invalidate any active VideoToolbox session before freeing `output_slot`
+            // so `vt_output_callback` can never fire against freed memory.
             self.teardown_session();
+            if !self.output_slot.is_null() {
+                unsafe {
+                    drop(Box::from_raw(self.output_slot));
+                }
+                self.output_slot = ptr::null_mut();
+            }
         }
     }
 
@@ -731,18 +750,23 @@ mod macos_impl {
             }
             let _sample_guard = CfGuard(sample_buf as CFTypeRef);
 
-            let mut slot = CallbackSlot { result: None };
+            unsafe {
+                (*self.output_slot).result = None;
+            }
             let mut info_flags: u32 = 0;
             let status = unsafe {
                 VTDecompressionSessionDecodeFrame(
                     self.session,
                     sample_buf,
-                    0, // Synchronous low-latency decode: callback completes before return.
-                    (&mut slot as *mut CallbackSlot) as *mut c_void,
+                    0, // Synchronous decode (no async worker-thread dispatch).
+                    ptr::null_mut(),
                     &mut info_flags,
                 )
             };
             if status != 0 {
+                unsafe {
+                    (*self.output_slot).result = None;
+                }
                 // kVTInvalidSessionErr (-12903) occurs after macOS sleep/wake or GPU switch:
                 // tear down so the next frame recreates the session cleanly.
                 if status == -12903 {
@@ -753,7 +777,8 @@ mod macos_impl {
                 ));
             }
 
-            match slot.result {
+            let result = unsafe { (*self.output_slot).result.take() };
+            match result {
                 Some(Ok(frame)) => Ok(Some(frame)),
                 Some(Err(e)) => Err(e),
                 None => Ok(None),
