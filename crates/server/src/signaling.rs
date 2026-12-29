@@ -63,7 +63,9 @@ fn handle_http(mut stream: TcpStream, config: ServerConfig) -> Result<(), String
 
     let mut body = vec![0u8; content_len];
     reader.read_exact(&mut body).map_err(|e| e.to_string())?;
-    let offer_sdp = String::from_utf8(body).map_err(|e| e.to_string())?;
+    let raw_offer_sdp = String::from_utf8(body).map_err(|e| e.to_string())?;
+    let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
+    let offer_sdp = strip_colliding_local_candidates(&raw_offer_sdp, peer_ip);
     let offer = SdpOffer::from_sdp_string(&offer_sdp).map_err(|e| format!("bad offer: {e}"))?;
 
     let bind_ip = match config.advertise_ip {
@@ -99,4 +101,32 @@ fn handle_http(mut stream: TcpStream, config: ServerConfig) -> Result<(), String
     stream.write_all(header.as_bytes()).map_err(|e| e.to_string())?;
     stream.write_all(answer_sdp.as_bytes()).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Drops any remote ICE candidate whose IP collides with a local non-loopback
+/// interface on this server (e.g. a client TUN IP like 172.19.0.1 colliding
+/// with a Docker bridge on the server), so str0m immediately uses the client's
+/// peer-reflexive NAT/VPN address instead of looping DTLS into local loopback.
+fn strip_colliding_local_candidates(sdp: &str, peer_ip: Option<std::net::IpAddr>) -> String {
+    let mut out = String::with_capacity(sdp.len());
+    for line in sdp.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        if let Some(rest) = trimmed.strip_prefix("a=candidate:") {
+            let mut parts = rest.split_whitespace();
+            // a=candidate:<foundation> <component> <protocol> <priority> <ip> <port> ...
+            if let Some(ip_str) = parts.nth(4) {
+                if let Ok(ip) = ip_str.parse::<std::net::IpAddr>() {
+                    let is_same_as_peer = peer_ip == Some(ip);
+                    if !ip.is_loopback() && !is_same_as_peer && UdpSocket::bind((ip, 0)).is_ok() {
+                        tracing::info!(
+                            "stripping colliding remote ICE candidate {ip} (matches local interface, peer={peer_ip:?})"
+                        );
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push_str(line);
+    }
+    out
 }

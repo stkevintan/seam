@@ -62,6 +62,7 @@ impl OpenH264Decoder {
 impl VideoDecoder for OpenH264Decoder {
     fn decode_annexb(&mut self, annexb: &[u8]) -> Result<Option<DecodedFrame>, String> {
         let mut latest = None;
+        let mut last_err: Option<String> = None;
         for nalu in openh264::nal_units(annexb) {
             match self.decoder.decode(nalu) {
                 Ok(Some(yuv)) => {
@@ -99,7 +100,13 @@ impl VideoDecoder for OpenH264Decoder {
                 Ok(None) => {}
                 Err(e) => {
                     tracing::debug!("openh264 nalu decode warning: {e}");
+                    last_err = Some(e.to_string());
                 }
+            }
+        }
+        if latest.is_none() {
+            if let Some(err) = last_err {
+                return Err(err);
             }
         }
         Ok(latest)

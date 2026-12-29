@@ -276,7 +276,7 @@ fn spawn_nvenc_ffmpeg(
 ) -> Result<(Child, ChildStdin, Receiver<Vec<u8>>), String> {
     let size = format!("{w}x{h}");
     let fps_s = fps.max(1).to_string();
-    let gop = (fps.max(1) * 2).to_string();
+    let gop = fps.max(1).to_string();
     let br = bitrate_bps.to_string();
     let bufsize = (bitrate_bps / 2).max(500_000).to_string();
 
@@ -307,6 +307,8 @@ fn spawn_nvenc_ffmpeg(
             "yuv420p",
             "-c:v",
             "h264_nvenc",
+            "-profile:v",
+            "baseline",
             "-preset",
             "p1",
             "-tune",

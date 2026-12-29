@@ -50,6 +50,8 @@ struct SeamApp {
     /// Coalesced outbound resize requests flushed at most once every 50ms.
     pending_resize: HashMap<u32, (u16, u16, f32)>,
     last_resize_flush: Instant,
+    /// Latest local logical cursor position per window, re-sent reliably before clicks/scrolls.
+    last_cursor: HashMap<u32, (f32, f32)>,
 }
 
 impl SeamApp {
@@ -79,6 +81,7 @@ impl SeamApp {
             last_local_resize: HashMap::new(),
             pending_resize: HashMap::new(),
             last_resize_flush: Instant::now() - Duration::from_secs(1),
+            last_cursor: HashMap::new(),
         }
     }
 
@@ -211,6 +214,7 @@ impl SeamApp {
                 self.suppress_resize_until.remove(&win_id);
                 self.last_local_resize.remove(&win_id);
                 self.pending_resize.remove(&win_id);
+                self.last_cursor.remove(&win_id);
                 if let Some(win) = self.windows_by_remote.remove(&win_id) {
                     self.remote_by_winit.remove(&win.id());
                     self.renderer.remove_window(win_id);
@@ -480,10 +484,13 @@ impl ApplicationHandler for SeamApp {
                     .get(&remote_id)
                     .map(|w| w.scale_factor())
                     .unwrap_or(1.0);
+                let lx = (position.x / scale) as f32;
+                let ly = (position.y / scale) as f32;
+                self.last_cursor.insert(remote_id, (lx, ly));
                 self.conn.send(C2S::PointerMove {
                     win_id: remote_id,
-                    x: (position.x / scale) as f32,
-                    y: (position.y / scale) as f32,
+                    x: lx,
+                    y: ly,
                 });
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -493,6 +500,13 @@ impl ApplicationHandler for SeamApp {
                     MouseButton::Middle => 3,
                     _ => 0,
                 };
+                if let Some(&(x, y)) = self.last_cursor.get(&remote_id) {
+                    self.conn.send_reliable(C2S::PointerMove {
+                        win_id: remote_id,
+                        x,
+                        y,
+                    });
+                }
                 self.conn.send(C2S::PointerButton {
                     win_id: remote_id,
                     button: btn,
@@ -504,6 +518,13 @@ impl ApplicationHandler for SeamApp {
                     MouseScrollDelta::LineDelta(x, y) => (x, y),
                     MouseScrollDelta::PixelDelta(p) => (p.x as f32 / 32.0, p.y as f32 / 32.0),
                 };
+                if let Some(&(x, y)) = self.last_cursor.get(&remote_id) {
+                    self.conn.send_reliable(C2S::PointerMove {
+                        win_id: remote_id,
+                        x,
+                        y,
+                    });
+                }
                 self.conn.send(C2S::PointerScroll {
                     win_id: remote_id,
                     dx,

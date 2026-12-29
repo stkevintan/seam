@@ -11,7 +11,7 @@ use seam_proto::{
 };
 use str0m::change::SdpAnswer;
 use str0m::channel::{ChannelConfig, ChannelId, Reliability};
-use str0m::media::{Direction, MediaKind, Mid};
+use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, RtcConfig};
 
@@ -31,7 +31,7 @@ pub enum ClientEvent {
 
 pub struct ClientConnection {
     pub events: Receiver<ClientEvent>,
-    cmd_tx: Sender<C2S>,
+    cmd_tx: Sender<(C2S, bool)>,
     stop: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
@@ -51,7 +51,7 @@ impl ClientConnection {
         rtc.add_local_candidate(candidate);
 
         let mut api = rtc.sdp_api();
-        let _video_mid = api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        let video_mid = api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
         let audio_mid = api.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
         let ctrl_id = api.add_channel(DC_CTRL.into());
         let input_id = api.add_channel(DC_INPUT.into());
@@ -81,6 +81,7 @@ impl ClientConnection {
                 run_client_loop(
                     rtc,
                     socket,
+                    video_mid,
                     audio_mid,
                     ctrl_id,
                     input_id,
@@ -102,7 +103,14 @@ impl ClientConnection {
     }
 
     pub fn send(&self, msg: C2S) {
-        let _ = self.cmd_tx.send(msg);
+        let _ = self.cmd_tx.send((msg, false));
+    }
+
+    /// Sends a message over the reliable ordered `dc-input` channel (used for
+    /// `PointerMove` right before `PointerButton`/`PointerScroll` so clicks never
+    /// race ahead of unreliable `dc-pointer` updates over high-latency/VPN links).
+    pub fn send_reliable(&self, msg: C2S) {
+        let _ = self.cmd_tx.send((msg, true));
     }
 
     pub fn shutdown(mut self) {
@@ -123,13 +131,14 @@ impl Drop for ClientConnection {
 fn run_client_loop(
     mut rtc: str0m::Rtc,
     socket: UdpSocket,
+    video_mid: Mid,
     audio_mid: Mid,
     ctrl_id: ChannelId,
     input_id: ChannelId,
     pointer_id: ChannelId,
     bulk_id: ChannelId,
     ev_tx: Sender<ClientEvent>,
-    cmd_rx: Receiver<C2S>,
+    cmd_rx: Receiver<(C2S, bool)>,
     stop: Arc<AtomicBool>,
 ) {
     let mut decoder = match OpenH264Decoder::new() {
@@ -143,15 +152,20 @@ fn run_client_loop(
     let local_addr = socket.local_addr().unwrap();
     let mut buf = vec![0u8; 65536];
     let mut open_channels = 0u8;
+    let mut last_pli = Instant::now() - Duration::from_secs(10);
 
     while !stop.load(Ordering::SeqCst) {
         // Flush outbound C2S commands.
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            let target = match &cmd {
-                C2S::PointerMove { .. } => pointer_id,
-                C2S::Ping { .. } | C2S::ClientHello { .. } => ctrl_id,
-                C2S::ClipboardUpdate { .. } | C2S::BulkChunk { .. } => bulk_id,
-                _ => input_id,
+        while let Ok((cmd, force_reliable)) = cmd_rx.try_recv() {
+            let target = if force_reliable {
+                input_id
+            } else {
+                match &cmd {
+                    C2S::PointerMove { .. } => pointer_id,
+                    C2S::Ping { .. } | C2S::ClientHello { .. } => ctrl_id,
+                    C2S::ClipboardUpdate { .. } | C2S::BulkChunk { .. } => bulk_id,
+                    _ => input_id,
+                }
             };
             if let Ok(bytes) = encode_c2s(&cmd) {
                 if let Some(mut ch) = rtc.channel(target) {
@@ -194,7 +208,21 @@ fn run_client_loop(
                                     let _ = ev_tx.send(ClientEvent::VideoFrame { epoch, frame });
                                 }
                                 Ok(None) => {}
-                                Err(e) => tracing::debug!("decode error: {e}"),
+                                Err(e) => {
+                                    tracing::debug!("decode error: {e}");
+                                    if last_pli.elapsed() >= Duration::from_millis(500) {
+                                        last_pli = Instant::now();
+                                        if let Some(mut writer) = rtc.writer(video_mid) {
+                                            let _ = writer.request_keyframe(
+                                                None,
+                                                KeyframeRequestKind::Pli,
+                                            );
+                                            tracing::debug!(
+                                                "requested keyframe (PLI) after decode error"
+                                            );
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
