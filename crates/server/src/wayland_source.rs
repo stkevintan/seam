@@ -843,6 +843,9 @@ mod imp {
                     if keycode == 0 {
                         return;
                     }
+                    // Always track modifier presses/releases even when no window is focused
+                    // (e.g. releasing Ctrl after Ctrl+D closes the last terminal).
+                    let mod_changed = self.modifiers.update(keycode, pressed, modifiers);
                     let Some(focus_win) = self.focused_win else {
                         return;
                     };
@@ -856,7 +859,6 @@ mod imp {
                     } else {
                         KeyState::Released
                     };
-                    let mod_changed = self.modifiers.update(keycode, pressed, modifiers);
                     let mserial = if mod_changed {
                         Some(self.next_serial())
                     } else {
