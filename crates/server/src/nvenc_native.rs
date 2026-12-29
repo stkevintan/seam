@@ -279,74 +279,42 @@ mod linux {
         }
     }
 
-    struct NvencSession {
-        encoder: *mut c_void,
-        dev_ptr: u64,
-        dev_pitch: usize,
-        registered_input: *mut c_void,
-        bitstream_buf: *mut c_void,
-    }
-
-    pub struct NvencNativeEncoder {
-        lib_cuda: *mut c_void,
-        lib_nvenc: *mut c_void,
+    struct LoadedRuntime {
         cuda: CudaFns,
+        cu_device_get_count: unsafe extern "C" fn(*mut c_int) -> c_int,
+        cu_device_get: unsafe extern "C" fn(*mut c_int, c_int) -> c_int,
+        cu_ctx_create: unsafe extern "C" fn(*mut *mut c_void, c_uint, c_int) -> c_int,
         nvenc: NvencFns,
-        cu_ctx: *mut c_void,
-        session: Option<NvencSession>,
-        w: usize,
-        h: usize,
-        fps: u32,
-        bitrate_bps: u32,
-        frame_idx: u32,
-        force_idr: bool,
+        max_major: u32,
+        max_minor: u32,
     }
 
-    // Safety: Every CUDA/NVENC call pushes `cu_ctx` onto the current thread via `CudaCtxGuard`
-    // and pops it before returning, so moving `NvencNativeEncoder` to the `seam-encoder` thread is safe.
-    unsafe impl Send for NvencNativeEncoder {}
+    static LOADED_RUNTIME: std::sync::OnceLock<Result<LoadedRuntime, String>> =
+        std::sync::OnceLock::new();
 
-    impl NvencNativeEncoder {
-        pub fn new(w: usize, h: usize, fps: u32, bitrate_bps: u32) -> Result<Self, String> {
-            if w == 0 || h == 0 || w > 8192 || h > 8192 {
-                return Err(format!("invalid NVENC dimensions {w}x{h}"));
+    fn loaded_runtime() -> Result<&'static LoadedRuntime, String> {
+        LOADED_RUNTIME
+            .get_or_init(|| unsafe { init_runtime() })
+            .as_ref()
+            .map_err(|e| e.clone())
+    }
+
+    unsafe fn init_runtime() -> Result<LoadedRuntime, String> {
+        unsafe {
+            // Keep libcuda / libnvidia-encode loaded for the lifetime of the process
+            // (`RTLD_NODELETE`, no `dlclose`): once `cuInit(0)` spawns driver background
+            // threads and registers exit handlers, unloading the DSO can SIGSEGV or break
+            // subsequent client sessions.
+            let dl_flags = libc::RTLD_LAZY | libc::RTLD_LOCAL | libc::RTLD_NODELETE;
+            let lib_cuda = libc::dlopen(c"libcuda.so.1".as_ptr(), dl_flags);
+            if lib_cuda.is_null() {
+                return Err("libcuda.so.1 not found".into());
+            }
+            let lib_nvenc = libc::dlopen(c"libnvidia-encode.so.1".as_ptr(), dl_flags);
+            if lib_nvenc.is_null() {
+                return Err("libnvidia-encode.so.1 not found".into());
             }
 
-            unsafe {
-                let lib_cuda = libc::dlopen(
-                    c"libcuda.so.1".as_ptr(),
-                    libc::RTLD_LAZY | libc::RTLD_LOCAL,
-                );
-                if lib_cuda.is_null() {
-                    return Err("libcuda.so.1 not found".into());
-                }
-                let lib_nvenc = libc::dlopen(
-                    c"libnvidia-encode.so.1".as_ptr(),
-                    libc::RTLD_LAZY | libc::RTLD_LOCAL,
-                );
-                if lib_nvenc.is_null() {
-                    libc::dlclose(lib_cuda);
-                    return Err("libnvidia-encode.so.1 not found".into());
-                }
-
-                let init_result = Self::init_inner(lib_cuda, lib_nvenc, w, h, fps, bitrate_bps);
-                if init_result.is_err() {
-                    libc::dlclose(lib_nvenc);
-                    libc::dlclose(lib_cuda);
-                }
-                init_result
-            }
-        }
-
-        unsafe fn init_inner(
-            lib_cuda: *mut c_void,
-            lib_nvenc: *mut c_void,
-            w: usize,
-            h: usize,
-            fps: u32,
-            bitrate_bps: u32,
-        ) -> Result<Self, String> {
-            unsafe {
             // 1. Resolve CUDA driver symbols
             let cu_init: unsafe extern "C" fn(c_uint) -> c_int =
                 dlsym_fn(lib_cuda, c"cuInit").ok_or("missing cuInit")?;
@@ -427,55 +395,108 @@ mod linux {
                 get_last_error_string: read_fn(&fn_list, FN_GET_LAST_ERROR_STRING),
             };
 
-            // 3. Initialize CUDA device 0 and create a dedicated context
+            // 3. Initialize the CUDA driver once per process
             let rc = cu_init(0);
             if rc != CUDA_SUCCESS {
                 return Err(format!("cuInit failed ({rc})"));
             }
-            let mut dev_count: c_int = 0;
-            if cu_device_get_count(&mut dev_count) != CUDA_SUCCESS || dev_count <= 0 {
-                return Err("no CUDA devices available".into());
-            }
-            let mut dev: c_int = 0;
-            let rc = cu_device_get(&mut dev, 0);
-            if rc != CUDA_SUCCESS {
-                return Err(format!("cuDeviceGet(0) failed ({rc})"));
-            }
-            let mut cu_ctx: *mut c_void = std::ptr::null_mut();
-            let rc = cu_ctx_create(&mut cu_ctx, 0, dev);
-            if rc != CUDA_SUCCESS || cu_ctx.is_null() {
-                return Err(format!("cuCtxCreate_v2 failed ({rc})"));
-            }
-            // Pop the context off the constructor thread so `CudaCtxGuard` owns all push/pop pairs.
-            let mut popped: *mut c_void = std::ptr::null_mut();
-            let _ = (cuda.ctx_pop_current)(&mut popped);
 
-            let session = match Self::create_session(&cuda, &nvenc, cu_ctx, w, h, fps, bitrate_bps) {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = (cuda.ctx_destroy)(cu_ctx);
-                    return Err(e);
-                }
-            };
-
-            tracing::info!(
-                "nvenc-native: initialized direct CUDA/NVENC v{NVENCAPI_MAJOR_VERSION}.{NVENCAPI_MINOR_VERSION} (driver max {max_major}.{max_minor}) {w}x{h} @{fps}fps {bitrate_bps}bps ABGR"
-            );
-
-            Ok(Self {
-                lib_cuda,
-                lib_nvenc,
+            Ok(LoadedRuntime {
                 cuda,
+                cu_device_get_count,
+                cu_device_get,
+                cu_ctx_create,
                 nvenc,
-                cu_ctx,
-                session: Some(session),
-                w,
-                h,
-                fps,
-                bitrate_bps,
-                frame_idx: 0,
-                force_idr: true,
+                max_major,
+                max_minor,
             })
+        }
+    }
+
+    struct NvencSession {
+        encoder: *mut c_void,
+        dev_ptr: u64,
+        dev_pitch: usize,
+        registered_input: *mut c_void,
+        bitstream_buf: *mut c_void,
+    }
+
+    pub struct NvencNativeEncoder {
+        rt: &'static LoadedRuntime,
+        cu_ctx: *mut c_void,
+        session: Option<NvencSession>,
+        w: usize,
+        h: usize,
+        fps: u32,
+        bitrate_bps: u32,
+        frame_idx: u32,
+        force_idr: bool,
+    }
+
+    // Safety: Every CUDA/NVENC call pushes `cu_ctx` onto the current thread via `CudaCtxGuard`
+    // and pops it before returning, so moving `NvencNativeEncoder` to the `seam-encoder` thread is safe.
+    unsafe impl Send for NvencNativeEncoder {}
+
+    impl NvencNativeEncoder {
+        pub fn new(w: usize, h: usize, fps: u32, bitrate_bps: u32) -> Result<Self, String> {
+            if w == 0 || h == 0 || w > 8192 || h > 8192 {
+                return Err(format!("invalid NVENC dimensions {w}x{h}"));
+            }
+
+            let rt = loaded_runtime()?;
+
+            unsafe {
+                let mut dev_count: c_int = 0;
+                if (rt.cu_device_get_count)(&mut dev_count) != CUDA_SUCCESS || dev_count <= 0 {
+                    return Err("no CUDA devices available".into());
+                }
+                let mut dev: c_int = 0;
+                let rc = (rt.cu_device_get)(&mut dev, 0);
+                if rc != CUDA_SUCCESS {
+                    return Err(format!("cuDeviceGet(0) failed ({rc})"));
+                }
+                let mut cu_ctx: *mut c_void = std::ptr::null_mut();
+                let rc = (rt.cu_ctx_create)(&mut cu_ctx, 0, dev);
+                if rc != CUDA_SUCCESS || cu_ctx.is_null() {
+                    return Err(format!("cuCtxCreate_v2 failed ({rc})"));
+                }
+                // Pop the context off the constructor thread so `CudaCtxGuard` owns all push/pop pairs.
+                let mut popped: *mut c_void = std::ptr::null_mut();
+                let _ = (rt.cuda.ctx_pop_current)(&mut popped);
+
+                let session = match Self::create_session(
+                    &rt.cuda,
+                    &rt.nvenc,
+                    cu_ctx,
+                    w,
+                    h,
+                    fps,
+                    bitrate_bps,
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = (rt.cuda.ctx_destroy)(cu_ctx);
+                        return Err(e);
+                    }
+                };
+
+                tracing::info!(
+                    "nvenc-native: initialized direct CUDA/NVENC v{NVENCAPI_MAJOR_VERSION}.{NVENCAPI_MINOR_VERSION} (driver max {}.{}) {w}x{h} @{fps}fps {bitrate_bps}bps ABGR",
+                    rt.max_major,
+                    rt.max_minor
+                );
+
+                Ok(Self {
+                    rt,
+                    cu_ctx,
+                    session: Some(session),
+                    w,
+                    h,
+                    fps,
+                    bitrate_bps,
+                    frame_idx: 0,
+                    force_idr: true,
+                })
             }
         }
 
@@ -658,11 +679,11 @@ mod linux {
         unsafe fn destroy_session(&mut self) {
             if let Some(s) = self.session.take() {
                 unsafe {
-                    let _guard = CudaCtxGuard::push(&self.cuda, self.cu_ctx);
-                    let _ = (self.nvenc.destroy_bitstream)(s.encoder, s.bitstream_buf);
-                    let _ = (self.nvenc.unregister_resource)(s.encoder, s.registered_input);
-                    let _ = (self.nvenc.destroy_encoder)(s.encoder);
-                    let _ = (self.cuda.mem_free)(s.dev_ptr);
+                    let _guard = CudaCtxGuard::push(&self.rt.cuda, self.cu_ctx);
+                    let _ = (self.rt.nvenc.destroy_bitstream)(s.encoder, s.bitstream_buf);
+                    let _ = (self.rt.nvenc.unregister_resource)(s.encoder, s.registered_input);
+                    let _ = (self.rt.nvenc.destroy_encoder)(s.encoder);
+                    let _ = (self.rt.cuda.mem_free)(s.dev_ptr);
                 }
             }
         }
@@ -672,9 +693,7 @@ mod linux {
         fn drop(&mut self) {
             unsafe {
                 self.destroy_session();
-                let _ = (self.cuda.ctx_destroy)(self.cu_ctx);
-                libc::dlclose(self.lib_nvenc);
-                libc::dlclose(self.lib_cuda);
+                let _ = (self.rt.cuda.ctx_destroy)(self.cu_ctx);
             }
         }
     }
@@ -709,8 +728,8 @@ mod linux {
                 unsafe {
                     self.destroy_session();
                     let new_sess = Self::create_session(
-                        &self.cuda,
-                        &self.nvenc,
+                        &self.rt.cuda,
+                        &self.rt.nvenc,
                         self.cu_ctx,
                         w,
                         h,
@@ -728,7 +747,7 @@ mod linux {
             let session = self.session.as_ref().ok_or("nvenc session missing")?;
 
             unsafe {
-                let _guard = CudaCtxGuard::push(&self.cuda, self.cu_ctx)?;
+                let _guard = CudaCtxGuard::push(&self.rt.cuda, self.cu_ctx)?;
 
                 // 1. Upload RGBA8888 to pitched CUDA device memory (single DMA transfer)
                 let copy = CudaMemcpy2D {
@@ -751,7 +770,7 @@ mod linux {
                     width_in_bytes: w * 4,
                     height: h,
                 };
-                let rc = (self.cuda.memcpy_2d)(&copy);
+                let rc = (self.rt.cuda.memcpy_2d)(&copy);
                 if rc != CUDA_SUCCESS {
                     return Err(format!("cuMemcpy2D_v2 failed (rc={rc})"));
                 }
@@ -760,11 +779,11 @@ mod linux {
                 let mut map = RawStruct::<SIZE_MAP_INPUT_RESOURCE>::zeroed();
                 map.write_u32(0, NV_ENC_MAP_INPUT_RESOURCE_VER);
                 map.write_ptr(16, session.registered_input);
-                let st = (self.nvenc.map_input_resource)(session.encoder, map.as_mut_ptr());
+                let st = (self.rt.nvenc.map_input_resource)(session.encoder, map.as_mut_ptr());
                 let mapped_resource = map.read_ptr(24);
                 if st != NV_ENC_SUCCESS || mapped_resource.is_null() {
                     return Err(Self::nvenc_err(
-                        &self.nvenc,
+                        &self.rt.nvenc,
                         session.encoder,
                         "nvEncMapInputResource",
                         st,
@@ -790,11 +809,11 @@ mod linux {
                 pic.write_u32(64, NV_ENC_BUFFER_FORMAT_ABGR);
                 pic.write_u32(68, NV_ENC_PIC_STRUCT_FRAME);
 
-                let encode_st = (self.nvenc.encode_picture)(session.encoder, pic.as_mut_ptr());
+                let encode_st = (self.rt.nvenc.encode_picture)(session.encoder, pic.as_mut_ptr());
                 if encode_st != NV_ENC_SUCCESS {
-                    let _ = (self.nvenc.unmap_input_resource)(session.encoder, mapped_resource);
+                    let _ = (self.rt.nvenc.unmap_input_resource)(session.encoder, mapped_resource);
                     return Err(Self::nvenc_err(
-                        &self.nvenc,
+                        &self.rt.nvenc,
                         session.encoder,
                         "nvEncEncodePicture",
                         encode_st,
@@ -805,7 +824,7 @@ mod linux {
                 let mut lock = RawStruct::<SIZE_LOCK_BITSTREAM>::zeroed();
                 lock.write_u32(0, NV_ENC_LOCK_BITSTREAM_VER);
                 lock.write_ptr(8, session.bitstream_buf);
-                let lock_st = (self.nvenc.lock_bitstream)(session.encoder, lock.as_mut_ptr());
+                let lock_st = (self.rt.nvenc.lock_bitstream)(session.encoder, lock.as_mut_ptr());
                 let out_res = if lock_st == NV_ENC_SUCCESS {
                     let bs_ptr = lock.read_ptr(56) as *const u8;
                     let bs_size = lock.read_u32(36) as usize;
@@ -814,18 +833,18 @@ mod linux {
                     } else {
                         Vec::new()
                     };
-                    let _ = (self.nvenc.unlock_bitstream)(session.encoder, session.bitstream_buf);
+                    let _ = (self.rt.nvenc.unlock_bitstream)(session.encoder, session.bitstream_buf);
                     Ok(annex_b)
                 } else {
                     Err(Self::nvenc_err(
-                        &self.nvenc,
+                        &self.rt.nvenc,
                         session.encoder,
                         "nvEncLockBitstream",
                         lock_st,
                     ))
                 };
 
-                let _ = (self.nvenc.unmap_input_resource)(session.encoder, mapped_resource);
+                let _ = (self.rt.nvenc.unmap_input_resource)(session.encoder, mapped_resource);
 
                 let annex_b = out_res?;
                 self.frame_idx = self.frame_idx.wrapping_add(1);
@@ -959,8 +978,19 @@ mod linux {
             let nalu3 = find_nalu_types(&f3[0].annex_b);
             assert!(nalu3.contains(&5), "resized frame should be IDR: {nalu3:?}");
 
+            // Drop the first encoder and open a second session sequentially in the same process
+            // to verify clean multi-session reconnect without dlclose after cuInit(0).
+            drop(enc);
+            let mut enc2 = NvencNativeEncoder::new(1280, 720, 60, 4_000_000)
+                .expect("second sequential NvencNativeEncoder session");
+            let f4 = enc2
+                .encode_rgba(&blue_720p, 1280, 720, 5)
+                .expect("second session frame 0 encode");
+            let nalu4 = find_nalu_types(&f4[0].annex_b);
+            assert!(nalu4.contains(&7) && nalu4.contains(&5), "second session missing SPS+IDR: {nalu4:?}");
+
             eprintln!(
-                "NVENC_NATIVE_BENCH: 1080p IDR={:?} ({}B), P={:?} ({}B), PLI_IDR={:?} ({}B), decoded_center_rgb=({r},{g},{b})",
+                "NVENC_NATIVE_BENCH: 1080p IDR={:?} ({}B), P={:?} ({}B), PLI_IDR={:?} ({}B), decoded_center_rgb=({r},{g},{b}), reconnect_ok=true",
                 dt0, f0[0].annex_b.len(), dt1, f1[0].annex_b.len(), dt2, f2[0].annex_b.len()
             );
         }
