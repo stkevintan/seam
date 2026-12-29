@@ -258,13 +258,10 @@ impl VideoEncoder for NvencEncoder {
     }
 
     fn force_keyframe(&mut self) {
-        // First frame of a fresh ffmpeg instance is always an IDR with SPS+PPS.
-        // Mid-stream PLI restarts the pipeline (rate-limited to avoid thrashing).
-        if self.frames_sent > 2 && self.last_restart.elapsed() >= Duration::from_millis(500) {
-            if let Err(e) = self.restart(self.w, self.h) {
-                tracing::warn!("nvenc force_keyframe restart failed: {e}");
-            }
-        }
+        // Never kill/respawn ffmpeg mid-stream: spawning CUDA/NVENC blocks the
+        // session loop for ~300ms and triggers a PLI restart death spiral over
+        // lossy links (e.g. VPN). With a 1s GOP (-g fps) and SPS/PPS prepended
+        // to every IDR in flv_reader_loop, decoders recover cleanly on their own.
     }
 }
 
