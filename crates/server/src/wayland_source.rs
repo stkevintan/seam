@@ -217,6 +217,7 @@ mod imp {
         fn set_clipboard_immediate(&mut self, payload: Option<Arc<ClipboardPayload>>) -> u64 {
             let generation = self.bump_clipboard_gen();
             self.clipboard = payload;
+            self.outbound_bulk.clear();
             generation
         }
 
@@ -229,6 +230,7 @@ mod imp {
                 return false;
             }
             self.clipboard = Some(payload);
+            self.outbound_bulk.clear();
             true
         }
 
@@ -1917,9 +1919,13 @@ xkb_symbols "(unnamed)" {
                 }
                 zwp_text_input_v3::Request::Commit => {
                     let focused_win = state.focused_win.unwrap_or(0);
+                    let focused_surf_id = state
+                        .focused_win
+                        .and_then(|wid| state.surface_for_win(wid))
+                        .map(|s| s.id());
                     let emit = if let Some(ti) = state.text_inputs.get_mut(&tid) {
                         ti.serial = ti.serial.wrapping_add(1);
-                        if ti.entered_surface.is_none() {
+                        if ti.entered_surface.is_none() || ti.entered_surface != focused_surf_id {
                             ti.pending_enabled = None;
                             ti.pending_cursor_rect = None;
                             None
@@ -3011,10 +3017,17 @@ xkb_symbols "(unnamed)" {
                 gen2,
                 Arc::new(ClipboardPayload::from_png(big_png))
             ));
-            shared.set_outbound_bulk(chunks);
+            shared.set_outbound_bulk(chunks.clone());
             let drained = shared.drain_outbound();
             assert_eq!(drained.len(), expected_chunks);
             assert!(shared.clipboard.is_some());
+
+            // A newer text clipboard update before drain must clear any pending bulk PNG chunks.
+            shared.set_outbound_bulk(chunks);
+            shared.set_clipboard_immediate(Some(Arc::new(ClipboardPayload::from_text(
+                "newer".into(),
+            ))));
+            assert!(shared.drain_outbound().is_empty());
         }
     }
 }
