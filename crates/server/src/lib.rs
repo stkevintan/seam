@@ -4,6 +4,7 @@ pub mod scene;
 pub mod session;
 pub mod signaling;
 pub mod source;
+pub mod wayland_source;
 pub mod x11_source;
 pub mod x11_wm;
 
@@ -32,6 +33,7 @@ pub enum TlsServerConfig {
 pub enum CaptureMode {
     Demo,
     X11 { display: Option<String> },
+    Wayland { socket: Option<String> },
 }
 
 #[derive(Debug, Clone)]
@@ -100,8 +102,15 @@ pub fn spawn_server(config: ServerConfig) -> std::io::Result<ServerHandle> {
         None => None,
     };
     let stop = Arc::new(AtomicBool::new(false));
+    let mut wayland_handle = None;
     let wm_join = match &config.mode {
         CaptureMode::X11 { display } => x11_wm::spawn_rootless_wm(display.clone(), stop.clone()),
+        CaptureMode::Wayland { socket } => {
+            let (handle, join) =
+                wayland_source::spawn_wayland_compositor(socket.clone(), stop.clone())?;
+            wayland_handle = Some(handle);
+            Some(join)
+        }
         CaptureMode::Demo => None,
     };
     let stop_clone = stop.clone();
@@ -109,7 +118,7 @@ pub fn spawn_server(config: ServerConfig) -> std::io::Result<ServerHandle> {
     let join = std::thread::Builder::new()
         .name("seam-signaling".into())
         .spawn(move || {
-            signaling::serve_loop(listener, config, tls_cfg, stop_clone);
+            signaling::serve_loop(listener, config, tls_cfg, wayland_handle, stop_clone);
         })?;
 
     Ok(ServerHandle {
