@@ -21,6 +21,7 @@ mod imp {
 
     pub fn spawn_wayland_compositor(
         _socket: Option<String>,
+        _xwayland: bool,
         _stop: Arc<AtomicBool>,
     ) -> std::io::Result<(WaylandCompositorHandle, JoinHandle<()>)> {
         Err(std::io::Error::new(
@@ -116,6 +117,7 @@ mod imp {
     };
 
     use crate::source::WindowSource;
+    use crate::xwayland::{spawn_xwayland_bridge, XWaylandCmd, XWaylandEvent};
 
     /// Snapshot of a live Wayland window published by the compositor thread.
     #[derive(Clone)]
@@ -510,9 +512,25 @@ mod imp {
         resource: WlSurface,
         pending_buffer: Option<Option<WlBuffer>>,
         current_buffer: Option<WlBuffer>,
+        /// Cached RGBA frame for an XWayland surface that committed before `WL_SURFACE_ID` arrived.
+        pending_unpaired_frame: Option<(u16, u16, Arc<Vec<u8>>)>,
         frame_callbacks: Vec<WlCallback>,
         buffer_scale: i32,
         win_id: Option<u32>,
+    }
+
+    struct XWaylandWindowState {
+        win_id: u32,
+        surface_id: Option<ObjectId>,
+        override_redirect: bool,
+        is_popup: bool,
+        parent_xid: Option<u32>,
+        x: i32,
+        y: i32,
+        w: u16,
+        h: u16,
+        title: String,
+        app_id: String,
     }
 
     enum XdgRole {
@@ -555,6 +573,10 @@ mod imp {
         win_to_xdg: HashMap<u32, ObjectId>,
         toplevel_to_xdg: HashMap<ObjectId, ObjectId>,
         popup_to_xdg: HashMap<ObjectId, ObjectId>,
+        xwayland_client_id: Option<ClientId>,
+        xwayland_windows: HashMap<u32, XWaylandWindowState>,
+        win_to_xid: HashMap<u32, u32>,
+        xwl_cmd_tx: Option<mpsc::Sender<XWaylandCmd>>,
         positioners: HashMap<ObjectId, PositionerData>,
         pointers: Vec<WlPointer>,
         keyboards: Vec<WlKeyboard>,
@@ -583,6 +605,10 @@ mod imp {
                 win_to_xdg: HashMap::new(),
                 toplevel_to_xdg: HashMap::new(),
                 popup_to_xdg: HashMap::new(),
+                xwayland_client_id: None,
+                xwayland_windows: HashMap::new(),
+                win_to_xid: HashMap::new(),
+                xwl_cmd_tx: None,
                 positioners: HashMap::new(),
                 pointers: Vec::new(),
                 keyboards: Vec::new(),
@@ -699,8 +725,42 @@ mod imp {
             }
 
             let Some(win_id) = win_id else {
+                // XWayland may attach and commit a buffer before its WM ClientMessage
+                // `WL_SURFACE_ID` arrives. Cache the frame and release the buffer now so
+                // Xwayland never stalls waiting for wl_buffer.release.
+                let is_xwl = self
+                    .surfaces
+                    .get(surf_id)
+                    .and_then(|s| s.resource.client())
+                    .map(|c| Some(c.id()) == self.xwayland_client_id)
+                    .unwrap_or(false);
+                if is_xwl {
+                    match attached {
+                        Some(Some(buf)) => {
+                            let decoded = self.buffers.get(&buf.id()).and_then(|bd| {
+                                let w = bd.width.min(u16::MAX as u32) as u16;
+                                let h = bd.height.min(u16::MAX as u32) as u16;
+                                copy_shm_buffer_to_rgba(bd).map(|rgba| (w, h, Arc::new(rgba)))
+                            });
+                            buf.release();
+                            if let Some(surf) = self.surfaces.get_mut(surf_id) {
+                                surf.pending_unpaired_frame = decoded;
+                            }
+                        }
+                        Some(None) => {
+                            if let Some(surf) = self.surfaces.get_mut(surf_id) {
+                                surf.pending_unpaired_frame = None;
+                            }
+                        }
+                        None => {}
+                    }
+                }
                 return;
             };
+            if let Some(&xid) = self.win_to_xid.get(&win_id) {
+                self.commit_xwayland_surface(xid, win_id, attached, scale, dh);
+                return;
+            }
             let Some(xdg_id) = self.win_to_xdg.get(&win_id).cloned() else {
                 return;
             };
@@ -903,9 +963,320 @@ mod imp {
         }
 
         fn surface_for_win(&self, win_id: u32) -> Option<WlSurface> {
-            let xdg_id = self.win_to_xdg.get(&win_id)?;
-            let xs = self.xdg_surfaces.get(xdg_id)?;
-            self.surfaces.get(&xs.surface_id).map(|s| s.resource.clone())
+            if let Some(xdg_id) = self.win_to_xdg.get(&win_id) {
+                let xs = self.xdg_surfaces.get(xdg_id)?;
+                return self.surfaces.get(&xs.surface_id).map(|s| s.resource.clone());
+            }
+            let xid = self.win_to_xid.get(&win_id)?;
+            let sid = self.xwayland_windows.get(xid)?.surface_id.as_ref()?;
+            self.surfaces.get(sid).map(|s| s.resource.clone())
+        }
+
+        fn commit_xwayland_surface(
+            &mut self,
+            xid: u32,
+            win_id: u32,
+            attached: Option<Option<WlBuffer>>,
+            scale: f32,
+            dh: &DisplayHandle,
+        ) {
+            let buf = match attached {
+                None => return,
+                Some(None) => {
+                    self.remove_window(win_id);
+                    return;
+                }
+                Some(Some(buf)) => buf,
+            };
+            let decoded = self.buffers.get(&buf.id()).and_then(|bd| {
+                let w = bd.width.min(u16::MAX as u32) as u16;
+                let h = bd.height.min(u16::MAX as u32) as u16;
+                copy_shm_buffer_to_rgba(bd).map(|rgba| (w, h, Arc::new(rgba)))
+            });
+            buf.release();
+            let Some((w, h, rgba)) = decoded else {
+                return;
+            };
+            if w == 0 || h == 0 {
+                self.remove_window(win_id);
+                return;
+            }
+            self.publish_xwayland_frame(xid, w, h, scale, rgba, dh);
+        }
+
+        fn build_xwayland_meta(&self, xid: u32, w: u16, h: u16, scale: f32) -> Option<WindowMeta> {
+            let xw = self.xwayland_windows.get(&xid)?;
+            let (parent_id, rel_x, rel_y) = if xw.is_popup {
+                if let Some(pxid) = xw.parent_xid {
+                    if let Some(parent) = self.xwayland_windows.get(&pxid) {
+                        (Some(parent.win_id), xw.x - parent.x, xw.y - parent.y)
+                    } else {
+                        (None, xw.x, xw.y)
+                    }
+                } else {
+                    (None, xw.x, xw.y)
+                }
+            } else {
+                (None, 0, 0)
+            };
+            let title = if !xw.title.is_empty() {
+                xw.title.clone()
+            } else if !xw.app_id.is_empty() {
+                xw.app_id.clone()
+            } else {
+                format!("X11 Window 0x{xid:x}")
+            };
+            let app_id = if !xw.app_id.is_empty() {
+                xw.app_id.clone()
+            } else {
+                "xwayland".into()
+            };
+            Some(WindowMeta {
+                win_id: xw.win_id,
+                kind: if xw.is_popup {
+                    WindowKind::Popup
+                } else {
+                    WindowKind::Toplevel
+                },
+                parent_id,
+                rel_x,
+                rel_y,
+                w,
+                h,
+                scale,
+                title,
+                app_id,
+                accept_focus: !xw.override_redirect,
+                input_region: None,
+            })
+        }
+
+        fn publish_xwayland_frame(
+            &mut self,
+            xid: u32,
+            w: u16,
+            h: u16,
+            scale: f32,
+            rgba: Arc<Vec<u8>>,
+            dh: &DisplayHandle,
+        ) {
+            if let Some(xw) = self.xwayland_windows.get_mut(&xid) {
+                xw.w = w;
+                xw.h = h;
+            }
+            let Some(meta) = self.build_xwayland_meta(xid, w, h, scale) else {
+                return;
+            };
+            let win_id = meta.win_id;
+            let mut is_new_toplevel = false;
+            if let Ok(mut shared) = self.shared.lock() {
+                if let Some(existing) = shared.windows.get_mut(&win_id) {
+                    let meta_changed = existing.meta.w != meta.w
+                        || existing.meta.h != meta.h
+                        || existing.meta.title != meta.title
+                        || existing.meta.rel_x != meta.rel_x
+                        || existing.meta.rel_y != meta.rel_y;
+                    existing.meta = meta;
+                    existing.rgba = rgba;
+                    existing.frame_seq = existing.frame_seq.wrapping_add(1);
+                    if meta_changed {
+                        existing.meta_seq = existing.meta_seq.wrapping_add(1);
+                    }
+                } else {
+                    is_new_toplevel = meta.kind == WindowKind::Toplevel && meta.accept_focus;
+                    tracing::info!(
+                        "xwayland window mapped: win={win_id} xid=0x{xid:x} kind={:?} {}x{} title={:?} app_id={:?}",
+                        meta.kind,
+                        meta.w,
+                        meta.h,
+                        meta.title,
+                        meta.app_id
+                    );
+                    shared.windows.insert(
+                        win_id,
+                        WindowSnapshot {
+                            meta,
+                            rgba,
+                            frame_seq: 1,
+                            meta_seq: 1,
+                        },
+                    );
+                }
+            }
+            if is_new_toplevel && self.focused_win.is_none() {
+                self.set_keyboard_focus(Some(win_id), dh);
+            }
+        }
+
+        fn handle_xwayland_event(&mut self, ev: XWaylandEvent, dh: &DisplayHandle) {
+            match ev {
+                XWaylandEvent::WindowMapped {
+                    xid,
+                    override_redirect,
+                    parent_xid,
+                    x,
+                    y,
+                    w,
+                    h,
+                    title,
+                    app_id,
+                    is_popup,
+                } => {
+                    if let Some(existing) = self.xwayland_windows.get_mut(&xid) {
+                        existing.override_redirect = override_redirect;
+                        existing.is_popup = is_popup;
+                        existing.parent_xid = parent_xid;
+                        existing.x = x;
+                        existing.y = y;
+                        existing.w = w;
+                        existing.h = h;
+                        existing.title = title;
+                        existing.app_id = app_id;
+                    } else {
+                        let win_id = self.alloc_win_id();
+                        self.win_to_xid.insert(win_id, xid);
+                        self.xwayland_windows.insert(
+                            xid,
+                            XWaylandWindowState {
+                                win_id,
+                                surface_id: None,
+                                override_redirect,
+                                is_popup,
+                                parent_xid,
+                                x,
+                                y,
+                                w,
+                                h,
+                                title,
+                                app_id,
+                            },
+                        );
+                    }
+                }
+                XWaylandEvent::PairSurface {
+                    xid,
+                    surface_protocol_id,
+                } => {
+                    let Some(xwl_cid) = self.xwayland_client_id.clone() else {
+                        return;
+                    };
+                    let matched_sid = self
+                        .surfaces
+                        .iter()
+                        .find(|(_, s)| {
+                            s.resource.id().protocol_id() == surface_protocol_id
+                                && s.resource.client().map(|c| c.id()) == Some(xwl_cid.clone())
+                        })
+                        .map(|(sid, _)| sid.clone());
+                    let Some(sid) = matched_sid else {
+                        tracing::debug!(
+                            "xwayland PairSurface: surface protocol_id={surface_protocol_id} not found for xid=0x{xid:x}"
+                        );
+                        return;
+                    };
+                    let mut old_sid = None;
+                    let win_id = if let Some(xw) = self.xwayland_windows.get_mut(&xid) {
+                        old_sid = xw.surface_id.replace(sid.clone());
+                        xw.win_id
+                    } else {
+                        let wid = self.alloc_win_id();
+                        self.win_to_xid.insert(wid, xid);
+                        self.xwayland_windows.insert(
+                            xid,
+                            XWaylandWindowState {
+                                win_id: wid,
+                                surface_id: Some(sid.clone()),
+                                override_redirect: false,
+                                is_popup: false,
+                                parent_xid: None,
+                                x: 0,
+                                y: 0,
+                                w: 1,
+                                h: 1,
+                                title: String::new(),
+                                app_id: String::new(),
+                            },
+                        );
+                        wid
+                    };
+                    if let Some(prev) = old_sid {
+                        if prev != sid {
+                            if let Some(prev_surf) = self.surfaces.get_mut(&prev) {
+                                if prev_surf.win_id == Some(win_id) {
+                                    prev_surf.win_id = None;
+                                }
+                            }
+                        }
+                    }
+                    let mut cached = None;
+                    let mut scale = 1.0f32;
+                    if let Some(surf) = self.surfaces.get_mut(&sid) {
+                        surf.win_id = Some(win_id);
+                        scale = surf.buffer_scale.max(1) as f32;
+                        cached = surf.pending_unpaired_frame.take();
+                    }
+                    if let Some((w, h, rgba)) = cached {
+                        if w > 0 && h > 0 {
+                            self.publish_xwayland_frame(xid, w, h, scale, rgba, dh);
+                        }
+                    }
+                }
+                XWaylandEvent::WindowGeometry { xid, x, y, w, h } => {
+                    let Some(xw) = self.xwayland_windows.get_mut(&xid) else {
+                        return;
+                    };
+                    xw.x = x;
+                    xw.y = y;
+                    xw.w = w;
+                    xw.h = h;
+                    let win_id = xw.win_id;
+                    if let Some(meta) = self.build_xwayland_meta(xid, w, h, 1.0) {
+                        if let Ok(mut shared) = self.shared.lock() {
+                            if let Some(snap) = shared.windows.get_mut(&win_id) {
+                                if snap.meta.rel_x != meta.rel_x || snap.meta.rel_y != meta.rel_y {
+                                    snap.meta.rel_x = meta.rel_x;
+                                    snap.meta.rel_y = meta.rel_y;
+                                    snap.meta_seq = snap.meta_seq.wrapping_add(1);
+                                }
+                            }
+                        }
+                    }
+                }
+                XWaylandEvent::WindowTitle { xid, title } => {
+                    let Some(xw) = self.xwayland_windows.get_mut(&xid) else {
+                        return;
+                    };
+                    xw.title = title;
+                    let win_id = xw.win_id;
+                    let new_title = if !xw.title.is_empty() {
+                        xw.title.clone()
+                    } else if !xw.app_id.is_empty() {
+                        xw.app_id.clone()
+                    } else {
+                        format!("X11 Window 0x{xid:x}")
+                    };
+                    if let Ok(mut shared) = self.shared.lock() {
+                        if let Some(snap) = shared.windows.get_mut(&win_id) {
+                            if snap.meta.title != new_title {
+                                snap.meta.title = new_title;
+                                snap.meta_seq = snap.meta_seq.wrapping_add(1);
+                            }
+                        }
+                    }
+                }
+                XWaylandEvent::WindowUnmapped { xid } => {
+                    if let Some(xw) = self.xwayland_windows.remove(&xid) {
+                        self.win_to_xid.remove(&xw.win_id);
+                        if let Some(sid) = xw.surface_id {
+                            if let Some(surf) = self.surfaces.get_mut(&sid) {
+                                surf.win_id = None;
+                                surf.pending_unpaired_frame = None;
+                            }
+                        }
+                        self.remove_window(xw.win_id);
+                    }
+                }
+            }
         }
 
         fn send_selection_to_client(&mut self, client: &Client, dh: &DisplayHandle) {
@@ -1006,6 +1377,11 @@ mod imp {
                         }
                     }
                     self.focused_win = Some(new_id);
+                    if let Some(&xid) = self.win_to_xid.get(&new_id) {
+                        if let Some(ref tx) = self.xwl_cmd_tx {
+                            let _ = tx.send(XWaylandCmd::Focus { xid });
+                        }
+                    }
                     if let Some(client) = new_surf.client() {
                         self.send_selection_to_client(&client, dh);
                     }
@@ -1166,6 +1542,16 @@ mod imp {
                     }
                 }
                 C2S::WindowResize { win_id, w, h, .. } => {
+                    if let Some(&xid) = self.win_to_xid.get(&win_id) {
+                        if let Some(ref tx) = self.xwl_cmd_tx {
+                            let _ = tx.send(XWaylandCmd::Resize {
+                                xid,
+                                w: w.max(1),
+                                h: h.max(1),
+                            });
+                        }
+                        return;
+                    }
                     let Some(xdg_id) = self.win_to_xdg.get(&win_id).cloned() else {
                         return;
                     };
@@ -1180,6 +1566,12 @@ mod imp {
                     }
                 }
                 C2S::WindowClose { win_id } => {
+                    if let Some(&xid) = self.win_to_xid.get(&win_id) {
+                        if let Some(ref tx) = self.xwl_cmd_tx {
+                            let _ = tx.send(XWaylandCmd::Close { xid });
+                        }
+                        return;
+                    }
                     let Some(xdg_id) = self.win_to_xdg.get(&win_id).cloned() else {
                         return;
                     };
@@ -1477,6 +1869,7 @@ xkb_symbols "(unnamed)" {
                             resource: surf,
                             pending_buffer: None,
                             current_buffer: None,
+                            pending_unpaired_frame: None,
                             frame_callbacks: Vec::new(),
                             buffer_scale: 1,
                             win_id: None,
@@ -2024,6 +2417,13 @@ xkb_symbols "(unnamed)" {
                 wl_surface::Request::Destroy => {
                     if let Some(s) = state.surfaces.remove(&sid) {
                         if let Some(wid) = s.win_id {
+                            if let Some(&xid) = state.win_to_xid.get(&wid) {
+                                if let Some(xw) = state.xwayland_windows.get_mut(&xid) {
+                                    if xw.surface_id.as_ref() == Some(&sid) {
+                                        xw.surface_id = None;
+                                    }
+                                }
+                            }
                             state.remove_window(wid);
                         }
                     }
@@ -2620,6 +3020,7 @@ xkb_symbols "(unnamed)" {
     /// Starts the persistent rootless Wayland compositor on `$XDG_RUNTIME_DIR/<socket>`.
     pub fn spawn_wayland_compositor(
         socket: Option<String>,
+        xwayland: bool,
         stop: Arc<AtomicBool>,
     ) -> std::io::Result<(WaylandCompositorHandle, JoinHandle<()>)> {
         let runtime_dir = ensure_xdg_runtime_dir()?;
@@ -2645,8 +3046,14 @@ xkb_symbols "(unnamed)" {
         let shared = Arc::new(Mutex::new(SharedState::default()));
         let (input_tx, input_rx) = mpsc::channel::<C2S>();
 
+        let mut xwl_bridge = if xwayland {
+            Some(spawn_xwayland_bridge(socket_name.clone(), stop.clone())?)
+        } else {
+            None
+        };
+
         tracing::info!(
-            "seam-wayland rootless compositor listening on WAYLAND_DISPLAY={socket_name} (XDG_RUNTIME_DIR={runtime_dir})"
+            "seam-wayland rootless compositor listening on WAYLAND_DISPLAY={socket_name} xwayland={xwayland} (XDG_RUNTIME_DIR={runtime_dir})"
         );
 
         let shared_w = shared.clone();
@@ -2674,6 +3081,26 @@ xkb_symbols "(unnamed)" {
 
                 let client_disconnected = Arc::new(AtomicBool::new(false));
                 let mut state = CompositorState::new(shared_w);
+
+                // Register Xwayland's pre-connected Wayland client socket immediately so
+                // Xwayland can complete its registry handshake and emit its DISPLAY number.
+                if let Some(ref mut bridge) = xwl_bridge {
+                    if let Some(stream) = bridge.wl_client_stream.take() {
+                        let data = Arc::new(SeamClientData {
+                            disconnected: client_disconnected.clone(),
+                        });
+                        match dh.insert_client(stream, data) {
+                            Ok(client) => {
+                                state.xwayland_client_id = Some(client.id());
+                                state.xwl_cmd_tx = Some(bridge.cmd_tx.clone());
+                            }
+                            Err(e) => {
+                                tracing::error!("insert Xwayland client failed: {e}");
+                            }
+                        }
+                    }
+                }
+
                 while !stop.load(Ordering::SeqCst) {
                     // Accept any waiting Wayland clients (non-blocking).
                     while let Ok(Some(stream)) = listener.accept() {
@@ -2682,6 +3109,12 @@ xkb_symbols "(unnamed)" {
                         });
                         if let Err(e) = dh.insert_client(stream, data) {
                             tracing::warn!("insert Wayland client failed: {e}");
+                        }
+                    }
+                    // Drain XWayland WM events (window map/pair/geometry/title/unmap).
+                    if let Some(ref bridge) = xwl_bridge {
+                        while let Ok(ev) = bridge.event_rx.try_recv() {
+                            state.handle_xwayland_event(ev, &dh);
                         }
                     }
                     // Drain C2S input from active WebRTC session.
@@ -2698,6 +3131,7 @@ xkb_symbols "(unnamed)" {
                     let _ = display.flush_clients();
                     thread::sleep(Duration::from_millis(4));
                 }
+                drop(xwl_bridge);
                 tracing::info!("seam-wayland compositor stopped ({sock_log})");
             })?;
 
@@ -3028,6 +3462,55 @@ xkb_symbols "(unnamed)" {
                 "newer".into(),
             ))));
             assert!(shared.drain_outbound().is_empty());
+        }
+
+        #[test]
+        fn xwayland_meta_computes_popup_relative_coords_and_focus_policy() {
+            let shared = Arc::new(Mutex::new(SharedState::default()));
+            let mut state = CompositorState::new(shared);
+            state.xwayland_windows.insert(
+                0x100,
+                XWaylandWindowState {
+                    win_id: 1,
+                    surface_id: None,
+                    override_redirect: false,
+                    is_popup: false,
+                    parent_xid: None,
+                    x: 100,
+                    y: 200,
+                    w: 800,
+                    h: 600,
+                    title: "WeChat".into(),
+                    app_id: "wechat".into(),
+                },
+            );
+            state.xwayland_windows.insert(
+                0x200,
+                XWaylandWindowState {
+                    win_id: 2,
+                    surface_id: None,
+                    override_redirect: true,
+                    is_popup: true,
+                    parent_xid: Some(0x100),
+                    x: 140,
+                    y: 250,
+                    w: 180,
+                    h: 220,
+                    title: String::new(),
+                    app_id: "wechat".into(),
+                },
+            );
+
+            let top = state.build_xwayland_meta(0x100, 800, 600, 1.0).unwrap();
+            assert_eq!(top.kind, WindowKind::Toplevel);
+            assert!(top.accept_focus);
+            assert_eq!(top.title, "WeChat");
+
+            let pop = state.build_xwayland_meta(0x200, 180, 220, 1.0).unwrap();
+            assert_eq!(pop.kind, WindowKind::Popup);
+            assert_eq!(pop.parent_id, Some(1));
+            assert_eq!((pop.rel_x, pop.rel_y), (40, 50));
+            assert!(!pop.accept_focus);
         }
     }
 }
