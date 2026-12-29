@@ -3076,7 +3076,7 @@ xkb_symbols "(unnamed)" {
 
     impl GlobalDispatch<WlOutput, ()> for CompositorState {
         fn bind(
-            _state: &mut Self,
+            state: &mut Self,
             _handle: &DisplayHandle,
             _client: &Client,
             resource: New<WlOutput>,
