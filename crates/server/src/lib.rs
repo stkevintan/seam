@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod dmabuf;
 pub mod encoder;
 pub mod scene;
 pub mod session;

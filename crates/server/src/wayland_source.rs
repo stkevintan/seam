@@ -76,6 +76,11 @@ mod imp {
         BulkAssembler, BulkKind, C2S, MAX_BULK_BYTES, Rect, S2C, WindowKind, WindowMeta,
         WindowMetaPatch, split_bulk_s2c,
     };
+    use wayland_protocols::wp::linux_dmabuf::zv1::server::{
+        zwp_linux_buffer_params_v1::{self, Error as DmabufParamsError, Flags as DmabufFlags, ZwpLinuxBufferParamsV1},
+        zwp_linux_dmabuf_feedback_v1::{self, TrancheFlags, ZwpLinuxDmabufFeedbackV1},
+        zwp_linux_dmabuf_v1::{self, ZwpLinuxDmabufV1},
+    };
     use wayland_protocols::wp::text_input::zv3::server::{
         zwp_text_input_manager_v3::{self, ZwpTextInputManagerV3},
         zwp_text_input_v3::{self, ZwpTextInputV3},
@@ -116,6 +121,11 @@ mod imp {
         Resource, WEnum,
     };
 
+    use crate::dmabuf::{
+        build_format_table_memfd, encode_tranche_indices, is_supported_drm_format,
+        DmabufBufferData, DmabufContext, DmabufPlane, MAX_DMABUF_DIM, MAX_DMABUF_PLANES,
+        SUPPORTED_DRM_FORMATS,
+    };
     use crate::source::WindowSource;
     use crate::xwayland::{spawn_xwayland_bridge, XWaylandCmd, XWaylandEvent};
 
@@ -469,6 +479,34 @@ mod imp {
         format: ShmFormat,
     }
 
+    #[derive(Clone)]
+    enum BufferData {
+        Shm(ShmBufferData),
+        Dmabuf {
+            resource: WlBuffer,
+            data: Arc<DmabufBufferData>,
+        },
+    }
+
+    impl BufferData {
+        fn is_alive(&self) -> bool {
+            match self {
+                BufferData::Shm(b) => b.resource.is_alive(),
+                BufferData::Dmabuf { resource, .. } => resource.is_alive(),
+            }
+        }
+    }
+
+    struct DmabufParamsState {
+        planes: Vec<DmabufPlane>,
+        used: bool,
+    }
+
+    enum DmabufParamsFailure {
+        ProtocolError,
+        SoftFail(&'static str),
+    }
+
     #[derive(Clone, Default)]
     struct PositionerData {
         width: i32,
@@ -568,7 +606,9 @@ mod imp {
         next_transfer_id: u32,
         shared: Arc<Mutex<SharedState>>,
         surfaces: HashMap<ObjectId, SurfaceState>,
-        buffers: HashMap<ObjectId, ShmBufferData>,
+        buffers: HashMap<ObjectId, BufferData>,
+        dmabuf: DmabufContext,
+        dmabuf_params: HashMap<ObjectId, DmabufParamsState>,
         xdg_surfaces: HashMap<ObjectId, XdgSurfaceState>,
         win_to_xdg: HashMap<u32, ObjectId>,
         toplevel_to_xdg: HashMap<ObjectId, ObjectId>,
@@ -603,6 +643,8 @@ mod imp {
                 shared,
                 surfaces: HashMap::new(),
                 buffers: HashMap::new(),
+                dmabuf: DmabufContext::new(),
+                dmabuf_params: HashMap::new(),
                 xdg_surfaces: HashMap::new(),
                 win_to_xdg: HashMap::new(),
                 toplevel_to_xdg: HashMap::new(),
@@ -656,6 +698,127 @@ mod imp {
             self.start_time.elapsed().as_millis() as u32
         }
 
+        fn decode_buffer_rgba(&self, buf: &WlBuffer) -> Option<(u16, u16, Vec<u8>)> {
+            match self.buffers.get(&buf.id())? {
+                BufferData::Shm(bd) => {
+                    let w = bd.width.min(u16::MAX as u32) as u16;
+                    let h = bd.height.min(u16::MAX as u32) as u16;
+                    copy_shm_buffer_to_rgba(bd).map(|rgba| (w, h, rgba))
+                }
+                BufferData::Dmabuf { data: bd, .. } => {
+                    let w = bd.width.min(u16::MAX as u32) as u16;
+                    let h = bd.height.min(u16::MAX as u32) as u16;
+                    self.dmabuf.read_to_rgba(bd).map(|rgba| (w, h, rgba))
+                }
+            }
+        }
+
+        fn send_dmabuf_feedback(&self, fb: &ZwpLinuxDmabufFeedbackV1) {
+            let Some(dev) = self.dmabuf.drm_device else {
+                fb.done();
+                return;
+            };
+            let dev_bytes = dev.to_ne_bytes().to_vec();
+            fb.main_device(dev_bytes.clone());
+            match build_format_table_memfd(&self.dmabuf.advertised_pairs) {
+                Ok((fd, table_size)) => {
+                    fb.format_table(fd.as_fd(), table_size);
+                    fb.tranche_target_device(dev_bytes);
+                    fb.tranche_formats(encode_tranche_indices(self.dmabuf.advertised_pairs.len()));
+                    fb.tranche_flags(TrancheFlags::empty());
+                    fb.tranche_done();
+                }
+                Err(e) => {
+                    tracing::warn!("wayland dmabuf format_table memfd failed: {e}");
+                }
+            }
+            fb.done();
+        }
+
+        fn finalize_dmabuf_params(
+            &mut self,
+            pid: &ObjectId,
+            resource: &ZwpLinuxBufferParamsV1,
+            width: i32,
+            height: i32,
+            format: u32,
+            flags: WEnum<DmabufFlags>,
+        ) -> Result<DmabufBufferData, DmabufParamsFailure> {
+            let Some(entry) = self.dmabuf_params.get_mut(pid) else {
+                return Err(DmabufParamsFailure::SoftFail("dmabuf params state missing"));
+            };
+            if entry.used {
+                resource.post_error(
+                    DmabufParamsError::AlreadyUsed,
+                    "zwp_linux_buffer_params_v1 already used",
+                );
+                return Err(DmabufParamsFailure::ProtocolError);
+            }
+            entry.used = true;
+            let mut planes = std::mem::take(&mut entry.planes);
+
+            if width <= 0
+                || height <= 0
+                || (width as u32) > MAX_DMABUF_DIM
+                || (height as u32) > MAX_DMABUF_DIM
+            {
+                resource.post_error(
+                    DmabufParamsError::InvalidDimensions,
+                    "invalid dmabuf width or height",
+                );
+                return Err(DmabufParamsFailure::ProtocolError);
+            }
+            if planes.is_empty() {
+                resource.post_error(
+                    DmabufParamsError::Incomplete,
+                    "no dmabuf planes added",
+                );
+                return Err(DmabufParamsFailure::ProtocolError);
+            }
+            planes.sort_by_key(|p| p.plane_idx);
+            for (expected, p) in planes.iter().enumerate() {
+                if p.plane_idx as usize != expected {
+                    resource.post_error(
+                        DmabufParamsError::Incomplete,
+                        "non-contiguous dmabuf plane indices",
+                    );
+                    return Err(DmabufParamsFailure::ProtocolError);
+                }
+            }
+            let first_mod = planes[0].modifier;
+            if planes.iter().any(|p| p.modifier != first_mod) {
+                resource.post_error(
+                    DmabufParamsError::InvalidFormat,
+                    "dmabuf planes have inconsistent modifiers",
+                );
+                return Err(DmabufParamsFailure::ProtocolError);
+            }
+            let flag_bits = match flags {
+                WEnum::Value(f) => f.bits(),
+                WEnum::Unknown(bits) => bits,
+            };
+            // Reject interlaced (0x2) and bottom-first (0x4); accept Y_INVERT (0x1).
+            if flag_bits & 0x6 != 0 {
+                return Err(DmabufParamsFailure::SoftFail(
+                    "interlaced dmabuf flags are not supported",
+                ));
+            }
+            if !is_supported_drm_format(format) {
+                return Err(DmabufParamsFailure::SoftFail("unsupported DRM fourcc format"));
+            }
+            let min_stride = (width as u32).saturating_mul(4);
+            if planes[0].stride < min_stride {
+                return Err(DmabufParamsFailure::SoftFail("dmabuf plane 0 stride too small"));
+            }
+            Ok(DmabufBufferData {
+                width: width as u32,
+                height: height as u32,
+                format,
+                y_invert: (flag_bits & 0x1) != 0,
+                planes,
+            })
+        }
+
         fn next_serial(&mut self) -> u32 {
             let s = self.next_serial;
             self.next_serial = self.next_serial.wrapping_add(1).max(1);
@@ -685,7 +848,7 @@ mod imp {
                 .collect();
             self.xdg_surfaces.retain(|_, xs| xs.resource.is_alive());
             self.surfaces.retain(|_, s| s.resource.is_alive());
-            self.buffers.retain(|_, b| b.resource.is_alive());
+            self.buffers.retain(|_, b| b.is_alive());
             self.data_sources.retain(|_, ds| ds.resource.is_alive());
             self.data_offers.retain(|_, o| o.resource.is_alive());
             self.win_to_xdg.retain(|_, xid| self.xdg_surfaces.contains_key(xid));
@@ -759,11 +922,9 @@ mod imp {
                 if is_xwl {
                     match attached {
                         Some(Some(buf)) => {
-                            let decoded = self.buffers.get(&buf.id()).and_then(|bd| {
-                                let w = bd.width.min(u16::MAX as u32) as u16;
-                                let h = bd.height.min(u16::MAX as u32) as u16;
-                                copy_shm_buffer_to_rgba(bd).map(|rgba| (w, h, Arc::new(rgba)))
-                            });
+                            let decoded = self
+                                .decode_buffer_rgba(&buf)
+                                .map(|(w, h, rgba)| (w, h, Arc::new(rgba)));
                             buf.release();
                             if let Some(surf) = self.surfaces.get_mut(surf_id) {
                                 surf.pending_unpaired_frame = decoded;
@@ -850,23 +1011,12 @@ mod imp {
                 Some(Some(buf)) => buf,
             };
 
-            let Some(buf_data) = self.buffers.get(&buf.id()).cloned() else {
-                buf.release();
-                return;
-            };
-
-            let rgba = match copy_shm_buffer_to_rgba(&buf_data) {
-                Some(px) => px,
-                None => {
-                    buf.release();
-                    return;
-                }
-            };
+            let decoded = self.decode_buffer_rgba(&buf);
             // Release immediately because we copied the pixels into our snapshot.
             buf.release();
-
-            let w = buf_data.width.min(u16::MAX as u32) as u16;
-            let h = buf_data.height.min(u16::MAX as u32) as u16;
+            let Some((w, h, rgba)) = decoded else {
+                return;
+            };
             if w == 0 || h == 0 {
                 self.remove_window(win_id);
                 return;
@@ -1010,11 +1160,9 @@ mod imp {
                 }
                 Some(Some(buf)) => buf,
             };
-            let decoded = self.buffers.get(&buf.id()).and_then(|bd| {
-                let w = bd.width.min(u16::MAX as u32) as u16;
-                let h = bd.height.min(u16::MAX as u32) as u16;
-                copy_shm_buffer_to_rgba(bd).map(|rgba| (w, h, Arc::new(rgba)))
-            });
+            let decoded = self
+                .decode_buffer_rgba(&buf)
+                .map(|(w, h, rgba)| (w, h, Arc::new(rgba)));
             buf.release();
             let Some((w, h, rgba)) = decoded else {
                 return;
@@ -2623,7 +2771,7 @@ xkb_symbols "(unnamed)" {
                     if offset >= 0 && width > 0 && height > 0 && stride > 0 {
                         state.buffers.insert(
                             buf.id(),
-                            ShmBufferData {
+                            BufferData::Shm(ShmBufferData {
                                 resource: buf,
                                 pool: data.clone(),
                                 offset: offset as usize,
@@ -2631,7 +2779,7 @@ xkb_symbols "(unnamed)" {
                                 height: height as u32,
                                 stride: stride as usize,
                                 format: fmt,
-                            },
+                            }),
                         );
                     } else {
                         resource.post_error(
@@ -2679,6 +2827,214 @@ xkb_symbols "(unnamed)" {
             _data: &(),
         ) {
             state.buffers.remove(&resource.id());
+        }
+    }
+
+    impl GlobalDispatch<ZwpLinuxDmabufV1, ()> for CompositorState {
+        fn bind(
+            state: &mut Self,
+            _handle: &DisplayHandle,
+            _client: &Client,
+            resource: New<ZwpLinuxDmabufV1>,
+            _global_data: &(),
+            data_init: &mut DataInit<'_, Self>,
+        ) {
+            let dmabuf = data_init.init(resource, ());
+            // Per linux-dmabuf-v1 spec, v1-v3 clients receive format/modifier events on bind;
+            // v4+ clients query formats via get_default_feedback / get_surface_feedback.
+            if dmabuf.version() < 4 {
+                for &fmt in &SUPPORTED_DRM_FORMATS {
+                    dmabuf.format(fmt);
+                }
+                if dmabuf.version() >= 3 {
+                    for &(fmt, modifier) in &state.dmabuf.advertised_pairs {
+                        dmabuf.modifier(
+                            fmt,
+                            (modifier >> 32) as u32,
+                            (modifier & 0xffff_ffff) as u32,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    impl Dispatch<ZwpLinuxDmabufV1, ()> for CompositorState {
+        fn request(
+            state: &mut Self,
+            _client: &Client,
+            _resource: &ZwpLinuxDmabufV1,
+            request: zwp_linux_dmabuf_v1::Request,
+            _data: &(),
+            _dhandle: &DisplayHandle,
+            data_init: &mut DataInit<'_, Self>,
+        ) {
+            match request {
+                zwp_linux_dmabuf_v1::Request::CreateParams { params_id } => {
+                    let params = data_init.init(params_id, ());
+                    state.dmabuf_params.insert(
+                        params.id(),
+                        DmabufParamsState {
+                            planes: Vec::new(),
+                            used: false,
+                        },
+                    );
+                }
+                zwp_linux_dmabuf_v1::Request::GetDefaultFeedback { id } => {
+                    let fb = data_init.init(id, ());
+                    state.send_dmabuf_feedback(&fb);
+                }
+                zwp_linux_dmabuf_v1::Request::GetSurfaceFeedback { id, .. } => {
+                    let fb = data_init.init(id, ());
+                    state.send_dmabuf_feedback(&fb);
+                }
+                zwp_linux_dmabuf_v1::Request::Destroy => {}
+                _ => {}
+            }
+        }
+    }
+
+    impl Dispatch<ZwpLinuxBufferParamsV1, ()> for CompositorState {
+        fn request(
+            state: &mut Self,
+            client: &Client,
+            resource: &ZwpLinuxBufferParamsV1,
+            request: zwp_linux_buffer_params_v1::Request,
+            _data: &(),
+            dhandle: &DisplayHandle,
+            data_init: &mut DataInit<'_, Self>,
+        ) {
+            let pid = resource.id();
+            match request {
+                zwp_linux_buffer_params_v1::Request::Add {
+                    fd,
+                    plane_idx,
+                    offset,
+                    stride,
+                    modifier_hi,
+                    modifier_lo,
+                } => {
+                    let Some(entry) = state.dmabuf_params.get_mut(&pid) else {
+                        return;
+                    };
+                    if entry.used {
+                        resource.post_error(
+                            DmabufParamsError::AlreadyUsed,
+                            "zwp_linux_buffer_params_v1 already used",
+                        );
+                        return;
+                    }
+                    if (plane_idx as usize) >= MAX_DMABUF_PLANES {
+                        resource.post_error(
+                            DmabufParamsError::PlaneIdx,
+                            "dmabuf plane_idx out of bounds",
+                        );
+                        return;
+                    }
+                    if entry.planes.iter().any(|p| p.plane_idx == plane_idx) {
+                        resource.post_error(
+                            DmabufParamsError::PlaneSet,
+                            "dmabuf plane_idx already set",
+                        );
+                        return;
+                    }
+                    let modifier = ((modifier_hi as u64) << 32) | (modifier_lo as u64);
+                    entry.planes.push(DmabufPlane {
+                        fd,
+                        plane_idx,
+                        offset,
+                        stride,
+                        modifier,
+                    });
+                }
+                zwp_linux_buffer_params_v1::Request::Create {
+                    width,
+                    height,
+                    format,
+                    flags,
+                } => {
+                    match state.finalize_dmabuf_params(&pid, resource, width, height, format, flags)
+                    {
+                        Ok(dmabuf_buf) => {
+                            match client.create_resource::<WlBuffer, (), CompositorState>(
+                                dhandle,
+                                1,
+                                (),
+                            ) {
+                                Ok(buf) => {
+                                    state.buffers.insert(
+                                        buf.id(),
+                                        BufferData::Dmabuf {
+                                            resource: buf.clone(),
+                                            data: Arc::new(dmabuf_buf),
+                                        },
+                                    );
+                                    resource.created(&buf);
+                                }
+                                Err(e) => {
+                                    tracing::warn!("dmabuf create wl_buffer failed: {e}");
+                                    resource.failed();
+                                }
+                            }
+                        }
+                        Err(DmabufParamsFailure::SoftFail(_)) => {
+                            resource.failed();
+                        }
+                        Err(DmabufParamsFailure::ProtocolError) => {}
+                    }
+                }
+                zwp_linux_buffer_params_v1::Request::CreateImmed {
+                    buffer_id,
+                    width,
+                    height,
+                    format,
+                    flags,
+                } => {
+                    let buf = data_init.init(buffer_id, ());
+                    match state.finalize_dmabuf_params(&pid, resource, width, height, format, flags)
+                    {
+                        Ok(dmabuf_buf) => {
+                            state.buffers.insert(
+                                buf.id(),
+                                BufferData::Dmabuf {
+                                    resource: buf,
+                                    data: Arc::new(dmabuf_buf),
+                                },
+                            );
+                        }
+                        Err(DmabufParamsFailure::SoftFail(msg)) => {
+                            resource.post_error(DmabufParamsError::InvalidWlBuffer, msg);
+                        }
+                        Err(DmabufParamsFailure::ProtocolError) => {}
+                    }
+                }
+                zwp_linux_buffer_params_v1::Request::Destroy => {
+                    state.dmabuf_params.remove(&pid);
+                }
+                _ => {}
+            }
+        }
+
+        fn destroyed(
+            state: &mut Self,
+            _client: ClientId,
+            resource: &ZwpLinuxBufferParamsV1,
+            _data: &(),
+        ) {
+            state.dmabuf_params.remove(&resource.id());
+        }
+    }
+
+    impl Dispatch<ZwpLinuxDmabufFeedbackV1, ()> for CompositorState {
+        fn request(
+            _state: &mut Self,
+            _client: &Client,
+            _resource: &ZwpLinuxDmabufFeedbackV1,
+            _request: zwp_linux_dmabuf_feedback_v1::Request,
+            _data: &(),
+            _dhandle: &DisplayHandle,
+            _data_init: &mut DataInit<'_, Self>,
+        ) {
         }
     }
 
@@ -3175,19 +3531,21 @@ xkb_symbols "(unnamed)" {
                         return;
                     }
                 };
+                let client_disconnected = Arc::new(AtomicBool::new(false));
+                let mut state = CompositorState::new(shared_w);
+                let dmabuf_version = if state.dmabuf.drm_device.is_some() { 4 } else { 3 };
+
                 let mut dh = display.handle();
                 dh.create_global::<CompositorState, WlCompositor, _>(4, ());
                 dh.create_global::<CompositorState, WlSubcompositor, _>(1, ());
                 dh.create_global::<CompositorState, WlShm, _>(1, ());
+                dh.create_global::<CompositorState, ZwpLinuxDmabufV1, _>(dmabuf_version, ());
                 dh.create_global::<CompositorState, WlOutput, _>(3, ());
                 dh.create_global::<CompositorState, WlSeat, _>(7, ());
                 dh.create_global::<CompositorState, WlDataDeviceManager, _>(3, ());
                 dh.create_global::<CompositorState, ZwpTextInputManagerV3, _>(1, ());
                 dh.create_global::<CompositorState, XdgWmBase, _>(3, ());
                 dh.create_global::<CompositorState, ZxdgDecorationManagerV1, _>(1, ());
-
-                let client_disconnected = Arc::new(AtomicBool::new(false));
-                let mut state = CompositorState::new(shared_w);
 
                 // Register Xwayland's pre-connected Wayland client socket immediately so
                 // Xwayland can complete its registry handshake and emit its DISPLAY number.
