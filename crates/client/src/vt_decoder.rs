@@ -836,21 +836,24 @@ mod tests {
     fn vt_h264_live_decode_color_and_resize_roundtrip() {
         use crate::decoder::VideoDecoder;
         use seam_proto::AtlasSlot;
-        use seam_server::encoder::H264Encoder;
+        use seam_server::encoder::{OpenH264Encoder, VideoEncoder};
 
         let mut dec = VtH264Decoder::new().expect("VtH264Decoder::new failed");
 
         // Phase 1: 640x360 solid red
-        let mut enc1 = H264Encoder::new_openh264(640, 360).expect("openh264 enc1");
-        let mut red_rgba = vec![0u8; 640 * 360 * 4];
-        for px in red_rgba.chunks_exact_mut(4) {
-            px.copy_from_slice(&[220, 20, 20, 255]);
-        }
+        let mut enc = OpenH264Encoder::new(640, 360, 60, 2_000_000).expect("openh264 enc");
+        let red_rgba = [220u8, 20, 20, 255].repeat(640 * 360);
         let mut decoded1 = None;
-        for i in 0..5 {
-            let au = enc1.encode_rgba(&red_rgba, i == 0).expect("encode red");
-            if let Some(f) = dec.decode_annexb(&au).expect("vt decode red") {
-                decoded1 = Some(f);
+        for epoch in 1..=5u32 {
+            let frames = enc
+                .encode_rgba(&red_rgba, 640, 360, epoch)
+                .expect("encode red");
+            for f in frames {
+                if let Some(d) = dec.decode_annexb(&f.annex_b).expect("vt decode red") {
+                    decoded1 = Some(d);
+                }
+            }
+            if decoded1.is_some() {
                 break;
             }
         }
@@ -869,19 +872,21 @@ mod tests {
         );
 
         // Phase 2: mid-stream resize to 320x240 solid blue
-        let mut enc2 = H264Encoder::new_openh264(320, 240).expect("openh264 enc2");
-        let mut blue_rgba = vec![0u8; 320 * 240 * 4];
-        for px in blue_rgba.chunks_exact_mut(4) {
-            px.copy_from_slice(&[20, 20, 220, 255]);
-        }
+        let blue_rgba = [20u8, 20, 220, 255].repeat(320 * 240);
         let mut decoded2 = None;
-        for i in 0..5 {
-            let au = enc2.encode_rgba(&blue_rgba, i == 0).expect("encode blue");
-            if let Some(f) = dec.decode_annexb(&au).expect("vt decode blue") {
-                if (f.width, f.height) == (320, 240) {
-                    decoded2 = Some(f);
-                    break;
+        for epoch in 6..=10u32 {
+            let frames = enc
+                .encode_rgba(&blue_rgba, 320, 240, epoch)
+                .expect("encode blue");
+            for f in frames {
+                if let Some(d) = dec.decode_annexb(&f.annex_b).expect("vt decode blue") {
+                    if (d.width, d.height) == (320, 240) {
+                        decoded2 = Some(d);
+                    }
                 }
+            }
+            if decoded2.is_some() {
+                break;
             }
         }
         let f2 = decoded2.expect("expected resized 320x240 frame from VideoToolbox");
