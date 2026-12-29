@@ -845,47 +845,73 @@ impl ApplicationHandler for SeamApp {
                     self.suppressed_keys.clear();
                 }
             },
-            WindowEvent::DroppedFile(path) => match std::fs::read(&path) {
-                Ok(bytes) if bytes.is_empty() => {
-                    tracing::warn!("ignoring empty dropped file: {}", path.display());
+            WindowEvent::DroppedFile(path) => {
+                let meta = match std::fs::metadata(&path) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        tracing::warn!("failed inspecting dropped file {}: {e}", path.display());
+                        return;
+                    }
+                };
+                if !meta.is_file() {
+                    tracing::warn!("ignoring non-regular dropped path: {}", path.display());
+                    return;
                 }
-                Ok(bytes) if bytes.len() > MAX_BULK_BYTES => {
+                if meta.len() == 0 {
+                    tracing::warn!("ignoring empty dropped file: {}", path.display());
+                    return;
+                }
+                if meta.len() > MAX_BULK_BYTES as u64 {
                     tracing::warn!(
                         "dropped file {} exceeds {} MiB limit ({} bytes)",
                         path.display(),
                         MAX_BULK_BYTES / (1024 * 1024),
-                        bytes.len()
+                        meta.len()
                     );
+                    return;
                 }
-                Ok(bytes) => {
-                    let name = path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("dropped-file")
-                        .to_string();
-                    let tid = self.next_tid();
-                    let chunks = split_bulk_c2s(
-                        tid,
-                        BulkKind::FileDrop,
-                        remote_id,
-                        &name,
-                        &bytes,
-                    );
-                    tracing::info!(
-                        "file drop client->server: {} ({} bytes, {} chunks) -> win=0x{:x}",
-                        name,
-                        bytes.len(),
-                        chunks.len(),
-                        remote_id
-                    );
-                    for c in chunks {
-                        self.conn.send(c);
+                match std::fs::read(&path) {
+                    Ok(bytes) if bytes.is_empty() => {
+                        tracing::warn!("ignoring empty dropped file: {}", path.display());
+                    }
+                    Ok(bytes) if bytes.len() > MAX_BULK_BYTES => {
+                        tracing::warn!(
+                            "dropped file {} exceeds {} MiB limit ({} bytes)",
+                            path.display(),
+                            MAX_BULK_BYTES / (1024 * 1024),
+                            bytes.len()
+                        );
+                    }
+                    Ok(bytes) => {
+                        let name = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("dropped-file")
+                            .to_string();
+                        let tid = self.next_tid();
+                        let chunks = split_bulk_c2s(
+                            tid,
+                            BulkKind::FileDrop,
+                            remote_id,
+                            &name,
+                            &bytes,
+                        );
+                        tracing::info!(
+                            "file drop client->server: {} ({} bytes, {} chunks) -> win=0x{:x}",
+                            name,
+                            bytes.len(),
+                            chunks.len(),
+                            remote_id
+                        );
+                        for c in chunks {
+                            self.conn.send(c);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("failed reading dropped file {}: {e}", path.display());
                     }
                 }
-                Err(e) => {
-                    tracing::warn!("failed reading dropped file {}: {e}", path.display());
-                }
-            },
+            }
             WindowEvent::RedrawRequested => {
                 if let Some(layout) = self.active_layout.clone() {
                     if let Some(slot) = layout.slots.iter().find(|s| s.win_id == remote_id) {
