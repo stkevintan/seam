@@ -63,7 +63,7 @@ mod imp {
 #[cfg(target_os = "linux")]
 mod imp {
     use std::collections::{HashMap, HashSet};
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
@@ -71,7 +71,14 @@ mod imp {
     use std::time::{Duration, Instant};
 
     use seam_atlas::{AtlasSnapshot, SlackShelfAtlas};
-    use seam_proto::{C2S, S2C, WindowKind, WindowMeta, WindowMetaPatch};
+    use seam_proto::{
+        BulkAssembler, BulkKind, C2S, MAX_BULK_BYTES, Rect, S2C, WindowKind, WindowMeta,
+        WindowMetaPatch, split_bulk_s2c,
+    };
+    use wayland_protocols::wp::text_input::zv3::server::{
+        zwp_text_input_manager_v3::{self, ZwpTextInputManagerV3},
+        zwp_text_input_v3::{self, ZwpTextInputV3},
+    };
     use wayland_protocols::xdg::decoration::zv1::server::{
         zxdg_decoration_manager_v1::{self, ZxdgDecorationManagerV1},
         zxdg_toplevel_decoration_v1::{self, Mode as DecorationMode, ZxdgToplevelDecorationV1},
@@ -179,6 +186,172 @@ mod imp {
     #[derive(Default)]
     struct SharedState {
         windows: HashMap<u32, WindowSnapshot>,
+        outbound_events: Vec<S2C>,
+        /// Latest clipboard bulk transfer chunks (stored separately so a >8 MiB PNG
+        /// split into up to 2048 chunks is never partially evicted by control events).
+        outbound_bulk: Vec<S2C>,
+        clipboard: Option<Arc<ClipboardPayload>>,
+        clipboard_gen: u64,
+    }
+
+    const MAX_OUTBOUND_EVENTS: usize = 512;
+
+    impl SharedState {
+        fn push_outbound_event(&mut self, ev: S2C) {
+            if self.outbound_events.len() >= MAX_OUTBOUND_EVENTS {
+                let drop_n = self.outbound_events.len() - MAX_OUTBOUND_EVENTS + 1;
+                self.outbound_events.drain(..drop_n);
+            }
+            self.outbound_events.push(ev);
+        }
+
+        fn set_outbound_bulk(&mut self, chunks: Vec<S2C>) {
+            self.outbound_bulk = chunks;
+        }
+
+        fn bump_clipboard_gen(&mut self) -> u64 {
+            self.clipboard_gen = self.clipboard_gen.wrapping_add(1).max(1);
+            self.clipboard_gen
+        }
+
+        fn set_clipboard_immediate(&mut self, payload: Option<Arc<ClipboardPayload>>) -> u64 {
+            let generation = self.bump_clipboard_gen();
+            self.clipboard = payload;
+            self.outbound_bulk.clear();
+            generation
+        }
+
+        fn commit_clipboard_if_current(
+            &mut self,
+            expected_gen: u64,
+            payload: Arc<ClipboardPayload>,
+        ) -> bool {
+            if self.clipboard_gen != expected_gen {
+                return false;
+            }
+            self.clipboard = Some(payload);
+            self.outbound_bulk.clear();
+            true
+        }
+
+        fn drain_outbound(&mut self) -> Vec<S2C> {
+            let mut out = std::mem::take(&mut self.outbound_events);
+            out.append(&mut self.outbound_bulk);
+            out
+        }
+    }
+
+    #[derive(Clone)]
+    struct ClipboardPayload {
+        entries: Vec<(String, Vec<u8>)>,
+    }
+
+    impl ClipboardPayload {
+        fn from_text(text: String) -> Self {
+            let bytes = text.into_bytes();
+            Self {
+                entries: vec![
+                    ("text/plain;charset=utf-8".into(), bytes.clone()),
+                    ("text/plain".into(), bytes.clone()),
+                    ("UTF8_STRING".into(), bytes),
+                ],
+            }
+        }
+
+        fn from_png(bytes: Vec<u8>) -> Self {
+            Self {
+                entries: vec![("image/png".into(), bytes)],
+            }
+        }
+
+        fn from_file_uri(uri_plain: String) -> Self {
+            let uri_crlf = format!("{uri_plain}\r\n").into_bytes();
+            let plain = uri_plain.into_bytes();
+            Self {
+                entries: vec![
+                    ("text/uri-list".into(), uri_crlf),
+                    ("text/plain;charset=utf-8".into(), plain.clone()),
+                    ("text/plain".into(), plain),
+                ],
+            }
+        }
+
+        fn data_for_mime(&self, mime: &str) -> Option<&[u8]> {
+            self.entries
+                .iter()
+                .find(|(m, _)| m == mime)
+                .map(|(_, b)| b.as_slice())
+        }
+    }
+
+    fn choose_selection_mime(mimes: &[String]) -> Option<(&'static str, String)> {
+        if let Some(m) = mimes.iter().find(|m| m.as_str() == "image/png") {
+            return Some(("image/png", m.clone()));
+        }
+        for preferred in ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"] {
+            if let Some(m) = mimes.iter().find(|m| m.as_str() == preferred) {
+                return Some(("text", m.clone()));
+            }
+        }
+        None
+    }
+
+    fn sanitize_drop_filename(name: &str) -> String {
+        let base = std::path::Path::new(name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("dropped-file");
+        let sanitized: String = base
+            .chars()
+            .map(|c| {
+                if c.is_ascii_control() || c == '/' || c == '\\' {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+            "dropped-file".into()
+        } else {
+            sanitized
+        }
+    }
+
+    fn percent_encode_file_uri(path: &std::path::Path) -> String {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        let mut out = String::from("file://");
+        for &b in bytes {
+            let unreserved = b.is_ascii_alphanumeric()
+                || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~');
+            if unreserved {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+
+    struct TextInputState {
+        resource: ZwpTextInputV3,
+        entered_surface: Option<ObjectId>,
+        enabled: bool,
+        pending_enabled: Option<bool>,
+        cursor_rect: Rect,
+        pending_cursor_rect: Option<Rect>,
+        serial: u32,
+    }
+
+    struct DataSourceState {
+        resource: WlDataSource,
+        mime_types: Vec<String>,
+    }
+
+    struct DataOfferState {
+        resource: WlDataOffer,
+        payload: Arc<ClipboardPayload>,
     }
 
     /// Cloneable handle to the persistent Wayland compositor thread.
@@ -374,6 +547,7 @@ mod imp {
         start_time: Instant,
         next_win_id: u32,
         next_serial: u32,
+        next_transfer_id: u32,
         shared: Arc<Mutex<SharedState>>,
         surfaces: HashMap<ObjectId, SurfaceState>,
         buffers: HashMap<ObjectId, ShmBufferData>,
@@ -384,6 +558,11 @@ mod imp {
         positioners: HashMap<ObjectId, PositionerData>,
         pointers: Vec<WlPointer>,
         keyboards: Vec<WlKeyboard>,
+        text_inputs: HashMap<ObjectId, TextInputState>,
+        data_devices: HashMap<ObjectId, WlDataDevice>,
+        data_sources: HashMap<ObjectId, DataSourceState>,
+        data_offers: HashMap<ObjectId, DataOfferState>,
+        bulk_rx: BulkAssembler,
         focused_win: Option<u32>,
         pointer_win: Option<u32>,
         last_pointer_pos: (f64, f64),
@@ -396,6 +575,7 @@ mod imp {
                 start_time: Instant::now(),
                 next_win_id: 1,
                 next_serial: 1,
+                next_transfer_id: 1,
                 shared,
                 surfaces: HashMap::new(),
                 buffers: HashMap::new(),
@@ -406,11 +586,41 @@ mod imp {
                 positioners: HashMap::new(),
                 pointers: Vec::new(),
                 keyboards: Vec::new(),
+                text_inputs: HashMap::new(),
+                data_devices: HashMap::new(),
+                data_sources: HashMap::new(),
+                data_offers: HashMap::new(),
+                bulk_rx: BulkAssembler::default(),
                 focused_win: None,
                 pointer_win: None,
                 last_pointer_pos: (0.0, 0.0),
                 modifiers: ModifierTracker::default(),
             }
+        }
+
+        fn push_outbound(&self, ev: S2C) {
+            if let Ok(mut shared) = self.shared.lock() {
+                shared.push_outbound_event(ev);
+            }
+        }
+
+        fn set_shared_clipboard(&self, payload: Option<Arc<ClipboardPayload>>) {
+            if let Ok(mut shared) = self.shared.lock() {
+                shared.set_clipboard_immediate(payload);
+            }
+        }
+
+        fn current_shared_clipboard(&self) -> Option<Arc<ClipboardPayload>> {
+            self.shared
+                .lock()
+                .ok()
+                .and_then(|shared| shared.clipboard.clone())
+        }
+
+        fn next_transfer_id(&mut self) -> u32 {
+            let id = self.next_transfer_id;
+            self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
+            id
         }
 
         fn now_ms(&self) -> u32 {
@@ -432,6 +642,8 @@ mod imp {
         fn prune_dead_seat_resources(&mut self) {
             self.pointers.retain(|p| p.is_alive());
             self.keyboards.retain(|k| k.is_alive());
+            self.text_inputs.retain(|_, ti| ti.resource.is_alive());
+            self.data_devices.retain(|_, dd| dd.is_alive());
         }
 
         fn prune_dead_resources(&mut self) {
@@ -445,6 +657,8 @@ mod imp {
             self.xdg_surfaces.retain(|_, xs| xs.resource.is_alive());
             self.surfaces.retain(|_, s| s.resource.is_alive());
             self.buffers.retain(|_, b| b.resource.is_alive());
+            self.data_sources.retain(|_, ds| ds.resource.is_alive());
+            self.data_offers.retain(|_, o| o.resource.is_alive());
             self.win_to_xdg.retain(|_, xid| self.xdg_surfaces.contains_key(xid));
             self.toplevel_to_xdg.retain(|_, xid| self.xdg_surfaces.contains_key(xid));
             self.popup_to_xdg.retain(|_, xid| self.xdg_surfaces.contains_key(xid));
@@ -467,7 +681,7 @@ mod imp {
             }
         }
 
-        fn commit_surface(&mut self, surf_id: &ObjectId) {
+        fn commit_surface(&mut self, surf_id: &ObjectId, dh: &DisplayHandle) {
             let now = self.now_ms();
             let Some(surf) = self.surfaces.get_mut(surf_id) else {
                 return;
@@ -684,7 +898,7 @@ mod imp {
             }
 
             if is_new_toplevel && self.focused_win.is_none() {
-                self.set_keyboard_focus(Some(win_id));
+                self.set_keyboard_focus(Some(win_id), dh);
             }
         }
 
@@ -694,7 +908,57 @@ mod imp {
             self.surfaces.get(&xs.surface_id).map(|s| s.resource.clone())
         }
 
-        fn set_keyboard_focus(&mut self, target: Option<u32>) {
+        fn send_selection_to_client(&mut self, client: &Client, dh: &DisplayHandle) {
+            let Some(clip) = self.current_shared_clipboard() else {
+                return;
+            };
+            self.data_devices.retain(|_, dd| dd.is_alive());
+            let target_devices: Vec<WlDataDevice> = self
+                .data_devices
+                .values()
+                .filter(|dd| dd.client().as_ref() == Some(client))
+                .cloned()
+                .collect();
+            for dd in target_devices {
+                match client.create_resource::<WlDataOffer, (), CompositorState>(
+                    dh,
+                    dd.version(),
+                    (),
+                ) {
+                    Ok(offer) => {
+                        dd.data_offer(&offer);
+                        for (mime, _) in &clip.entries {
+                            offer.offer(mime.clone());
+                        }
+                        self.data_offers.insert(
+                            offer.id(),
+                            DataOfferState {
+                                resource: offer.clone(),
+                                payload: clip.clone(),
+                            },
+                        );
+                        dd.selection(Some(&offer));
+                    }
+                    Err(e) => {
+                        tracing::warn!("wayland create WlDataOffer failed: {e}");
+                    }
+                }
+            }
+        }
+
+        fn send_selection_to_focused(&mut self, dh: &DisplayHandle) {
+            let Some(win_id) = self.focused_win else {
+                return;
+            };
+            let Some(surf) = self.surface_for_win(win_id) else {
+                return;
+            };
+            if let Some(client) = surf.client() {
+                self.send_selection_to_client(&client, dh);
+            }
+        }
+
+        fn set_keyboard_focus(&mut self, target: Option<u32>, dh: &DisplayHandle) {
             if self.focused_win == target {
                 return;
             }
@@ -706,6 +970,15 @@ mod imp {
                     for kb in &self.keyboards {
                         if kb.client() == old_surf.client() {
                             kb.leave(serial, &old_surf);
+                        }
+                    }
+                    let old_sid = old_surf.id();
+                    for ti in self.text_inputs.values_mut() {
+                        if ti.entered_surface.as_ref() == Some(&old_sid) {
+                            ti.resource.leave(&old_surf);
+                            ti.entered_surface = None;
+                            ti.enabled = false;
+                            ti.pending_enabled = None;
                         }
                     }
                 }
@@ -725,7 +998,17 @@ mod imp {
                             );
                         }
                     }
+                    let new_sid = new_surf.id();
+                    for ti in self.text_inputs.values_mut() {
+                        if ti.resource.client() == new_surf.client() {
+                            ti.resource.enter(&new_surf);
+                            ti.entered_surface = Some(new_sid.clone());
+                        }
+                    }
                     self.focused_win = Some(new_id);
+                    if let Some(client) = new_surf.client() {
+                        self.send_selection_to_client(&client, dh);
+                    }
                 }
             }
         }
@@ -762,7 +1045,7 @@ mod imp {
             }
         }
 
-        fn handle_c2s(&mut self, msg: C2S) {
+        fn handle_c2s(&mut self, msg: C2S, dh: &DisplayHandle) {
             match msg {
                 C2S::PointerMove { win_id, x, y } => {
                     let (fx, fy) = (x as f64, y as f64);
@@ -794,7 +1077,7 @@ mod imp {
                     let (fx, fy) = self.last_pointer_pos;
                     self.ensure_pointer_enter(win_id, fx, fy);
                     if pressed {
-                        self.set_keyboard_focus(Some(win_id));
+                        self.set_keyboard_focus(Some(win_id), dh);
                     }
                     let serial = self.next_serial();
                     let time = self.now_ms();
@@ -877,9 +1160,9 @@ mod imp {
                 }
                 C2S::WindowFocus { win_id, focused } => {
                     if focused {
-                        self.set_keyboard_focus(Some(win_id));
+                        self.set_keyboard_focus(Some(win_id), dh);
                     } else if self.focused_win == Some(win_id) {
-                        self.set_keyboard_focus(None);
+                        self.set_keyboard_focus(None, dh);
                     }
                 }
                 C2S::WindowResize { win_id, w, h, .. } => {
@@ -905,6 +1188,122 @@ mod imp {
                             XdgRole::Toplevel { resource, .. } => resource.close(),
                             XdgRole::Popup { resource, .. } => resource.popup_done(),
                             XdgRole::None => {}
+                        }
+                    }
+                }
+                C2S::ImePreedit {
+                    win_id,
+                    text,
+                    cursor,
+                } => {
+                    let target_win = if win_id != 0 {
+                        Some(win_id)
+                    } else {
+                        self.focused_win
+                    };
+                    let Some(wid) = target_win else {
+                        return;
+                    };
+                    let Some(surf) = self.surface_for_win(wid) else {
+                        return;
+                    };
+                    let (cbegin, cend) = if text.is_empty() {
+                        (-1i32, -1i32)
+                    } else if let Some((a, b)) = cursor {
+                        let len = text.len() as i32;
+                        ((a as i32).clamp(0, len), (b as i32).clamp(0, len))
+                    } else {
+                        let len = text.len() as i32;
+                        (len, len)
+                    };
+                    let preedit = if text.is_empty() { None } else { Some(text) };
+                    for ti in self.text_inputs.values() {
+                        if ti.enabled && ti.resource.client() == surf.client() {
+                            ti.resource.preedit_string(preedit.clone(), cbegin, cend);
+                            ti.resource.done(ti.serial);
+                        }
+                    }
+                }
+                C2S::ImeCommit { win_id, text } => {
+                    let target_win = if win_id != 0 {
+                        Some(win_id)
+                    } else {
+                        self.focused_win
+                    };
+                    let Some(wid) = target_win else {
+                        return;
+                    };
+                    let Some(surf) = self.surface_for_win(wid) else {
+                        return;
+                    };
+                    for ti in self.text_inputs.values() {
+                        if ti.enabled && ti.resource.client() == surf.client() {
+                            ti.resource.commit_string(Some(text.clone()));
+                            ti.resource.done(ti.serial);
+                        }
+                    }
+                }
+                C2S::ClipboardUpdate { text } => {
+                    self.set_shared_clipboard(Some(Arc::new(ClipboardPayload::from_text(text))));
+                    self.send_selection_to_focused(dh);
+                }
+                C2S::BulkChunk {
+                    transfer_id,
+                    kind,
+                    win_id,
+                    name,
+                    total_len,
+                    offset,
+                    data,
+                } => {
+                    if let Some(done) =
+                        self.bulk_rx
+                            .push(transfer_id, kind, win_id, name, total_len, offset, &data)
+                    {
+                        match done.kind {
+                            BulkKind::ClipboardImagePng => {
+                                tracing::info!(
+                                    "wayland clipboard image received from client ({} bytes)",
+                                    done.bytes.len()
+                                );
+                                self.set_shared_clipboard(Some(Arc::new(
+                                    ClipboardPayload::from_png(done.bytes),
+                                )));
+                                self.send_selection_to_focused(dh);
+                            }
+                            BulkKind::FileDrop => {
+                                let safe = sanitize_drop_filename(&done.name);
+                                let dir = std::path::PathBuf::from(format!(
+                                    "/tmp/seam-drops/{transfer_id}"
+                                ));
+                                let path = dir.join(&safe);
+                                match std::fs::create_dir_all(&dir)
+                                    .and_then(|_| std::fs::write(&path, &done.bytes))
+                                {
+                                    Ok(()) => {
+                                        let uri = percent_encode_file_uri(&path);
+                                        tracing::info!(
+                                            "wayland file drop saved: {} ({} bytes) -> {}",
+                                            path.display(),
+                                            done.bytes.len(),
+                                            uri
+                                        );
+                                        if done.win_id != 0 {
+                                            self.set_keyboard_focus(Some(done.win_id), dh);
+                                        }
+                                        self.set_shared_clipboard(Some(Arc::new(
+                                            ClipboardPayload::from_file_uri(uri),
+                                        )));
+                                        self.send_selection_to_focused(dh);
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            "wayland file drop write {} failed: {e}",
+                                            path.display()
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1162,20 +1561,39 @@ xkb_symbols "(unnamed)" {
 
     impl Dispatch<WlDataDeviceManager, ()> for CompositorState {
         fn request(
-            _state: &mut Self,
-            _client: &Client,
+            state: &mut Self,
+            client: &Client,
             _resource: &WlDataDeviceManager,
             request: wl_data_device_manager::Request,
             _data: &(),
-            _dhandle: &DisplayHandle,
+            dhandle: &DisplayHandle,
             data_init: &mut DataInit<'_, Self>,
         ) {
             match request {
                 wl_data_device_manager::Request::CreateDataSource { id } => {
-                    data_init.init(id, ());
+                    let src = data_init.init(id, ());
+                    state.data_sources.insert(
+                        src.id(),
+                        DataSourceState {
+                            resource: src,
+                            mime_types: Vec::new(),
+                        },
+                    );
                 }
                 wl_data_device_manager::Request::GetDataDevice { id, .. } => {
-                    data_init.init(id, ());
+                    let dd = data_init.init(id, ());
+                    state.data_devices.insert(dd.id(), dd);
+                    // If this client already owns the focused window and we hold a clipboard
+                    // payload, immediately offer it so paste works right after startup.
+                    let is_focused_client = state
+                        .focused_win
+                        .and_then(|wid| state.surface_for_win(wid))
+                        .and_then(|s| s.client())
+                        .as_ref()
+                        == Some(client);
+                    if is_focused_client {
+                        state.send_selection_to_client(client, dhandle);
+                    }
                 }
                 _ => {}
             }
@@ -1184,40 +1602,378 @@ xkb_symbols "(unnamed)" {
 
     impl Dispatch<WlDataDevice, ()> for CompositorState {
         fn request(
-            _state: &mut Self,
+            state: &mut Self,
             _client: &Client,
-            _resource: &WlDataDevice,
-            _request: wl_data_device::Request,
+            resource: &WlDataDevice,
+            request: wl_data_device::Request,
             _data: &(),
             _dhandle: &DisplayHandle,
             _data_init: &mut DataInit<'_, Self>,
         ) {
+            match request {
+                wl_data_device::Request::SetSelection { source, .. } => {
+                    let Some(src) = source else {
+                        state.set_shared_clipboard(None);
+                        return;
+                    };
+                    let mimes = state
+                        .data_sources
+                        .get(&src.id())
+                        .map(|ds| ds.mime_types.clone())
+                        .unwrap_or_default();
+                    let Some((kind, mime)) = choose_selection_mime(&mimes) else {
+                        return;
+                    };
+                    let mut fds = [0i32; 2];
+                    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+                        tracing::warn!("wayland clipboard pipe2 failed");
+                        return;
+                    }
+                    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+                    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+                    src.send(mime.clone(), write_fd.as_fd());
+                    drop(write_fd);
+
+                    let expected_gen = state
+                        .shared
+                        .lock()
+                        .map(|mut g| g.bump_clipboard_gen())
+                        .unwrap_or(0);
+                    let shared = state.shared.clone();
+                    let transfer_id = state.next_transfer_id();
+                    let is_png = kind == "image/png";
+                    let _ = thread::Builder::new()
+                        .name("seam-wl-clip-rx".into())
+                        .spawn(move || {
+                            let mut buf = Vec::new();
+                            let raw_fd = read_fd.as_raw_fd();
+                            let mut file = std::fs::File::from(read_fd);
+                            let mut tmp = [0u8; 8192];
+                            let deadline = Instant::now() + Duration::from_secs(3);
+                            let mut oversized = false;
+                            loop {
+                                let rem = deadline.saturating_duration_since(Instant::now());
+                                if rem.is_zero() {
+                                    break;
+                                }
+                                let mut pfd = libc::pollfd {
+                                    fd: raw_fd,
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                };
+                                let rc = unsafe {
+                                    libc::poll(&mut pfd, 1, rem.as_millis().min(3000) as i32)
+                                };
+                                if rc <= 0 {
+                                    break;
+                                }
+                                match file.read(&mut tmp) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        if buf.len().saturating_add(n) > MAX_BULK_BYTES {
+                                            oversized = true;
+                                            break;
+                                        }
+                                        buf.extend_from_slice(&tmp[..n]);
+                                    }
+                                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            if oversized {
+                                tracing::warn!(
+                                    "wayland clipboard payload exceeded MAX_BULK_BYTES ({MAX_BULK_BYTES}); dropping"
+                                );
+                                return;
+                            }
+                            if buf.is_empty() {
+                                return;
+                            }
+                            if is_png {
+                                tracing::info!(
+                                    "wayland clipboard image copied from app ({} bytes)",
+                                    buf.len()
+                                );
+                                let chunks = split_bulk_s2c(
+                                    transfer_id,
+                                    BulkKind::ClipboardImagePng,
+                                    "clipboard.png",
+                                    &buf,
+                                );
+                                let payload = Arc::new(ClipboardPayload::from_png(buf));
+                                if let Ok(mut guard) = shared.lock() {
+                                    if guard.commit_clipboard_if_current(expected_gen, payload) {
+                                        guard.set_outbound_bulk(chunks);
+                                    }
+                                }
+                            } else {
+                                let text = String::from_utf8_lossy(&buf).into_owned();
+                                tracing::info!(
+                                    "wayland clipboard text copied from app ({} chars)",
+                                    text.chars().count()
+                                );
+                                let payload = Arc::new(ClipboardPayload::from_text(text.clone()));
+                                if let Ok(mut guard) = shared.lock() {
+                                    if guard.commit_clipboard_if_current(expected_gen, payload) {
+                                        guard.push_outbound_event(S2C::ClipboardUpdate { text });
+                                    }
+                                }
+                            }
+                        });
+                }
+                wl_data_device::Request::Release => {
+                    state.data_devices.remove(&resource.id());
+                }
+                _ => {}
+            }
+        }
+
+        fn destroyed(
+            state: &mut Self,
+            _client: ClientId,
+            resource: &WlDataDevice,
+            _data: &(),
+        ) {
+            state.data_devices.remove(&resource.id());
         }
     }
 
     impl Dispatch<WlDataSource, ()> for CompositorState {
         fn request(
-            _state: &mut Self,
+            state: &mut Self,
             _client: &Client,
-            _resource: &WlDataSource,
-            _request: wl_data_source::Request,
+            resource: &WlDataSource,
+            request: wl_data_source::Request,
             _data: &(),
             _dhandle: &DisplayHandle,
             _data_init: &mut DataInit<'_, Self>,
         ) {
+            match request {
+                wl_data_source::Request::Offer { mime_type } => {
+                    if let Some(ds) = state.data_sources.get_mut(&resource.id()) {
+                        if !ds.mime_types.contains(&mime_type) {
+                            ds.mime_types.push(mime_type);
+                        }
+                    }
+                }
+                wl_data_source::Request::Destroy => {
+                    state.data_sources.remove(&resource.id());
+                }
+                _ => {}
+            }
+        }
+
+        fn destroyed(
+            state: &mut Self,
+            _client: ClientId,
+            resource: &WlDataSource,
+            _data: &(),
+        ) {
+            state.data_sources.remove(&resource.id());
         }
     }
 
     impl Dispatch<WlDataOffer, ()> for CompositorState {
         fn request(
-            _state: &mut Self,
+            state: &mut Self,
             _client: &Client,
-            _resource: &WlDataOffer,
-            _request: wl_data_offer::Request,
+            resource: &WlDataOffer,
+            request: wl_data_offer::Request,
             _data: &(),
             _dhandle: &DisplayHandle,
             _data_init: &mut DataInit<'_, Self>,
         ) {
+            match request {
+                wl_data_offer::Request::Receive { mime_type, fd } => {
+                    let payload = state
+                        .data_offers
+                        .get(&resource.id())
+                        .map(|o| o.payload.clone());
+                    let Some(payload) = payload else {
+                        drop(fd);
+                        return;
+                    };
+                    if payload.data_for_mime(&mime_type).is_none() {
+                        drop(fd);
+                        return;
+                    }
+                    let _ = thread::Builder::new()
+                        .name("seam-wl-clip-tx".into())
+                        .spawn(move || {
+                            let mut file = std::fs::File::from(fd);
+                            if let Some(bytes) = payload.data_for_mime(&mime_type) {
+                                let _ = file.write_all(bytes);
+                            }
+                        });
+                }
+                wl_data_offer::Request::Destroy => {
+                    state.data_offers.remove(&resource.id());
+                }
+                _ => {}
+            }
+        }
+
+        fn destroyed(
+            state: &mut Self,
+            _client: ClientId,
+            resource: &WlDataOffer,
+            _data: &(),
+        ) {
+            state.data_offers.remove(&resource.id());
+        }
+    }
+
+    impl GlobalDispatch<ZwpTextInputManagerV3, ()> for CompositorState {
+        fn bind(
+            _state: &mut Self,
+            _handle: &DisplayHandle,
+            _client: &Client,
+            resource: New<ZwpTextInputManagerV3>,
+            _global_data: &(),
+            data_init: &mut DataInit<'_, Self>,
+        ) {
+            data_init.init(resource, ());
+        }
+    }
+
+    impl Dispatch<ZwpTextInputManagerV3, ()> for CompositorState {
+        fn request(
+            state: &mut Self,
+            client: &Client,
+            _resource: &ZwpTextInputManagerV3,
+            request: zwp_text_input_manager_v3::Request,
+            _data: &(),
+            _dhandle: &DisplayHandle,
+            data_init: &mut DataInit<'_, Self>,
+        ) {
+            if let zwp_text_input_manager_v3::Request::GetTextInput { id, .. } = request {
+                let ti = data_init.init(id, ());
+                let mut entered_surface = None;
+                if let Some(wid) = state.focused_win {
+                    if let Some(surf) = state.surface_for_win(wid) {
+                        if surf.client().as_ref() == Some(client) {
+                            ti.enter(&surf);
+                            entered_surface = Some(surf.id());
+                        }
+                    }
+                }
+                state.text_inputs.insert(
+                    ti.id(),
+                    TextInputState {
+                        resource: ti,
+                        entered_surface,
+                        enabled: false,
+                        pending_enabled: None,
+                        cursor_rect: Rect {
+                            x: 0,
+                            y: 0,
+                            w: 1,
+                            h: 16,
+                        },
+                        pending_cursor_rect: None,
+                        serial: 0,
+                    },
+                );
+            }
+        }
+    }
+
+    impl Dispatch<ZwpTextInputV3, ()> for CompositorState {
+        fn request(
+            state: &mut Self,
+            _client: &Client,
+            resource: &ZwpTextInputV3,
+            request: zwp_text_input_v3::Request,
+            _data: &(),
+            _dhandle: &DisplayHandle,
+            _data_init: &mut DataInit<'_, Self>,
+        ) {
+            let tid = resource.id();
+            match request {
+                zwp_text_input_v3::Request::Enable => {
+                    if let Some(ti) = state.text_inputs.get_mut(&tid) {
+                        ti.pending_enabled = Some(true);
+                    }
+                }
+                zwp_text_input_v3::Request::Disable => {
+                    if let Some(ti) = state.text_inputs.get_mut(&tid) {
+                        ti.pending_enabled = Some(false);
+                    }
+                }
+                zwp_text_input_v3::Request::SetCursorRectangle {
+                    x,
+                    y,
+                    width,
+                    height,
+                } => {
+                    if let Some(ti) = state.text_inputs.get_mut(&tid) {
+                        ti.pending_cursor_rect = Some(Rect {
+                            x,
+                            y,
+                            w: width.clamp(0, u16::MAX as i32) as u16,
+                            h: height.clamp(0, u16::MAX as i32) as u16,
+                        });
+                    }
+                }
+                zwp_text_input_v3::Request::Commit => {
+                    let focused_win = state.focused_win.unwrap_or(0);
+                    let focused_surf_id = state
+                        .focused_win
+                        .and_then(|wid| state.surface_for_win(wid))
+                        .map(|s| s.id());
+                    let emit = if let Some(ti) = state.text_inputs.get_mut(&tid) {
+                        ti.serial = ti.serial.wrapping_add(1);
+                        if ti.entered_surface.is_none() || ti.entered_surface != focused_surf_id {
+                            ti.pending_enabled = None;
+                            ti.pending_cursor_rect = None;
+                            None
+                        } else {
+                            let mut changed = false;
+                            if let Some(en) = ti.pending_enabled.take() {
+                                if ti.enabled != en {
+                                    ti.enabled = en;
+                                    changed = true;
+                                }
+                            }
+                            if let Some(rect) = ti.pending_cursor_rect.take() {
+                                if ti.cursor_rect != rect {
+                                    ti.cursor_rect = rect;
+                                    changed = true;
+                                }
+                            }
+                            if changed && focused_win != 0 {
+                                Some(S2C::ImeState {
+                                    win_id: focused_win,
+                                    enabled: ti.enabled,
+                                    cursor_rect: ti.cursor_rect,
+                                })
+                            } else {
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(ev) = emit {
+                        state.push_outbound(ev);
+                    }
+                }
+                zwp_text_input_v3::Request::Destroy => {
+                    state.text_inputs.remove(&tid);
+                }
+                _ => {}
+            }
+        }
+
+        fn destroyed(
+            state: &mut Self,
+            _client: ClientId,
+            resource: &ZwpTextInputV3,
+            _data: &(),
+        ) {
+            state.text_inputs.remove(&resource.id());
         }
     }
 
@@ -1241,7 +1997,7 @@ xkb_symbols "(unnamed)" {
             resource: &WlSurface,
             request: wl_surface::Request,
             _data: &(),
-            _dhandle: &DisplayHandle,
+            dhandle: &DisplayHandle,
             data_init: &mut DataInit<'_, Self>,
         ) {
             let sid = resource.id();
@@ -1263,7 +2019,7 @@ xkb_symbols "(unnamed)" {
                     }
                 }
                 wl_surface::Request::Commit => {
-                    state.commit_surface(&sid);
+                    state.commit_surface(&sid, dhandle);
                 }
                 wl_surface::Request::Destroy => {
                     if let Some(s) = state.surfaces.remove(&sid) {
@@ -1912,6 +2668,7 @@ xkb_symbols "(unnamed)" {
                 dh.create_global::<CompositorState, WlOutput, _>(3, ());
                 dh.create_global::<CompositorState, WlSeat, _>(7, ());
                 dh.create_global::<CompositorState, WlDataDeviceManager, _>(3, ());
+                dh.create_global::<CompositorState, ZwpTextInputManagerV3, _>(1, ());
                 dh.create_global::<CompositorState, XdgWmBase, _>(3, ());
                 dh.create_global::<CompositorState, ZxdgDecorationManagerV1, _>(1, ());
 
@@ -1929,7 +2686,7 @@ xkb_symbols "(unnamed)" {
                     }
                     // Drain C2S input from active WebRTC session.
                     while let Ok(msg) = input_rx.try_recv() {
-                        state.handle_c2s(msg);
+                        state.handle_c2s(msg, &dh);
                     }
                     // Dispatch client requests & flush outgoing events.
                     if let Err(e) = display.dispatch_clients(&mut state) {
@@ -2006,11 +2763,15 @@ xkb_symbols "(unnamed)" {
 
         fn sync_from_compositor(&mut self) -> (Vec<S2C>, AtlasSnapshot) {
             let now = Instant::now();
-            let snapshots: Vec<WindowSnapshot> = self
+            let (snapshots, outbound): (Vec<WindowSnapshot>, Vec<S2C>) = self
                 .handle
                 .shared
                 .lock()
-                .map(|g| g.windows.values().cloned().collect())
+                .map(|mut g| {
+                    let snaps = g.windows.values().cloned().collect();
+                    let evs = g.drain_outbound();
+                    (snaps, evs)
+                })
                 .unwrap_or_default();
 
             let mut events = Vec::new();
@@ -2106,6 +2867,7 @@ xkb_symbols "(unnamed)" {
                     }
                 }
             }
+            events.extend(outbound);
             (events, atlas_snap)
         }
     }
@@ -2189,6 +2951,83 @@ xkb_symbols "(unnamed)" {
             assert_eq!(m.locked(), 1 << 1);
             assert!(m.update(58, true, 0));
             assert_eq!(m.locked(), 0);
+        }
+
+        #[test]
+        fn selection_mime_and_clipboard_payload_work() {
+            let mimes = vec![
+                "text/plain".to_string(),
+                "text/plain;charset=utf-8".to_string(),
+            ];
+            assert_eq!(
+                choose_selection_mime(&mimes),
+                Some(("text", "text/plain;charset=utf-8".into()))
+            );
+            let mimes_img = vec!["text/plain".to_string(), "image/png".to_string()];
+            assert_eq!(
+                choose_selection_mime(&mimes_img),
+                Some(("image/png", "image/png".into()))
+            );
+
+            let text_payload = ClipboardPayload::from_text("你好 seam".into());
+            assert_eq!(
+                text_payload.data_for_mime("text/plain;charset=utf-8"),
+                Some("你好 seam".as_bytes())
+            );
+            assert_eq!(text_payload.data_for_mime("image/png"), None);
+
+            let png_payload = ClipboardPayload::from_png(vec![0x89, b'P', b'N', b'G']);
+            assert_eq!(
+                png_payload.data_for_mime("image/png"),
+                Some(&[0x89, b'P', b'N', b'G'][..])
+            );
+        }
+
+        #[test]
+        fn file_drop_sanitize_and_percent_encode_uri() {
+            assert_eq!(sanitize_drop_filename("../../etc/passwd"), "passwd");
+            assert_eq!(sanitize_drop_filename("报告 2026#1.pdf"), "报告 2026#1.pdf");
+            assert_eq!(sanitize_drop_filename(".."), "dropped-file");
+            assert_eq!(
+                percent_encode_file_uri(std::path::Path::new("/tmp/seam-drops/1/a b#1.txt")),
+                "file:///tmp/seam-drops/1/a%20b%231.txt"
+            );
+        }
+
+        #[test]
+        fn shared_state_preserves_large_bulk_clipboard_and_guards_stale_generations() {
+            let mut shared = SharedState::default();
+            // > 8 MiB PNG (10 MiB = 640 chunks > MAX_OUTBOUND_EVENTS=512) must not be truncated.
+            let big_png = vec![0xABu8; 10 * 1024 * 1024];
+            let chunks = split_bulk_s2c(7, BulkKind::ClipboardImagePng, "clipboard.png", &big_png);
+            let expected_chunks = chunks.len();
+            assert!(expected_chunks > MAX_OUTBOUND_EVENTS);
+
+            let gen1 = shared.bump_clipboard_gen();
+            let gen2 = shared.bump_clipboard_gen();
+            // Stale worker finishing with gen1 must not overwrite gen2.
+            assert!(!shared.commit_clipboard_if_current(
+                gen1,
+                Arc::new(ClipboardPayload::from_text("stale".into()))
+            ));
+            assert!(shared.clipboard.is_none());
+
+            // Current worker with gen2 succeeds and stores all 640 chunks intact.
+            assert!(shared.commit_clipboard_if_current(
+                gen2,
+                Arc::new(ClipboardPayload::from_png(big_png))
+            ));
+            shared.set_outbound_bulk(chunks.clone());
+            let drained = shared.drain_outbound();
+            assert_eq!(drained.len(), expected_chunks);
+            assert!(shared.clipboard.is_some());
+
+            // A newer text clipboard update before drain must clear any pending bulk PNG chunks.
+            shared.set_outbound_bulk(chunks);
+            shared.set_clipboard_immediate(Some(Arc::new(ClipboardPayload::from_text(
+                "newer".into(),
+            ))));
+            assert!(shared.drain_outbound().is_empty());
         }
     }
 }
