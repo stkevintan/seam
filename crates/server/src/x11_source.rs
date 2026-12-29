@@ -1004,16 +1004,57 @@ impl WindowSource for X11CompositeSource {
             }
             C2S::ImeCommit { win_id, text } => {
                 if !text.is_empty() {
+                    tracing::info!("C2S::ImeCommit win=0x{:x} len={} bytes", win_id, text.len());
                     self.raise_and_focus(win_id);
                     let _ = self.conn.flush();
-                    let disp = self.display_name.clone();
-                    let _ = Command::new("xdotool")
-                        .env("DISPLAY", disp)
-                        .args(["type", "--clearmodifiers", "--delay", "2", "--", &text])
-                        .stdin(Stdio::null())
+                    let _ = self.clip_set_tx.send(ClipboardCmd::SetText(text.clone()));
+                    let mut pasted = false;
+                    if let Ok(mut child) = Command::new("xclip")
+                        .env("DISPLAY", &self.display_name)
+                        .env("LC_ALL", "C.UTF-8")
+                        .args(["-selection", "clipboard", "-in"])
+                        .stdin(Stdio::piped())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
-                        .spawn();
+                        .spawn()
+                    {
+                        if let Some(mut stdin) = child.stdin.take() {
+                            let _ = std::io::Write::write_all(&mut stdin, text.as_bytes());
+                        }
+                        if child.wait().map(|s| s.success()).unwrap_or(false) {
+                            // Standard evdev/Xorg keycodes: Control_L = 37 (29+8), v = 55 (47+8).
+                            for (ty, kc) in [
+                                (xproto::KEY_PRESS_EVENT, 37u8),
+                                (xproto::KEY_PRESS_EVENT, 55u8),
+                                (xproto::KEY_RELEASE_EVENT, 55u8),
+                                (xproto::KEY_RELEASE_EVENT, 37u8),
+                            ] {
+                                let _ = xtest::fake_input(
+                                    &self.conn,
+                                    ty,
+                                    kc,
+                                    x11rb::CURRENT_TIME,
+                                    self.root,
+                                    0,
+                                    0,
+                                    0,
+                                );
+                            }
+                            let _ = self.conn.flush();
+                            pasted = true;
+                        }
+                    }
+                    if !pasted {
+                        let disp = self.display_name.clone();
+                        let _ = Command::new("xdotool")
+                            .env("DISPLAY", disp)
+                            .env("LC_ALL", "C.UTF-8")
+                            .args(["type", "--clearmodifiers", "--delay", "2", "--", &text])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn();
+                    }
                 }
             }
             C2S::ClipboardUpdate { text } => {

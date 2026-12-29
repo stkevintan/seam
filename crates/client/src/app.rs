@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::PhysicalKey;
+use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
 
 use crate::keymap::winit_keycode_to_evdev;
@@ -52,6 +52,10 @@ struct SeamApp {
     last_resize_flush: Instant,
     /// Latest local logical cursor position per window, re-sent reliably before clicks/scrolls.
     last_cursor: HashMap<u32, (f32, f32)>,
+    /// True while the OS IME has an active preedit composition string (suppresses raw pinyin KeyEvents).
+    ime_composing: bool,
+    /// Physical keys suppressed on press by the OS IME so their matching release is also suppressed.
+    suppressed_keys: HashSet<KeyCode>,
 }
 
 impl SeamApp {
@@ -82,6 +86,8 @@ impl SeamApp {
             pending_resize: HashMap::new(),
             last_resize_flush: Instant::now() - Duration::from_secs(1),
             last_cursor: HashMap::new(),
+            ime_composing: false,
+            suppressed_keys: HashSet::new(),
         }
     }
 
@@ -506,6 +512,14 @@ impl ApplicationHandler for SeamApp {
                         x,
                         y,
                     });
+                    if button == MouseButton::Left && state == ElementState::Pressed {
+                        if let Some(win) = self.windows_by_remote.get(&remote_id) {
+                            win.set_ime_cursor_area(
+                                LogicalPosition::new(x as f64, y as f64),
+                                LogicalSize::new(1.0, 24.0),
+                            );
+                        }
+                    }
                 }
                 self.conn.send(C2S::PointerButton {
                     win_id: remote_id,
@@ -533,6 +547,18 @@ impl ApplicationHandler for SeamApp {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
+                    let is_ime_key =
+                        self.ime_composing || matches!(event.logical_key, Key::Named(NamedKey::Process));
+                    match event.state {
+                        ElementState::Pressed if is_ime_key => {
+                            self.suppressed_keys.insert(code);
+                            return;
+                        }
+                        ElementState::Released if self.suppressed_keys.remove(&code) => {
+                            return;
+                        }
+                        _ => {}
+                    }
                     if let Some(evdev) = winit_keycode_to_evdev(code) {
                         self.conn.send(C2S::KeyEvent {
                             keycode: evdev,
@@ -543,24 +569,37 @@ impl ApplicationHandler for SeamApp {
                 }
             }
             WindowEvent::Focused(focused) => {
+                if !focused {
+                    self.ime_composing = false;
+                    self.suppressed_keys.clear();
+                }
                 self.conn.send(C2S::WindowFocus {
                     win_id: remote_id,
                     focused,
                 });
             }
             WindowEvent::Ime(ime) => match ime {
-                Ime::Commit(text) if !text.is_empty() => {
-                    self.conn.send(C2S::ImeCommit {
-                        win_id: remote_id,
-                        text,
-                    });
+                Ime::Commit(text) => {
+                    self.ime_composing = false;
+                    if !text.is_empty() {
+                        tracing::info!("IME commit -> server: {} bytes", text.len());
+                        self.conn.send(C2S::ImeCommit {
+                            win_id: remote_id,
+                            text,
+                        });
+                    }
                 }
                 Ime::Preedit(text, cursor) => {
+                    self.ime_composing = !text.is_empty();
                     self.conn.send(C2S::ImePreedit {
                         win_id: remote_id,
                         text,
                         cursor: cursor.map(|(a, b)| (a as u32, b as u32)),
                     });
+                }
+                Ime::Disabled => {
+                    self.ime_composing = false;
+                    self.suppressed_keys.clear();
                 }
                 _ => {}
             },
