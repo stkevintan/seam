@@ -29,6 +29,7 @@ use crate::source::WindowSource;
 #[derive(Debug, Clone, Copy)]
 struct Atoms {
     net_wm_name: Atom,
+    net_active_window: Atom,
     utf8_string: Atom,
     wm_state: Atom,
     wm_protocols: Atom,
@@ -53,6 +54,7 @@ impl Atoms {
         };
         Ok(Self {
             net_wm_name: intern(b"_NET_WM_NAME")?,
+            net_active_window: intern(b"_NET_ACTIVE_WINDOW")?,
             utf8_string: intern(b"UTF8_STRING")?,
             wm_state: intern(b"WM_STATE")?,
             wm_protocols: intern(b"WM_PROTOCOLS")?,
@@ -409,6 +411,11 @@ impl X11CompositeSource {
         );
 
         events.push(S2C::WindowCreate(meta.clone()));
+        if !attr.override_redirect {
+            // A newly mapped toplevel/dialog may be stacked above the previously focused window
+            // by the X11 server or WM; invalidate cached focus so the next click raises if needed.
+            self.focused_window = None;
+        }
         self.windows.insert(
             xwin,
             TrackedWindow {
@@ -950,7 +957,11 @@ impl WindowSource for X11CompositeSource {
                     }
                 }
                 Event::PropertyNotify(e) => {
-                    if e.atom == self.atoms.net_wm_name || e.atom == AtomEnum::WM_NAME.into() {
+                    if e.window == self.root && e.atom == self.atoms.net_active_window {
+                        self.focused_window = None;
+                    } else if e.atom == self.atoms.net_wm_name
+                        || e.atom == AtomEnum::WM_NAME.into()
+                    {
                         let frame_win = self
                             .client_to_frame
                             .get(&e.window)
@@ -1209,6 +1220,8 @@ impl WindowSource for X11CompositeSource {
             C2S::WindowFocus { win_id, focused } => {
                 if focused {
                     self.raise_and_focus(win_id);
+                } else if self.focused_window == Some(win_id) {
+                    self.focused_window = None;
                 }
             }
             C2S::WindowResize { win_id, w: req_w, h: req_h, .. } => {
