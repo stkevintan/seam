@@ -1,6 +1,7 @@
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 
-use seam_server::{spawn_server, CaptureMode, EncoderKind, ServerConfig};
+use seam_server::{spawn_server, CaptureMode, EncoderKind, ServerConfig, TlsServerConfig};
 
 fn main() {
     tracing_subscriber::fmt()
@@ -21,6 +22,10 @@ fn main() {
     let mut mode_str = String::from("demo");
     let mut display: Option<String> = None;
     let mut atlas_override = false;
+    let mut tls_cert: Option<PathBuf> = None;
+    let mut tls_key: Option<PathBuf> = None;
+    let mut tls_self_signed = false;
+    let mut tls_sans: Vec<String> = Vec::new();
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -98,9 +103,39 @@ fn main() {
                     };
                 }
             }
+            "--tls-cert" => {
+                if let Some(v) = args.next() {
+                    tls_cert = Some(PathBuf::from(v));
+                }
+            }
+            "--tls-key" => {
+                if let Some(v) = args.next() {
+                    tls_key = Some(PathBuf::from(v));
+                }
+            }
+            "--tls-self-signed" => tls_self_signed = true,
+            "--tls-san" => {
+                if let Some(v) = args.next() {
+                    if !v.is_empty() {
+                        tls_sans.push(v);
+                    }
+                }
+            }
             _ => {}
         }
     }
+
+    config.tls = match (tls_cert, tls_key, tls_self_signed) {
+        (Some(cert_path), Some(key_path), _) => Some(TlsServerConfig::PemFiles {
+            cert_path,
+            key_path,
+        }),
+        (Some(_), None, _) | (None, Some(_), _) => {
+            panic!("--tls-cert and --tls-key must be provided together");
+        }
+        (None, None, true) => Some(TlsServerConfig::SelfSigned { sans: tls_sans }),
+        (None, None, false) => None,
+    };
 
     config.mode = match mode_str.as_str() {
         "x11" => {
@@ -124,8 +159,12 @@ fn main() {
         if config.auth_token.is_some() { "bearer" } else { "none" }
     );
 
+    let scheme = if config.tls.is_some() { "https" } else { "http" };
     let handle = spawn_server(config).expect("failed to start seam-server");
-    tracing::info!("seam-server signaling listening on http://{}/offer", handle.addr);
+    tracing::info!(
+        "seam-server signaling listening on {scheme}://{}/offer",
+        handle.addr
+    );
 
     loop {
         std::thread::sleep(std::time::Duration::from_secs(60));

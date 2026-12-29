@@ -13,7 +13,7 @@ use str0m::media::{MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Event, IceConnectionState, Input, Output, Rtc};
 
-use crate::audio::spawn_pulse_pcmu_capture;
+use crate::audio::{spawn_pulse_pcmu_capture, spawn_pulse_pcmu_mic_sink};
 use crate::encoder::{create_encoder, EncodedFrame};
 use crate::scene::DemoScene;
 use crate::source::WindowSource;
@@ -150,6 +150,8 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
         }
     };
     let audio_rx = spawn_pulse_pcmu_capture();
+    let mic_tx = spawn_pulse_pcmu_mic_sink();
+    let mut mic_frames_rx: u64 = 0;
     let mut audio_pts: u64 = 0;
     let mut video_mid: Option<Mid> = None;
     let mut audio_mid: Option<Mid> = None;
@@ -331,6 +333,22 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
                     Event::MediaAdded(m) if m.kind == MediaKind::Audio => {
                         tracing::info!("audio media added: {:?}", m.mid);
                         audio_mid = Some(m.mid);
+                    }
+                    Event::MediaData(data) if Some(data.mid) == audio_mid => {
+                        if !data.data.is_empty() {
+                            mic_frames_rx += 1;
+                            if mic_frames_rx == 1 || mic_frames_rx % 250 == 0 {
+                                tracing::info!(
+                                    "WebRTC mic PCMU frames received: {} (last={}B, sink={})",
+                                    mic_frames_rx,
+                                    data.data.len(),
+                                    mic_tx.is_some()
+                                );
+                            }
+                            if let Some(ref tx) = mic_tx {
+                                let _ = tx.try_send(data.data.to_vec());
+                            }
+                        }
                     }
                     Event::KeyframeRequest(_) => {
                         stat_pli_rx += 1;

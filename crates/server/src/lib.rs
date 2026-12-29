@@ -7,10 +7,25 @@ pub mod source;
 pub mod x11_source;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub use encoder::EncoderKind;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TlsServerConfig {
+    /// Load certificate chain and private key from PEM files (`--tls-cert` / `--tls-key`).
+    PemFiles {
+        cert_path: PathBuf,
+        key_path: PathBuf,
+    },
+    /// Generate an ephemeral self-signed certificate on startup (`--tls-self-signed`).
+    SelfSigned {
+        /// Additional SAN hostnames/IPs to include alongside `localhost` / listen / advertise IPs.
+        sans: Vec<String>,
+    },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureMode {
@@ -27,6 +42,8 @@ pub struct ServerConfig {
     pub udp_port_range: Option<(u16, u16)>,
     /// Optional shared Bearer token required on `POST /offer` (`Authorization: Bearer <token>`).
     pub auth_token: Option<String>,
+    /// Optional TLS configuration for `https://<listen>/offer` signaling.
+    pub tls: Option<TlsServerConfig>,
     pub mode: CaptureMode,
     pub encoder: EncoderKind,
     pub atlas_w: u16,
@@ -42,6 +59,7 @@ impl Default for ServerConfig {
             advertise_ip: None,
             udp_port_range: None,
             auth_token: None,
+            tls: None,
             mode: CaptureMode::Demo,
             encoder: EncoderKind::Auto,
             atlas_w: 1280,
@@ -72,13 +90,17 @@ impl ServerHandle {
 pub fn spawn_server(config: ServerConfig) -> std::io::Result<ServerHandle> {
     let listener = std::net::TcpListener::bind(config.listen_addr)?;
     let addr = listener.local_addr()?;
+    let tls_cfg = match &config.tls {
+        Some(t) => Some(signaling::build_tls_config(t, addr, config.advertise_ip)?),
+        None => None,
+    };
     let stop = Arc::new(AtomicBool::new(false));
     let stop_clone = stop.clone();
 
     let join = std::thread::Builder::new()
         .name("seam-signaling".into())
         .spawn(move || {
-            signaling::serve_loop(listener, config, stop_clone);
+            signaling::serve_loop(listener, config, tls_cfg, stop_clone);
         })?;
 
     Ok(ServerHandle {

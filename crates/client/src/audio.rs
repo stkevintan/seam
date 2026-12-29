@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -150,6 +151,139 @@ impl AudioPlayer {
             let s0 = decode_mulaw_sample(payload[idx]);
             let s1 = decode_mulaw_sample(payload[next_idx]);
             q.push_back(s0 + (s1 - s0) * frac);
+        }
+    }
+}
+
+/// ITU-T G.711 μ-law encoder (f32 [-1.0, 1.0] -> 8-bit PCMU byte).
+pub fn encode_mulaw_sample(sample: f32) -> u8 {
+    const BIAS: i32 = 0x84;
+    const CLIP: i32 = 32635;
+
+    let mut pcm = (sample.clamp(-1.0, 1.0) * 32767.0) as i32;
+    let sign = if pcm < 0 {
+        pcm = -pcm;
+        0x80u8
+    } else {
+        0u8
+    };
+    if pcm > CLIP {
+        pcm = CLIP;
+    }
+    pcm += BIAS;
+
+    let mut exponent = 7u8;
+    let mut mask = 0x4000;
+    while exponent > 0 && (pcm & mask) == 0 {
+        exponent -= 1;
+        mask >>= 1;
+    }
+    let mantissa = ((pcm >> (exponent + 3)) & 0x0f) as u8;
+    !(sign | (exponent << 4) | mantissa)
+}
+
+/// Opt-in local microphone capture (default input device -> 8 kHz mono 20 ms PCMU frames).
+pub struct MicCapture {
+    _stream: cpal::Stream,
+}
+
+impl MicCapture {
+    pub fn try_new() -> Option<(Self, Receiver<Vec<u8>>)> {
+        let host = cpal::default_host();
+        let device = host.default_input_device()?;
+        let config = device.default_input_config().ok()?;
+        let src_rate = config.sample_rate().0;
+        let channels = config.channels() as usize;
+        if src_rate == 0 || channels == 0 {
+            return None;
+        }
+        let sample_format = config.sample_format();
+        let stream_config: cpal::StreamConfig = config.into();
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
+
+        let err_fn = |err| tracing::warn!("cpal mic capture error: {err}");
+        let mut phase = 0.0f64;
+        let step = 8000.0 / (src_rate as f64);
+        let mut frame = Vec::with_capacity(160);
+
+        let mut push_mono = move |mono: f32| {
+            phase += step;
+            while phase >= 1.0 {
+                phase -= 1.0;
+                frame.push(encode_mulaw_sample(mono));
+                if frame.len() >= 160 {
+                    let out = std::mem::replace(&mut frame, Vec::with_capacity(160));
+                    let _ = tx.try_send(out);
+                }
+            }
+        };
+
+        let stream = match sample_format {
+            cpal::SampleFormat::F32 => device.build_input_stream(
+                &stream_config,
+                move |data: &[f32], _| {
+                    for chunk in data.chunks(channels) {
+                        let sum: f32 = chunk.iter().copied().sum();
+                        push_mono(sum / channels as f32);
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            cpal::SampleFormat::I16 => device.build_input_stream(
+                &stream_config,
+                move |data: &[i16], _| {
+                    for chunk in data.chunks(channels) {
+                        let sum: f32 = chunk.iter().map(|&s| s as f32 / 32768.0).sum();
+                        push_mono(sum / channels as f32);
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            cpal::SampleFormat::U16 => device.build_input_stream(
+                &stream_config,
+                move |data: &[u16], _| {
+                    for chunk in data.chunks(channels) {
+                        let sum: f32 = chunk
+                            .iter()
+                            .map(|&s| (s as f32 - 32768.0) / 32768.0)
+                            .sum();
+                        push_mono(sum / channels as f32);
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            other => {
+                tracing::warn!("unsupported mic input sample format: {other:?}");
+                return None;
+            }
+        }
+        .ok()?;
+
+        if let Err(e) = stream.play() {
+            tracing::warn!("failed to start mic capture stream: {e}");
+            return None;
+        }
+        tracing::info!("mic capture active: {} Hz, {} ch -> 8 kHz PCMU", src_rate, channels);
+        Some((Self { _stream: stream }, rx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mulaw_encode_decode_roundtrip() {
+        for &s in &[-0.95f32, -0.5, -0.1, 0.0, 0.1, 0.5, 0.95] {
+            let encoded = encode_mulaw_sample(s);
+            let decoded = decode_mulaw_sample(encoded);
+            assert!(
+                (decoded - s).abs() < 0.04,
+                "roundtrip error too large for {s}: encoded={encoded:#x}, decoded={decoded}"
+            );
         }
     }
 }
