@@ -187,9 +187,57 @@ mod imp {
     struct SharedState {
         windows: HashMap<u32, WindowSnapshot>,
         outbound_events: Vec<S2C>,
+        /// Latest clipboard bulk transfer chunks (stored separately so a >8 MiB PNG
+        /// split into up to 2048 chunks is never partially evicted by control events).
+        outbound_bulk: Vec<S2C>,
+        clipboard: Option<Arc<ClipboardPayload>>,
+        clipboard_gen: u64,
     }
 
     const MAX_OUTBOUND_EVENTS: usize = 512;
+
+    impl SharedState {
+        fn push_outbound_event(&mut self, ev: S2C) {
+            if self.outbound_events.len() >= MAX_OUTBOUND_EVENTS {
+                let drop_n = self.outbound_events.len() - MAX_OUTBOUND_EVENTS + 1;
+                self.outbound_events.drain(..drop_n);
+            }
+            self.outbound_events.push(ev);
+        }
+
+        fn set_outbound_bulk(&mut self, chunks: Vec<S2C>) {
+            self.outbound_bulk = chunks;
+        }
+
+        fn bump_clipboard_gen(&mut self) -> u64 {
+            self.clipboard_gen = self.clipboard_gen.wrapping_add(1).max(1);
+            self.clipboard_gen
+        }
+
+        fn set_clipboard_immediate(&mut self, payload: Option<Arc<ClipboardPayload>>) -> u64 {
+            let generation = self.bump_clipboard_gen();
+            self.clipboard = payload;
+            generation
+        }
+
+        fn commit_clipboard_if_current(
+            &mut self,
+            expected_gen: u64,
+            payload: Arc<ClipboardPayload>,
+        ) -> bool {
+            if self.clipboard_gen != expected_gen {
+                return false;
+            }
+            self.clipboard = Some(payload);
+            true
+        }
+
+        fn drain_outbound(&mut self) -> Vec<S2C> {
+            let mut out = std::mem::take(&mut self.outbound_events);
+            out.append(&mut self.outbound_bulk);
+            out
+        }
+    }
 
     #[derive(Clone)]
     struct ClipboardPayload {
@@ -512,7 +560,6 @@ mod imp {
         data_devices: HashMap<ObjectId, WlDataDevice>,
         data_sources: HashMap<ObjectId, DataSourceState>,
         data_offers: HashMap<ObjectId, DataOfferState>,
-        clipboard: Option<Arc<ClipboardPayload>>,
         bulk_rx: BulkAssembler,
         focused_win: Option<u32>,
         pointer_win: Option<u32>,
@@ -541,7 +588,6 @@ mod imp {
                 data_devices: HashMap::new(),
                 data_sources: HashMap::new(),
                 data_offers: HashMap::new(),
-                clipboard: None,
                 bulk_rx: BulkAssembler::default(),
                 focused_win: None,
                 pointer_win: None,
@@ -552,12 +598,21 @@ mod imp {
 
         fn push_outbound(&self, ev: S2C) {
             if let Ok(mut shared) = self.shared.lock() {
-                if shared.outbound_events.len() >= MAX_OUTBOUND_EVENTS {
-                    let drop_n = shared.outbound_events.len() - MAX_OUTBOUND_EVENTS + 1;
-                    shared.outbound_events.drain(..drop_n);
-                }
-                shared.outbound_events.push(ev);
+                shared.push_outbound_event(ev);
             }
+        }
+
+        fn set_shared_clipboard(&self, payload: Option<Arc<ClipboardPayload>>) {
+            if let Ok(mut shared) = self.shared.lock() {
+                shared.set_clipboard_immediate(payload);
+            }
+        }
+
+        fn current_shared_clipboard(&self) -> Option<Arc<ClipboardPayload>> {
+            self.shared
+                .lock()
+                .ok()
+                .and_then(|shared| shared.clipboard.clone())
         }
 
         fn next_transfer_id(&mut self) -> u32 {
@@ -852,7 +907,7 @@ mod imp {
         }
 
         fn send_selection_to_client(&mut self, client: &Client, dh: &DisplayHandle) {
-            let Some(clip) = self.clipboard.clone() else {
+            let Some(clip) = self.current_shared_clipboard() else {
                 return;
             };
             self.data_devices.retain(|_, dd| dd.is_alive());
@@ -1187,7 +1242,7 @@ mod imp {
                     }
                 }
                 C2S::ClipboardUpdate { text } => {
-                    self.clipboard = Some(Arc::new(ClipboardPayload::from_text(text)));
+                    self.set_shared_clipboard(Some(Arc::new(ClipboardPayload::from_text(text))));
                     self.send_selection_to_focused(dh);
                 }
                 C2S::BulkChunk {
@@ -1209,8 +1264,9 @@ mod imp {
                                     "wayland clipboard image received from client ({} bytes)",
                                     done.bytes.len()
                                 );
-                                self.clipboard =
-                                    Some(Arc::new(ClipboardPayload::from_png(done.bytes)));
+                                self.set_shared_clipboard(Some(Arc::new(
+                                    ClipboardPayload::from_png(done.bytes),
+                                )));
                                 self.send_selection_to_focused(dh);
                             }
                             BulkKind::FileDrop => {
@@ -1233,8 +1289,9 @@ mod imp {
                                         if done.win_id != 0 {
                                             self.set_keyboard_focus(Some(done.win_id), dh);
                                         }
-                                        self.clipboard =
-                                            Some(Arc::new(ClipboardPayload::from_file_uri(uri)));
+                                        self.set_shared_clipboard(Some(Arc::new(
+                                            ClipboardPayload::from_file_uri(uri),
+                                        )));
                                         self.send_selection_to_focused(dh);
                                     }
                                     Err(e) => {
@@ -1554,7 +1611,7 @@ xkb_symbols "(unnamed)" {
             match request {
                 wl_data_device::Request::SetSelection { source, .. } => {
                     let Some(src) = source else {
-                        state.clipboard = None;
+                        state.set_shared_clipboard(None);
                         return;
                     };
                     let mimes = state
@@ -1575,6 +1632,11 @@ xkb_symbols "(unnamed)" {
                     src.send(mime.clone(), write_fd.as_fd());
                     drop(write_fd);
 
+                    let expected_gen = state
+                        .shared
+                        .lock()
+                        .map(|mut g| g.bump_clipboard_gen())
+                        .unwrap_or(0);
                     let shared = state.shared.clone();
                     let transfer_id = state.next_transfer_id();
                     let is_png = kind == "image/png";
@@ -1586,6 +1648,7 @@ xkb_symbols "(unnamed)" {
                             let mut file = std::fs::File::from(read_fd);
                             let mut tmp = [0u8; 8192];
                             let deadline = Instant::now() + Duration::from_secs(3);
+                            let mut oversized = false;
                             loop {
                                 let rem = deadline.saturating_duration_since(Instant::now());
                                 if rem.is_zero() {
@@ -1605,12 +1668,11 @@ xkb_symbols "(unnamed)" {
                                 match file.read(&mut tmp) {
                                     Ok(0) => break,
                                     Ok(n) => {
-                                        let allowed = MAX_BULK_BYTES.saturating_sub(buf.len());
-                                        let take = n.min(allowed);
-                                        buf.extend_from_slice(&tmp[..take]);
-                                        if buf.len() >= MAX_BULK_BYTES {
+                                        if buf.len().saturating_add(n) > MAX_BULK_BYTES {
+                                            oversized = true;
                                             break;
                                         }
+                                        buf.extend_from_slice(&tmp[..n]);
                                     }
                                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
                                         continue;
@@ -1618,36 +1680,43 @@ xkb_symbols "(unnamed)" {
                                     Err(_) => break,
                                 }
                             }
+                            if oversized {
+                                tracing::warn!(
+                                    "wayland clipboard payload exceeded MAX_BULK_BYTES ({MAX_BULK_BYTES}); dropping"
+                                );
+                                return;
+                            }
                             if buf.is_empty() {
                                 return;
                             }
-                            let events: Vec<S2C> = if is_png {
+                            if is_png {
                                 tracing::info!(
                                     "wayland clipboard image copied from app ({} bytes)",
                                     buf.len()
                                 );
-                                split_bulk_s2c(
+                                let chunks = split_bulk_s2c(
                                     transfer_id,
                                     BulkKind::ClipboardImagePng,
                                     "clipboard.png",
                                     &buf,
-                                )
+                                );
+                                let payload = Arc::new(ClipboardPayload::from_png(buf));
+                                if let Ok(mut guard) = shared.lock() {
+                                    if guard.commit_clipboard_if_current(expected_gen, payload) {
+                                        guard.set_outbound_bulk(chunks);
+                                    }
+                                }
                             } else {
                                 let text = String::from_utf8_lossy(&buf).into_owned();
                                 tracing::info!(
                                     "wayland clipboard text copied from app ({} chars)",
                                     text.chars().count()
                                 );
-                                vec![S2C::ClipboardUpdate { text }]
-                            };
-                            if let Ok(mut guard) = shared.lock() {
-                                for ev in events {
-                                    if guard.outbound_events.len() >= MAX_OUTBOUND_EVENTS {
-                                        let drop_n =
-                                            guard.outbound_events.len() - MAX_OUTBOUND_EVENTS + 1;
-                                        guard.outbound_events.drain(..drop_n);
+                                let payload = Arc::new(ClipboardPayload::from_text(text.clone()));
+                                if let Ok(mut guard) = shared.lock() {
+                                    if guard.commit_clipboard_if_current(expected_gen, payload) {
+                                        guard.push_outbound_event(S2C::ClipboardUpdate { text });
                                     }
-                                    guard.outbound_events.push(ev);
                                 }
                             }
                         });
@@ -1850,27 +1919,33 @@ xkb_symbols "(unnamed)" {
                     let focused_win = state.focused_win.unwrap_or(0);
                     let emit = if let Some(ti) = state.text_inputs.get_mut(&tid) {
                         ti.serial = ti.serial.wrapping_add(1);
-                        let mut changed = false;
-                        if let Some(en) = ti.pending_enabled.take() {
-                            if ti.enabled != en {
-                                ti.enabled = en;
-                                changed = true;
-                            }
-                        }
-                        if let Some(rect) = ti.pending_cursor_rect.take() {
-                            if ti.cursor_rect != rect {
-                                ti.cursor_rect = rect;
-                                changed = true;
-                            }
-                        }
-                        if changed && focused_win != 0 {
-                            Some(S2C::ImeState {
-                                win_id: focused_win,
-                                enabled: ti.enabled,
-                                cursor_rect: ti.cursor_rect,
-                            })
-                        } else {
+                        if ti.entered_surface.is_none() {
+                            ti.pending_enabled = None;
+                            ti.pending_cursor_rect = None;
                             None
+                        } else {
+                            let mut changed = false;
+                            if let Some(en) = ti.pending_enabled.take() {
+                                if ti.enabled != en {
+                                    ti.enabled = en;
+                                    changed = true;
+                                }
+                            }
+                            if let Some(rect) = ti.pending_cursor_rect.take() {
+                                if ti.cursor_rect != rect {
+                                    ti.cursor_rect = rect;
+                                    changed = true;
+                                }
+                            }
+                            if changed && focused_win != 0 {
+                                Some(S2C::ImeState {
+                                    win_id: focused_win,
+                                    enabled: ti.enabled,
+                                    cursor_rect: ti.cursor_rect,
+                                })
+                            } else {
+                                None
+                            }
                         }
                     } else {
                         None
@@ -2688,12 +2763,12 @@ xkb_symbols "(unnamed)" {
                 .lock()
                 .map(|mut g| {
                     let snaps = g.windows.values().cloned().collect();
-                    let evs = std::mem::take(&mut g.outbound_events);
+                    let evs = g.drain_outbound();
                     (snaps, evs)
                 })
                 .unwrap_or_default();
 
-            let mut events = outbound;
+            let mut events = Vec::new();
             let mut seen = HashSet::with_capacity(snapshots.len());
             let mut layout_changed = false;
             let mut updated_pixels: Vec<u32> = Vec::new();
@@ -2786,6 +2861,7 @@ xkb_symbols "(unnamed)" {
                     }
                 }
             }
+            events.extend(outbound);
             (events, atlas_snap)
         }
     }
@@ -2910,6 +2986,35 @@ xkb_symbols "(unnamed)" {
                 percent_encode_file_uri(std::path::Path::new("/tmp/seam-drops/1/a b#1.txt")),
                 "file:///tmp/seam-drops/1/a%20b%231.txt"
             );
+        }
+
+        #[test]
+        fn shared_state_preserves_large_bulk_clipboard_and_guards_stale_generations() {
+            let mut shared = SharedState::default();
+            // > 8 MiB PNG (10 MiB = 640 chunks > MAX_OUTBOUND_EVENTS=512) must not be truncated.
+            let big_png = vec![0xABu8; 10 * 1024 * 1024];
+            let chunks = split_bulk_s2c(7, BulkKind::ClipboardImagePng, "clipboard.png", &big_png);
+            let expected_chunks = chunks.len();
+            assert!(expected_chunks > MAX_OUTBOUND_EVENTS);
+
+            let gen1 = shared.bump_clipboard_gen();
+            let gen2 = shared.bump_clipboard_gen();
+            // Stale worker finishing with gen1 must not overwrite gen2.
+            assert!(!shared.commit_clipboard_if_current(
+                gen1,
+                Arc::new(ClipboardPayload::from_text("stale".into()))
+            ));
+            assert!(shared.clipboard.is_none());
+
+            // Current worker with gen2 succeeds and stores all 640 chunks intact.
+            assert!(shared.commit_clipboard_if_current(
+                gen2,
+                Arc::new(ClipboardPayload::from_png(big_png))
+            ));
+            shared.set_outbound_bulk(chunks);
+            let drained = shared.drain_outbound();
+            assert_eq!(drained.len(), expected_chunks);
+            assert!(shared.clipboard.is_some());
         }
     }
 }
