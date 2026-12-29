@@ -86,6 +86,7 @@ pub struct WindowMetaPatch {
     pub rel_y: Option<i32>,
     pub w: Option<u16>,
     pub h: Option<u16>,
+    pub scale: Option<f32>,
     pub title: Option<String>,
 }
 

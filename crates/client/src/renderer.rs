@@ -20,8 +20,54 @@ pub trait Renderer {
         slot: &AtlasSlot,
         atlas_w: u16,
         atlas_h: u16,
-        scale_factor: f32,
+        remote_scale: f32,
+        local_scale: f32,
     );
+}
+
+/// Compute normalized atlas UV rect (with half-texel inset to prevent linear-filter bleed
+/// across packed atlas slots on fractional HiDPI scales) and NDC quad scale taking both
+/// `remote_scale` (buffer scale on the server) and `local_scale` (winit DPI factor) into account.
+pub(crate) fn compute_slot_uniforms(
+    slot: &AtlasSlot,
+    atlas_w: u16,
+    atlas_h: u16,
+    remote_scale: f32,
+    local_scale: f32,
+    surf_w: u32,
+    surf_h: u32,
+) -> ([f32; 4], [f32; 4]) {
+    let aw = atlas_w.max(1) as f32;
+    let ah = atlas_h.max(1) as f32;
+    let r_scale = if remote_scale.is_finite() {
+        remote_scale.max(0.25)
+    } else {
+        1.0
+    };
+    let l_scale = if local_scale.is_finite() {
+        local_scale.max(0.25)
+    } else {
+        1.0
+    };
+    let sw = surf_w.max(1) as f32;
+    let sh = surf_h.max(1) as f32;
+
+    let (u0, uw) = if slot.w > 1 {
+        ((slot.x as f32 + 0.5) / aw, (slot.w as f32 - 1.0) / aw)
+    } else {
+        (slot.x as f32 / aw, slot.w as f32 / aw)
+    };
+    let (v0, vh) = if slot.h > 1 {
+        ((slot.y as f32 + 0.5) / ah, (slot.h as f32 - 1.0) / ah)
+    } else {
+        (slot.y as f32 / ah, slot.h as f32 / ah)
+    };
+
+    // slot.w / r_scale = logical width; * l_scale = target physical pixels on client surface.
+    let sx = ((slot.w as f32 / r_scale) * l_scale) / sw;
+    let sy = ((slot.h as f32 / r_scale) * l_scale) / sh;
+
+    ([u0, v0, uw, vh], [sx, sy, 0.0, 0.0])
 }
 
 /// Create the optimal renderer: prefers GPU (`WgpuRenderer`) when feature `gpu` is enabled
@@ -104,7 +150,8 @@ impl Renderer for SoftbufferRenderer {
         slot: &AtlasSlot,
         _atlas_w: u16,
         _atlas_h: u16,
-        _scale_factor: f32,
+        _remote_scale: f32,
+        _local_scale: f32,
     ) {
         let (Some(frame), Some(surface), Some(&(w, h))) = (
             self.latest_frame.as_ref(),
@@ -187,6 +234,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     struct GpuWindow {
         surface: wgpu::Surface<'static>,
         config: wgpu::SurfaceConfiguration,
+        minimized: bool,
         uniform_buf: wgpu::Buffer,
         uniform_bg: wgpu::BindGroup,
     }
@@ -434,6 +482,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 GpuWindow {
                     surface,
                     config,
+                    minimized: size.width == 0 || size.height == 0,
                     uniform_buf,
                     uniform_bg,
                 },
@@ -443,8 +492,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
         fn resize_window(&mut self, win_id: u32, width: u32, height: u32) {
             if let Some(w) = self.windows.get_mut(&win_id) {
-                w.config.width = width.max(1);
-                w.config.height = height.max(1);
+                if width == 0 || height == 0 {
+                    w.minimized = true;
+                    return;
+                }
+                w.minimized = false;
+                w.config.width = width;
+                w.config.height = height;
                 w.surface.configure(&self.device, &w.config);
             }
         }
@@ -487,7 +541,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             slot: &AtlasSlot,
             atlas_w: u16,
             atlas_h: u16,
-            scale_factor: f32,
+            remote_scale: f32,
+            local_scale: f32,
         ) {
             let (Some(win), Some(atlas), Some((_, pipeline))) = (
                 self.windows.get(&win_id),
@@ -496,22 +551,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             ) else {
                 return;
             };
-            let aw = atlas_w.max(1) as f32;
-            let ah = atlas_h.max(1) as f32;
-            let scale = scale_factor.max(0.25);
-            let surf_w = win.config.width.max(1) as f32;
-            let surf_h = win.config.height.max(1) as f32;
-            let sx = (slot.w as f32 * scale) / surf_w;
-            let sy = (slot.h as f32 * scale) / surf_h;
-            let uni = Uniforms {
-                uv_rect: [
-                    slot.x as f32 / aw,
-                    slot.y as f32 / ah,
-                    slot.w as f32 / aw,
-                    slot.h as f32 / ah,
-                ],
-                ndc_scale: [sx, sy, 0.0, 0.0],
-            };
+            if win.minimized || win.config.width == 0 || win.config.height == 0 {
+                return;
+            }
+            let (uv_rect, ndc_scale) = compute_slot_uniforms(
+                slot,
+                atlas_w,
+                atlas_h,
+                remote_scale,
+                local_scale,
+                win.config.width,
+                win.config.height,
+            );
+            let uni = Uniforms { uv_rect, ndc_scale };
             self.queue
                 .write_buffer(&win.uniform_buf, 0, bytemuck::bytes_of(&uni));
 
@@ -564,6 +616,58 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             },
             count: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_slot(x: u16, y: u16, w: u16, h: u16) -> AtlasSlot {
+        AtlasSlot {
+            win_id: 1,
+            x,
+            y,
+            w,
+            h,
+        }
+    }
+
+    #[test]
+    fn compute_slot_uniforms_scales_1x_remote_to_150_pct_hidpi_without_bleed() {
+        let slot = mk_slot(10, 20, 800, 600);
+        let (uv, ndc) = compute_slot_uniforms(&slot, 1920, 1080, 1.0, 1.5, 1200, 900);
+        // Half-texel inset keeps linear sampling strictly inside [10.5, 809.5] x [20.5, 619.5]
+        assert!((uv[0] - 10.5 / 1920.0).abs() < 1e-6);
+        assert!((uv[1] - 20.5 / 1080.0).abs() < 1e-6);
+        assert!((uv[2] - 799.0 / 1920.0).abs() < 1e-6);
+        assert!((uv[3] - 599.0 / 1080.0).abs() < 1e-6);
+        // 800x600 logical @ 1.5x local -> 1200x900 physical surface == exact 1.0 NDC fill
+        assert!((ndc[0] - 1.0).abs() < 1e-6);
+        assert!((ndc[1] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn compute_slot_uniforms_avoids_double_scaling_when_remote_buffer_is_2x() {
+        // Wayland 2x buffer: 1600x1200 buffer pixels = 800x600 logical -> 1600x1200 on 2x Retina
+        let slot = mk_slot(0, 0, 1600, 1200);
+        let (_uv, ndc) = compute_slot_uniforms(&slot, 1920, 1280, 2.0, 2.0, 1600, 1200);
+        assert!((ndc[0] - 1.0).abs() < 1e-6);
+        assert!((ndc[1] - 1.0).abs() < 1e-6);
+
+        // Mid-drag resize: local surface temporarily wider (2000px) before server commits new frame
+        let (_uv2, ndc2) = compute_slot_uniforms(&slot, 1920, 1280, 2.0, 2.0, 2000, 1200);
+        assert!((ndc2[0] - 0.8).abs() < 1e-6);
+        assert!((ndc2[1] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn compute_slot_uniforms_handles_1px_slot_without_negative_uv() {
+        let slot = mk_slot(4, 8, 1, 1);
+        let (uv, ndc) = compute_slot_uniforms(&slot, 64, 64, 1.0, 1.0, 1, 1);
+        assert!((uv[0] - 4.0 / 64.0).abs() < 1e-6);
+        assert!((uv[2] - 1.0 / 64.0).abs() < 1e-6);
+        assert!((ndc[0] - 1.0).abs() < 1e-6);
     }
 }
 

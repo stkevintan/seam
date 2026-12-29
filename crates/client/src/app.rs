@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use seam_proto::{
-    fnv1a64, split_bulk_c2s, AtlasSlot, BulkAssembler, BulkKind, C2S, MAX_BULK_BYTES, S2C,
+    fnv1a64, split_bulk_c2s, AtlasSlot, BulkAssembler, BulkKind, C2S, MAX_BULK_BYTES, Rect, S2C,
     WindowKind, WindowMeta,
 };
 use winit::application::ApplicationHandler;
@@ -68,6 +68,8 @@ struct SeamApp {
     last_cursor: HashMap<u32, (f32, f32)>,
     /// Last left-click logical position per window so the OS IME candidate box stays anchored.
     last_click_pos: HashMap<u32, (f32, f32)>,
+    /// Server-reported IME caret rectangle per window (takes precedence over `last_click_pos`).
+    ime_cursor_rect: HashMap<u32, Rect>,
     /// True while the OS IME has an active preedit composition string (suppresses raw pinyin KeyEvents).
     ime_composing: bool,
     /// Physical keys suppressed on press by the OS IME so their matching release is also suppressed.
@@ -113,6 +115,7 @@ impl SeamApp {
             last_resize_flush: Instant::now() - Duration::from_secs(1),
             last_cursor: HashMap::new(),
             last_click_pos: HashMap::new(),
+            ime_cursor_rect: HashMap::new(),
             ime_composing: false,
             suppressed_keys: HashSet::new(),
             modifiers: ModifiersState::empty(),
@@ -218,6 +221,11 @@ impl SeamApp {
         match msg {
             S2C::WindowCreate(meta) => self.create_local_window(event_loop, meta),
             S2C::WindowUpdate(patch) => {
+                let mut moved_overlay: Option<(u32, i32, i32)> = None;
+                let mut size_or_scale_changed =
+                    patch.w.is_some() || patch.h.is_some() || patch.scale.is_some();
+                let mut target_logical: Option<(u32, u32)> = None;
+                let mut is_toplevel = false;
                 if let Some(meta) = self.meta_by_remote.get_mut(&patch.win_id) {
                     if let Some(x) = patch.rel_x {
                         meta.rel_x = x;
@@ -231,26 +239,53 @@ impl SeamApp {
                     if let Some(h) = patch.h {
                         meta.h = h;
                     }
+                    if let Some(s) = patch.scale {
+                        meta.scale = remote_scale_of(s);
+                    }
                     if let Some(ref t) = patch.title {
                         meta.title = t.clone();
                     }
+                    is_toplevel = !is_transient_kind(meta.kind);
+                    if size_or_scale_changed {
+                        target_logical = Some(meta_logical_size(meta.w, meta.h, meta.scale));
+                    }
+                    if !is_toplevel && (patch.rel_x.is_some() || patch.rel_y.is_some()) {
+                        if let Some(pid) = meta.parent_id {
+                            moved_overlay = Some((pid, meta.rel_x, meta.rel_y));
+                        }
+                    }
+                } else {
+                    size_or_scale_changed = false;
+                }
+                if let Some((pid, rx, ry)) = moved_overlay {
+                    let pos = self.compute_popup_position(pid, rx, ry);
+                    if let Some(win) = self.windows_by_remote.get(&patch.win_id) {
+                        win.set_outer_position(pos);
+                    }
+                }
+                if is_toplevel && patch.scale.is_some() {
+                    self.update_toplevel_max_size(patch.win_id);
                 }
                 if let Some(win) = self.windows_by_remote.get(&patch.win_id) {
-                    if let (Some(w), Some(h)) = (patch.w, patch.h) {
-                        let recently_dragged = self
-                            .last_local_resize
-                            .get(&patch.win_id)
-                            .is_some_and(|t| t.elapsed() < Duration::from_millis(800));
-                        if !recently_dragged {
-                            let scale = win.scale_factor();
-                            let cur = win.inner_size().to_logical::<u32>(scale);
-                            if cur.width != w as u32 || cur.height != h as u32 {
-                                self.suppress_resize_until.insert(
-                                    patch.win_id,
-                                    Instant::now() + Duration::from_millis(200),
-                                );
-                                let _ =
-                                    win.request_inner_size(LogicalSize::new(w as f64, h as f64));
+                    if size_or_scale_changed {
+                        if let Some((lw, lh)) = target_logical {
+                            let recently_dragged = self
+                                .last_local_resize
+                                .get(&patch.win_id)
+                                .is_some_and(|t| t.elapsed() < Duration::from_millis(800));
+                            if !recently_dragged {
+                                let scale = win.scale_factor();
+                                let cur = win.inner_size().to_logical::<u32>(scale);
+                                if cur.width != lw || cur.height != lh {
+                                    self.suppress_resize_until.insert(
+                                        patch.win_id,
+                                        Instant::now() + Duration::from_millis(200),
+                                    );
+                                    let _ = win.request_inner_size(LogicalSize::new(
+                                        lw as f64,
+                                        lh as f64,
+                                    ));
+                                }
                             }
                         }
                     }
@@ -265,6 +300,8 @@ impl SeamApp {
                 self.last_local_resize.remove(&win_id);
                 self.pending_resize.remove(&win_id);
                 self.last_cursor.remove(&win_id);
+                self.last_click_pos.remove(&win_id);
+                self.ime_cursor_rect.remove(&win_id);
                 if let Some(win) = self.windows_by_remote.remove(&win_id) {
                     self.remote_by_winit.remove(&win.id());
                     self.renderer.remove_window(win_id);
@@ -276,12 +313,6 @@ impl SeamApp {
                 atlas_h,
                 slots,
             } => {
-                for win in self.windows_by_remote.values() {
-                    win.set_max_inner_size(Some(LogicalSize::new(
-                        atlas_w as f64,
-                        atlas_h as f64,
-                    )));
-                }
                 if self.layouts.len() >= 64 {
                     self.layouts.pop_front();
                 }
@@ -291,6 +322,10 @@ impl SeamApp {
                     atlas_h,
                     slots,
                 });
+                let win_ids: Vec<u32> = self.windows_by_remote.keys().copied().collect();
+                for wid in win_ids {
+                    self.update_toplevel_max_size(wid);
+                }
             }
             S2C::ClipboardUpdate { text } => {
                 if !text.is_empty() && text != self.last_clipboard {
@@ -366,6 +401,23 @@ impl SeamApp {
             S2C::TrayRemove { id } => {
                 self.remove_tray_icon(&id);
             }
+            S2C::ImeState {
+                win_id,
+                enabled,
+                cursor_rect,
+            } => {
+                if !enabled {
+                    self.ime_cursor_rect.remove(&win_id);
+                } else if cursor_rect.w > 0 || cursor_rect.h > 0 {
+                    self.ime_cursor_rect.insert(win_id, cursor_rect);
+                }
+                if let Some(win) = self.windows_by_remote.get(&win_id) {
+                    win.set_ime_allowed(enabled);
+                }
+                if enabled {
+                    self.sync_ime_cursor_area(win_id);
+                }
+            }
             _ => {}
         }
     }
@@ -374,10 +426,8 @@ impl SeamApp {
         if self.windows_by_remote.contains_key(&meta.win_id) {
             return;
         }
-        let is_transient_overlay = matches!(
-            meta.kind,
-            WindowKind::Popup | WindowKind::Menu | WindowKind::Tooltip
-        );
+        let is_transient_overlay = is_transient_kind(meta.kind);
+        let (logical_w, logical_h) = meta_logical_size(meta.w, meta.h, meta.scale);
         let pos = if let Some(pid) = meta.parent_id {
             self.compute_popup_position(pid, meta.rel_x, meta.rel_y)
         } else {
@@ -385,7 +435,7 @@ impl SeamApp {
         };
         let mut attrs = WindowAttributes::default()
             .with_title(meta.title.clone())
-            .with_inner_size(LogicalSize::new(meta.w as f64, meta.h as f64))
+            .with_inner_size(LogicalSize::new(logical_w as f64, logical_h as f64))
             .with_position(pos);
         if is_transient_overlay {
             attrs = attrs
@@ -402,23 +452,32 @@ impl SeamApp {
                 if !is_transient_overlay {
                     win.set_ime_allowed(true);
                     if let Some(l) = self.layouts.back() {
-                        win.set_max_inner_size(Some(LogicalSize::new(
-                            l.atlas_w as f64,
-                            l.atlas_h as f64,
-                        )));
+                        let (mw, mh) = atlas_max_logical_size(l.atlas_w, l.atlas_h, meta.scale);
+                        win.set_max_inner_size(Some(LogicalSize::new(mw, mh)));
                     }
                 }
+                let local_scale = win.scale_factor() as f32;
+                let remote_scale = remote_scale_of(meta.scale);
                 let win = Arc::new(win);
                 let winit_id = win.id();
                 if let Err(e) = self.renderer.register_window(meta.win_id, win.clone()) {
                     tracing::error!("register_window {} failed: {e}", meta.win_id);
                     return;
                 }
-                self.remote_by_winit.insert(winit_id, meta.win_id);
-                self.windows_by_remote.insert(meta.win_id, win);
+                let win_id = meta.win_id;
+                self.remote_by_winit.insert(winit_id, win_id);
+                self.windows_by_remote.insert(win_id, win);
                 self.suppress_resize_until
-                    .insert(meta.win_id, Instant::now() + Duration::from_millis(300));
-                self.meta_by_remote.insert(meta.win_id, meta);
+                    .insert(win_id, Instant::now() + Duration::from_millis(300));
+                self.meta_by_remote.insert(win_id, meta);
+                if !is_transient_overlay && (local_scale - remote_scale).abs() > 0.05 {
+                    self.conn.send(C2S::WindowResize {
+                        win_id,
+                        w: logical_w.min(u16::MAX as u32) as u16,
+                        h: logical_h.min(u16::MAX as u32) as u16,
+                        scale: local_scale,
+                    });
+                }
             }
             Err(e) => tracing::error!("create_window {} failed: {e}", meta.win_id),
         }
@@ -482,7 +541,12 @@ impl SeamApp {
             self.renderer.upload_frame(&frame);
             if let Some(layout) = self.find_layout(epoch).cloned() {
                 for slot in &layout.slots {
-                    let scale = self
+                    let remote_scale = self
+                        .meta_by_remote
+                        .get(&slot.win_id)
+                        .map(|m| remote_scale_of(m.scale))
+                        .unwrap_or(1.0);
+                    let local_scale = self
                         .windows_by_remote
                         .get(&slot.win_id)
                         .map(|w| w.scale_factor() as f32)
@@ -492,10 +556,68 @@ impl SeamApp {
                         slot,
                         layout.atlas_w,
                         layout.atlas_h,
-                        scale,
+                        remote_scale,
+                        local_scale,
                     );
                 }
                 self.active_layout = Some(layout);
+            }
+        }
+    }
+
+    fn render_window_from_active_layout(&mut self, win_id: u32) {
+        let Some(layout) = self.active_layout.clone() else {
+            return;
+        };
+        let Some(slot) = layout.slots.iter().find(|s| s.win_id == win_id) else {
+            return;
+        };
+        let remote_scale = self
+            .meta_by_remote
+            .get(&win_id)
+            .map(|m| remote_scale_of(m.scale))
+            .unwrap_or(1.0);
+        let local_scale = self
+            .windows_by_remote
+            .get(&win_id)
+            .map(|w| w.scale_factor() as f32)
+            .unwrap_or(1.0);
+        self.renderer.render_window(
+            win_id,
+            slot,
+            layout.atlas_w,
+            layout.atlas_h,
+            remote_scale,
+            local_scale,
+        );
+    }
+
+    fn update_toplevel_max_size(&self, win_id: u32) {
+        let (Some(win), Some(meta), Some(layout)) = (
+            self.windows_by_remote.get(&win_id),
+            self.meta_by_remote.get(&win_id),
+            self.layouts.back(),
+        ) else {
+            return;
+        };
+        if is_transient_kind(meta.kind) {
+            return;
+        }
+        let (mw, mh) = atlas_max_logical_size(layout.atlas_w, layout.atlas_h, meta.scale);
+        win.set_max_inner_size(Some(LogicalSize::new(mw, mh)));
+    }
+
+    fn reposition_child_overlays(&self, parent_id: u32) {
+        let children: Vec<(u32, i32, i32)> = self
+            .meta_by_remote
+            .values()
+            .filter(|m| is_transient_kind(m.kind) && m.parent_id == Some(parent_id))
+            .map(|m| (m.win_id, m.rel_x, m.rel_y))
+            .collect();
+        for (child_id, rx, ry) in children {
+            if let Some(child_win) = self.windows_by_remote.get(&child_id) {
+                let pos = self.compute_popup_position(parent_id, rx, ry);
+                child_win.set_outer_position(pos);
             }
         }
     }
@@ -512,6 +634,8 @@ impl SeamApp {
         self.active_layout = None;
         self.suppressed_keys.clear();
         self.ime_composing = false;
+        self.ime_cursor_rect.clear();
+        self.last_click_pos.clear();
         #[cfg(windows)]
         {
             self.tray_icons.clear();
@@ -524,7 +648,12 @@ impl SeamApp {
 
     fn sync_ime_cursor_area(&self, remote_id: u32) {
         if let Some(win) = self.windows_by_remote.get(&remote_id) {
-            if let Some(&(x, y)) = self.last_click_pos.get(&remote_id) {
+            if let Some(&rect) = self.ime_cursor_rect.get(&remote_id) {
+                win.set_ime_cursor_area(
+                    LogicalPosition::new(rect.x as f64, rect.y as f64),
+                    LogicalSize::new(rect.w.max(1) as f64, rect.h.max(1) as f64),
+                );
+            } else if let Some(&(x, y)) = self.last_click_pos.get(&remote_id) {
                 win.set_ime_cursor_area(
                     LogicalPosition::new(x as f64, y as f64),
                     LogicalSize::new(1.0, 24.0),
@@ -680,6 +809,17 @@ impl ApplicationHandler for SeamApp {
             }
             WindowEvent::Resized(size) => {
                 self.renderer.resize_window(remote_id, size.width, size.height);
+                if size.width == 0 || size.height == 0 {
+                    return;
+                }
+                self.render_window_from_active_layout(remote_id);
+                if self
+                    .meta_by_remote
+                    .get(&remote_id)
+                    .is_some_and(|m| is_transient_kind(m.kind))
+                {
+                    return;
+                }
                 if let Some(&deadline) = self.suppress_resize_until.get(&remote_id) {
                     if Instant::now() < deadline {
                         return;
@@ -689,25 +829,80 @@ impl ApplicationHandler for SeamApp {
                     let scale = win.scale_factor();
                     let logical = size.to_logical::<u32>(scale);
                     if logical.width > 0 && logical.height > 0 {
+                        let req_w = logical.width.min(u16::MAX as u32) as u16;
+                        let req_h = logical.height.min(u16::MAX as u32) as u16;
                         let changed = self
                             .meta_by_remote
                             .get(&remote_id)
-                            .map(|m| m.w as u32 != logical.width || m.h as u32 != logical.height)
+                            .map(|m| {
+                                let (cur_lw, cur_lh) = meta_logical_size(m.w, m.h, m.scale);
+                                cur_lw != req_w as u32 || cur_lh != req_h as u32
+                            })
                             .unwrap_or(true);
                         if changed {
                             if let Some(m) = self.meta_by_remote.get_mut(&remote_id) {
-                                m.w = logical.width as u16;
-                                m.h = logical.height as u16;
+                                let rs = remote_scale_of(m.scale);
+                                m.w = ((req_w as f32 * rs).round().clamp(1.0, u16::MAX as f32))
+                                    as u16;
+                                m.h = ((req_h as f32 * rs).round().clamp(1.0, u16::MAX as f32))
+                                    as u16;
                             }
                             self.last_local_resize.insert(remote_id, Instant::now());
-                            self.pending_resize.insert(
-                                remote_id,
-                                (logical.width as u16, logical.height as u16, scale as f32),
-                            );
+                            self.pending_resize
+                                .insert(remote_id, (req_w, req_h, scale as f32));
                             self.flush_pending_resizes();
                         }
                     }
                 }
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                tracing::info!(
+                    "window 0x{:x} scale factor changed to {:.2}x",
+                    remote_id,
+                    scale_factor
+                );
+                self.update_toplevel_max_size(remote_id);
+                self.reposition_child_overlays(remote_id);
+                let is_overlay = self
+                    .meta_by_remote
+                    .get(&remote_id)
+                    .is_some_and(|m| is_transient_kind(m.kind));
+                if !is_overlay {
+                    let logical_dims = self
+                        .meta_by_remote
+                        .get(&remote_id)
+                        .map(|m| meta_logical_size(m.w, m.h, m.scale))
+                        .or_else(|| {
+                            self.windows_by_remote.get(&remote_id).and_then(|win| {
+                                let size = win.inner_size();
+                                if size.width > 0 && size.height > 0 {
+                                    let l = size.to_logical::<u32>(win.scale_factor());
+                                    (l.width > 0 && l.height > 0).then_some((l.width, l.height))
+                                } else {
+                                    None
+                                }
+                            })
+                        });
+                    if let Some((lw, lh)) = logical_dims {
+                        self.pending_resize.insert(
+                            remote_id,
+                            (
+                                lw.min(u16::MAX as u32) as u16,
+                                lh.min(u16::MAX as u32) as u16,
+                                scale_factor as f32,
+                            ),
+                        );
+                        self.flush_pending_resizes();
+                    }
+                    if let Some(win) = self.windows_by_remote.get(&remote_id) {
+                        win.request_redraw();
+                    }
+                } else if let Some(win) = self.windows_by_remote.get(&remote_id) {
+                    win.request_redraw();
+                }
+            }
+            WindowEvent::Moved(_) => {
+                self.reposition_child_overlays(remote_id);
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let scale = self
@@ -913,22 +1108,7 @@ impl ApplicationHandler for SeamApp {
                 }
             }
             WindowEvent::RedrawRequested => {
-                if let Some(layout) = self.active_layout.clone() {
-                    if let Some(slot) = layout.slots.iter().find(|s| s.win_id == remote_id) {
-                        let scale = self
-                            .windows_by_remote
-                            .get(&remote_id)
-                            .map(|w| w.scale_factor() as f32)
-                            .unwrap_or(1.0);
-                        self.renderer.render_window(
-                            remote_id,
-                            slot,
-                            layout.atlas_w,
-                            layout.atlas_h,
-                            scale,
-                        );
-                    }
-                }
+                self.render_window_from_active_layout(remote_id);
             }
             _ => {}
         }
@@ -1041,3 +1221,55 @@ fn show_desktop_notification(app_name: &str, summary: &str, body: &str) {
         let _ = (app_name, summary, body);
     }
 }
+
+#[inline]
+fn is_transient_kind(kind: WindowKind) -> bool {
+    matches!(kind, WindowKind::Popup | WindowKind::Menu | WindowKind::Tooltip)
+}
+
+#[inline]
+fn remote_scale_of(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.max(0.25)
+    } else {
+        1.0
+    }
+}
+
+/// Convert remote window buffer dimensions `(w, h)` and `scale` into logical points.
+fn meta_logical_size(w: u16, h: u16, scale: f32) -> (u32, u32) {
+    let rs = remote_scale_of(scale) as f64;
+    let lw = ((w as f64) / rs).round().max(1.0) as u32;
+    let lh = ((h as f64) / rs).round().max(1.0) as u32;
+    (lw, lh)
+}
+
+/// Compute the maximum logical size a toplevel window can grow to without exceeding the atlas.
+fn atlas_max_logical_size(atlas_w: u16, atlas_h: u16, remote_scale: f32) -> (f64, f64) {
+    let rs = remote_scale_of(remote_scale) as f64;
+    (
+        ((atlas_w as f64) / rs).floor().max(1.0),
+        ((atlas_h as f64) / rs).floor().max(1.0),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meta_logical_size_divides_hidpi_buffer_dimensions() {
+        assert_eq!(meta_logical_size(800, 600, 1.0), (800, 600));
+        assert_eq!(meta_logical_size(1600, 1200, 2.0), (800, 600));
+        assert_eq!(meta_logical_size(1200, 900, 1.5), (800, 600));
+        assert_eq!(meta_logical_size(0, 0, f32::NAN), (1, 1));
+    }
+
+    #[test]
+    fn atlas_max_logical_size_accounts_for_remote_scale() {
+        assert_eq!(atlas_max_logical_size(1920, 1080, 1.0), (1920.0, 1080.0));
+        assert_eq!(atlas_max_logical_size(1920, 1080, 2.0), (960.0, 540.0));
+        assert_eq!(atlas_max_logical_size(1920, 1080, 1.5), (1280.0, 720.0));
+    }
+}
+

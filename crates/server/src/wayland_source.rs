@@ -620,6 +620,8 @@ mod imp {
         pending_xwl_pairs: HashMap<u32, u32>,
         xwl_cmd_tx: Option<mpsc::Sender<XWaylandCmd>>,
         positioners: HashMap<ObjectId, PositionerData>,
+        outputs: Vec<WlOutput>,
+        output_scale: i32,
         pointers: Vec<WlPointer>,
         keyboards: Vec<WlKeyboard>,
         text_inputs: HashMap<ObjectId, TextInputState>,
@@ -655,6 +657,8 @@ mod imp {
                 pending_xwl_pairs: HashMap::new(),
                 xwl_cmd_tx: None,
                 positioners: HashMap::new(),
+                outputs: Vec::new(),
+                output_scale: 1,
                 pointers: Vec::new(),
                 keyboards: Vec::new(),
                 text_inputs: HashMap::new(),
@@ -667,6 +671,31 @@ mod imp {
                 last_pointer_pos: (0.0, 0.0),
                 modifiers: ModifierTracker::default(),
             }
+        }
+
+        fn update_output_scale(&mut self, scale: f32) {
+            if !scale.is_finite() || scale < 0.5 {
+                return;
+            }
+            let want = (scale.round() as i32).clamp(1, 4);
+            if want == self.output_scale {
+                return;
+            }
+            self.output_scale = want;
+            self.outputs.retain(|o| o.is_alive());
+            for output in &self.outputs {
+                output.mode(
+                    wl_output::Mode::Current | wl_output::Mode::Preferred,
+                    1920 * want,
+                    1080 * want,
+                    60_000,
+                );
+                if output.version() >= 2 {
+                    output.scale(want);
+                    output.done();
+                }
+            }
+            tracing::info!("wayland virtual wl_output scale updated to {want}x");
         }
 
         fn push_outbound(&self, ev: S2C) {
@@ -834,6 +863,7 @@ mod imp {
         fn prune_dead_seat_resources(&mut self) {
             self.pointers.retain(|p| p.is_alive());
             self.keyboards.retain(|k| k.is_alive());
+            self.outputs.retain(|o| o.is_alive());
             self.text_inputs.retain(|_, ti| ti.resource.is_alive());
             self.data_devices.retain(|_, dd| dd.is_alive());
         }
@@ -1791,7 +1821,13 @@ mod imp {
                         self.set_keyboard_focus(None, dh);
                     }
                 }
-                C2S::WindowResize { win_id, w, h, .. } => {
+                C2S::WindowResize {
+                    win_id,
+                    w,
+                    h,
+                    scale,
+                } => {
+                    self.update_output_scale(scale);
                     if let Some(&xid) = self.win_to_xid.get(&win_id) {
                         if let Some(ref tx) = self.xwl_cmd_tx {
                             let _ = tx.send(XWaylandCmd::Resize {
@@ -2113,6 +2149,12 @@ xkb_symbols "(unnamed)" {
                 wl_compositor::Request::CreateSurface { id } => {
                     let surf = data_init.init(id, ());
                     let sid = surf.id();
+                    state.outputs.retain(|o| o.is_alive());
+                    for output in &state.outputs {
+                        if output.client().as_ref().map(|c| c.id()) == Some(client.id()) {
+                            surf.enter(output);
+                        }
+                    }
                     state.surfaces.insert(
                         sid.clone(),
                         SurfaceState {
@@ -3040,14 +3082,15 @@ xkb_symbols "(unnamed)" {
 
     impl GlobalDispatch<WlOutput, ()> for CompositorState {
         fn bind(
-            _state: &mut Self,
+            state: &mut Self,
             _handle: &DisplayHandle,
-            _client: &Client,
+            client: &Client,
             resource: New<WlOutput>,
             _global_data: &(),
             data_init: &mut DataInit<'_, Self>,
         ) {
             let output = data_init.init(resource, ());
+            let scale = state.output_scale.max(1);
             output.geometry(
                 0,
                 0,
@@ -3058,11 +3101,24 @@ xkb_symbols "(unnamed)" {
                 "seam-virtual".into(),
                 Transform::Normal,
             );
-            output.mode(wl_output::Mode::Current | wl_output::Mode::Preferred, 1920, 1080, 60_000);
+            output.mode(
+                wl_output::Mode::Current | wl_output::Mode::Preferred,
+                1920 * scale,
+                1080 * scale,
+                60_000,
+            );
             if output.version() >= 2 {
-                output.scale(1);
+                output.scale(scale);
                 output.done();
             }
+            for surf in state.surfaces.values() {
+                if surf.resource.is_alive()
+                    && surf.resource.client().as_ref().map(|c| c.id()) == Some(client.id())
+                {
+                    surf.resource.enter(&output);
+                }
+            }
+            state.outputs.push(output);
         }
     }
 
@@ -3713,6 +3769,7 @@ xkb_symbols "(unnamed)" {
                                             rel_y: Some(snap.meta.rel_y),
                                             w: Some(snap.meta.w),
                                             h: Some(snap.meta.h),
+                                            scale: Some(snap.meta.scale),
                                             title: Some(snap.meta.title.clone()),
                                         }));
                                     }
