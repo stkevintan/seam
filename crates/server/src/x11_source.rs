@@ -188,13 +188,16 @@ impl X11CompositeSource {
                 Ok(s)
             })
             .ok();
-        let tray_sock = UdpSocket::bind("127.0.0.1:58190")
+        let tray_sock = UdpSocket::bind("127.0.0.1:0")
             .and_then(|s| {
                 s.set_nonblocking(true)?;
                 Ok(s)
             })
             .ok();
         if let Some(ref s) = tray_sock {
+            if let Ok(local) = s.local_addr() {
+                tracing::info!("SNI tray subscriber bound on {local}");
+            }
             let _ = s.send_to(b"sync", "127.0.0.1:58191");
         }
 

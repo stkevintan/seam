@@ -795,7 +795,9 @@ impl ApplicationHandler for SeamApp {
             }
             WindowEvent::Ime(ime) => match ime {
                 Ime::Enabled => {
-                    self.ime_composing = true;
+                    // Ime::Enabled only means IME is turned on for this window, NOT that an
+                    // active preedit composition is in progress. Setting ime_composing=true here
+                    // would swallow Backspace/Enter/Arrows when not composing.
                     self.sync_ime_cursor_area(remote_id);
                 }
                 Ime::Commit(text) => {

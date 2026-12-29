@@ -73,6 +73,7 @@ class SeamTrayWatcher(dbus.service.Object):
         super().__init__(bus, WATCHER_PATH)
         self._bus = bus
         self._items = {}  # key -> (bus_name, obj_path)
+        self._peers = [UDP_SERVER]  # active seam-server session UDP endpoints
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._cmd_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._cmd_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -207,26 +208,32 @@ class SeamTrayWatcher(dbus.service.Object):
             + tip_b
             + rgba
         )
-        try:
-            self._sock.sendto(pkt, UDP_SERVER)
-        except OSError:
-            pass
+        for peer in list(self._peers):
+            try:
+                self._sock.sendto(pkt, peer)
+            except OSError:
+                pass
 
     def _send_remove(self, key):
         id_b = key.encode("utf-8")[:255]
         pkt = struct.pack("!BH", 2, len(id_b)) + id_b
-        try:
-            self._sock.sendto(pkt, UDP_SERVER)
-        except OSError:
-            pass
+        for peer in list(self._peers):
+            try:
+                self._sock.sendto(pkt, peer)
+            except OSError:
+                pass
 
     def _on_udp_cmd(self, _fd, _cond):
         try:
-            data, _ = self._cmd_sock.recvfrom(4096)
+            data, addr = self._cmd_sock.recvfrom(4096)
         except OSError:
             return True
         text = data.decode("utf-8", errors="ignore").strip()
         if text == "sync":
+            if addr not in self._peers:
+                self._peers.append(addr)
+                if len(self._peers) > 8:
+                    self._peers = self._peers[-8:]
             for k in list(self._items.keys()):
                 self._push_item(k)
         elif text.startswith("activate\t"):
