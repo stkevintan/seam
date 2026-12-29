@@ -64,7 +64,7 @@ mod imp {
 mod imp {
     use std::collections::{HashMap, HashSet};
     use std::io::Write;
-    use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+    use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
     use std::thread::{self, JoinHandle};
@@ -114,9 +114,66 @@ mod imp {
     #[derive(Clone)]
     struct WindowSnapshot {
         meta: WindowMeta,
-        rgba: Vec<u8>,
+        rgba: Arc<Vec<u8>>,
         frame_seq: u64,
         meta_seq: u64,
+    }
+
+    /// Tracks XKB modifier state from raw Linux evdev keycodes (since seam-client
+    /// sends raw modifier key presses/releases with `modifiers: 0`).
+    #[derive(Default)]
+    struct ModifierTracker {
+        held: HashSet<u32>,
+        caps_locked: bool,
+        explicit_mask: u32,
+    }
+
+    impl ModifierTracker {
+        fn is_modifier_keycode(keycode: u32) -> bool {
+            matches!(keycode, 29 | 42 | 54 | 56 | 58 | 97 | 100 | 125 | 126)
+        }
+
+        fn depressed(&self) -> u32 {
+            let mut mask = self.explicit_mask;
+            if self.held.contains(&42) || self.held.contains(&54) {
+                mask |= 1 << 0; // Shift
+            }
+            if self.held.contains(&29) || self.held.contains(&97) {
+                mask |= 1 << 2; // Control
+            }
+            if self.held.contains(&56) || self.held.contains(&100) {
+                mask |= 1 << 3; // Mod1 (Alt)
+            }
+            if self.held.contains(&125) || self.held.contains(&126) {
+                mask |= 1 << 6; // Mod4 (Super)
+            }
+            mask
+        }
+
+        fn locked(&self) -> u32 {
+            if self.caps_locked {
+                1 << 1 // Lock (CapsLock)
+            } else {
+                0
+            }
+        }
+
+        /// Updates tracked state and returns true if `(depressed, locked)` changed.
+        fn update(&mut self, keycode: u32, pressed: bool, explicit_modifiers: u16) -> bool {
+            let before = (self.depressed(), self.locked());
+            if keycode == 58 && pressed {
+                self.caps_locked = !self.caps_locked;
+            } else if Self::is_modifier_keycode(keycode) && keycode != 58 {
+                if pressed {
+                    self.held.insert(keycode);
+                } else {
+                    self.held.remove(&keycode);
+                }
+            }
+            self.explicit_mask = explicit_modifiers as u32;
+            let after = (self.depressed(), self.locked());
+            before != after
+        }
     }
 
     #[derive(Default)]
@@ -228,6 +285,7 @@ mod imp {
 
     #[derive(Clone)]
     struct ShmBufferData {
+        resource: WlBuffer,
         pool: ShmPoolData,
         offset: usize,
         width: u32,
@@ -329,7 +387,7 @@ mod imp {
         focused_win: Option<u32>,
         pointer_win: Option<u32>,
         last_pointer_pos: (f64, f64),
-        modifiers: u16,
+        modifiers: ModifierTracker,
     }
 
     impl CompositorState {
@@ -351,7 +409,7 @@ mod imp {
                 focused_win: None,
                 pointer_win: None,
                 last_pointer_pos: (0.0, 0.0),
-                modifiers: 0,
+                modifiers: ModifierTracker::default(),
             }
         }
 
@@ -386,6 +444,7 @@ mod imp {
                 .collect();
             self.xdg_surfaces.retain(|_, xs| xs.resource.is_alive());
             self.surfaces.retain(|_, s| s.resource.is_alive());
+            self.buffers.retain(|_, b| b.resource.is_alive());
             self.win_to_xdg.retain(|_, xid| self.xdg_surfaces.contains_key(xid));
             self.toplevel_to_xdg.retain(|_, xid| self.xdg_surfaces.contains_key(xid));
             self.popup_to_xdg.retain(|_, xid| self.xdg_surfaces.contains_key(xid));
@@ -413,12 +472,12 @@ mod imp {
             let Some(surf) = self.surfaces.get_mut(surf_id) else {
                 return;
             };
-            if let Some(pending) = surf.pending_buffer.take() {
-                surf.current_buffer = pending;
+            let attached = surf.pending_buffer.take();
+            if let Some(ref pending) = attached {
+                surf.current_buffer = pending.clone();
             }
             let callbacks: Vec<WlCallback> = surf.frame_callbacks.drain(..).collect();
             let scale = surf.buffer_scale.max(1) as f32;
-            let buf_res = surf.current_buffer.clone();
             let win_id = surf.win_id;
 
             for cb in callbacks {
@@ -483,10 +542,16 @@ mod imp {
                 }
             }
 
-            let Some(buf) = buf_res else {
-                // Client committed a null buffer -> unmapped.
-                self.remove_window(win_id);
-                return;
+            let buf = match attached {
+                // Commit without a new wl_surface.attach: do not re-read or re-release
+                // a buffer that was already copied and released on an earlier commit.
+                None => return,
+                // Client explicitly attached a null buffer -> unmapped.
+                Some(None) => {
+                    self.remove_window(win_id);
+                    return;
+                }
+                Some(Some(buf)) => buf,
             };
 
             let Some(buf_data) = self.buffers.get(&buf.id()).cloned() else {
@@ -581,6 +646,7 @@ mod imp {
                 }
             };
 
+            let rgba = Arc::new(rgba);
             let mut is_new_toplevel = false;
             if let Ok(mut shared) = self.shared.lock() {
                 if let Some(existing) = shared.windows.get_mut(&win_id) {
@@ -650,7 +716,13 @@ mod imp {
                     for kb in &self.keyboards {
                         if kb.client() == new_surf.client() {
                             kb.enter(serial, &new_surf, Vec::new());
-                            kb.modifiers(serial, self.modifiers as u32, 0, 0, 0);
+                            kb.modifiers(
+                                serial,
+                                self.modifiers.depressed(),
+                                0,
+                                self.modifiers.locked(),
+                                0,
+                            );
                         }
                     }
                     self.focused_win = Some(new_id);
@@ -784,18 +856,19 @@ mod imp {
                     } else {
                         KeyState::Released
                     };
-                    let mod_changed = modifiers != self.modifiers;
-                    self.modifiers = modifiers;
+                    let mod_changed = self.modifiers.update(keycode, pressed, modifiers);
                     let mserial = if mod_changed {
                         Some(self.next_serial())
                     } else {
                         None
                     };
+                    let mods_depressed = self.modifiers.depressed();
+                    let mods_locked = self.modifiers.locked();
                     for kb in &self.keyboards {
                         if kb.client() == surf.client() {
                             kb.key(serial, time, keycode, state);
                             if let Some(ms) = mserial {
-                                kb.modifiers(ms, modifiers as u32, 0, 0, 0);
+                                kb.modifiers(ms, mods_depressed, 0, mods_locked, 0);
                             }
                         }
                     }
@@ -951,20 +1024,20 @@ xkb_symbols "(unnamed)" {
 
     fn send_keymap(kb: &WlKeyboard) {
         let bytes = MINIMAL_EVDEV_XKB_KEYMAP.as_bytes();
-        // Create an unlinked temp file in /tmp (portable across all Linux kernels/containers).
-        let path = format!("/tmp/seam-keymap-{}-{}.xkb", std::process::id(), kb.id().protocol_id());
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-        {
-            let _ = std::fs::remove_file(&path);
-            if file.write_all(bytes).is_ok() && file.write_all(&[0]).is_ok() {
-                let fd: BorrowedFd<'_> = file.as_fd();
-                kb.keymap(KeymapFormat::XkbV1, fd, (bytes.len() + 1) as u32);
-            }
+        // Use an anonymous memfd so no predictable path is created in /tmp.
+        let raw_fd = unsafe { libc::memfd_create(c"seam-keymap".as_ptr(), libc::MFD_CLOEXEC) };
+        if raw_fd < 0 {
+            tracing::warn!(
+                "memfd_create for keymap failed: {}",
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+        let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let mut file = std::fs::File::from(owned);
+        if file.write_all(bytes).is_ok() && file.write_all(&[0]).is_ok() {
+            let fd: BorrowedFd<'_> = file.as_fd();
+            kb.keymap(KeymapFormat::XkbV1, fd, (bytes.len() + 1) as u32);
         }
     }
 
@@ -1286,6 +1359,7 @@ xkb_symbols "(unnamed)" {
                         state.buffers.insert(
                             buf.id(),
                             ShmBufferData {
+                                resource: buf,
                                 pool: data.clone(),
                                 offset: offset as usize,
                                 width: width as u32,
@@ -1331,6 +1405,15 @@ xkb_symbols "(unnamed)" {
             if let wl_buffer::Request::Destroy = request {
                 state.buffers.remove(&resource.id());
             }
+        }
+
+        fn destroyed(
+            state: &mut Self,
+            _client: ClientId,
+            resource: &WlBuffer,
+            _data: &(),
+        ) {
+            state.buffers.remove(&resource.id());
         }
     }
 
@@ -1550,6 +1633,15 @@ xkb_symbols "(unnamed)" {
                 }
                 _ => {}
             }
+        }
+
+        fn destroyed(
+            state: &mut Self,
+            _client: ClientId,
+            resource: &XdgPositioner,
+            _data: &(),
+        ) {
+            state.positioners.remove(&resource.id());
         }
     }
 
@@ -2061,6 +2153,40 @@ xkb_symbols "(unnamed)" {
                 offset: (4, 2),
             };
             assert_eq!(pos.compute_geometry(), (104, 72, 180, 240));
+        }
+
+        #[test]
+        fn modifier_tracker_derives_xkb_masks_from_evdev_keycodes() {
+            let mut m = ModifierTracker::default();
+            assert_eq!((m.depressed(), m.locked()), (0, 0));
+
+            // Left Shift + Right Shift simultaneously: releasing only Left Shift keeps Shift active.
+            assert!(m.update(42, true, 0));
+            assert_eq!(m.depressed(), 1 << 0);
+            assert!(!m.update(54, true, 0));
+            assert_eq!(m.depressed(), 1 << 0);
+            assert!(!m.update(42, false, 0));
+            assert_eq!(m.depressed(), 1 << 0);
+            assert!(m.update(54, false, 0));
+            assert_eq!(m.depressed(), 0);
+
+            // Ctrl + Alt + Super
+            assert!(m.update(29, true, 0));
+            assert!(m.update(56, true, 0));
+            assert!(m.update(125, true, 0));
+            assert_eq!(m.depressed(), (1 << 2) | (1 << 3) | (1 << 6));
+            assert!(m.update(29, false, 0));
+            assert!(m.update(56, false, 0));
+            assert!(m.update(125, false, 0));
+            assert_eq!(m.depressed(), 0);
+
+            // CapsLock toggles on press only (release does not untoggle).
+            assert!(m.update(58, true, 0));
+            assert_eq!(m.locked(), 1 << 1);
+            assert!(!m.update(58, false, 0));
+            assert_eq!(m.locked(), 1 << 1);
+            assert!(m.update(58, true, 0));
+            assert_eq!(m.locked(), 0);
         }
     }
 }
