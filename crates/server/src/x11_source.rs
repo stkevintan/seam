@@ -968,12 +968,20 @@ impl WindowSource for X11CompositeSource {
                     self.raise_and_focus(win_id);
                 }
             }
-            C2S::WindowResize { win_id, w, h, .. } => {
+            C2S::WindowResize { win_id, w: req_w, h: req_h, .. } => {
                 let (aw, ah) = self.atlas.dimensions();
                 let max_w = aw.min(self.screen_w).max(64);
                 let max_h = ah.min(self.screen_h).max(48);
-                let w = w.clamp(64, max_w) as u32;
-                let h = h.clamp(48, max_h) as u32;
+                let w = req_w.clamp(64, max_w) as u32;
+                let h = req_h.clamp(48, max_h) as u32;
+                tracing::info!(
+                    "C2S::WindowResize win=0x{:x} req={}x{} -> clamp={}x{}",
+                    win_id,
+                    req_w,
+                    req_h,
+                    w,
+                    h
+                );
                 self.client_resize_until
                     .insert(win_id, Instant::now() + Duration::from_millis(600));
                 let mut aux = ConfigureWindowAux::new().width(w).height(h);

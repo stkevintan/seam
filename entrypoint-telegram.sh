@@ -10,7 +10,7 @@ mkdir -p "$XDG_RUNTIME_DIR"
 chmod 700 "$XDG_RUNTIME_DIR"
 
 # Start isolated Xvfb on :78 with Composite + Damage + Render + GLX
-Xvfb "$DISPLAY" -screen 0 1920x1080x24 -ac +extension COMPOSITE +extension DAMAGE +extension RENDER +extension GLX -noreset &
+Xvfb "$DISPLAY" -screen 0 2560x1920x24 -ac +extension COMPOSITE +extension DAMAGE +extension RENDER +extension GLX -noreset &
 for _ in $(seq 1 50); do
   if [ -S "/tmp/.X11-unix/X${DISPLAY#:}" ]; then
     break

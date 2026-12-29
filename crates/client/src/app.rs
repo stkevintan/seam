@@ -222,6 +222,12 @@ impl SeamApp {
                 atlas_h,
                 slots,
             } => {
+                for win in self.windows_by_remote.values() {
+                    win.set_max_inner_size(Some(LogicalSize::new(
+                        atlas_w as f64,
+                        atlas_h as f64,
+                    )));
+                }
                 if self.layouts.len() >= 64 {
                     self.layouts.pop_front();
                 }
@@ -321,6 +327,12 @@ impl SeamApp {
             Ok(win) => {
                 if !is_transient_overlay {
                     win.set_ime_allowed(true);
+                    if let Some(l) = self.layouts.back() {
+                        win.set_max_inner_size(Some(LogicalSize::new(
+                            l.atlas_w as f64,
+                            l.atlas_h as f64,
+                        )));
+                    }
                 }
                 let win = Arc::new(win);
                 let winit_id = win.id();
@@ -359,8 +371,18 @@ impl SeamApp {
             self.renderer.upload_frame(&frame);
             if let Some(layout) = self.find_layout(epoch).cloned() {
                 for slot in &layout.slots {
-                    self.renderer
-                        .render_window(slot.win_id, slot, layout.atlas_w, layout.atlas_h);
+                    let scale = self
+                        .windows_by_remote
+                        .get(&slot.win_id)
+                        .map(|w| w.scale_factor() as f32)
+                        .unwrap_or(1.0);
+                    self.renderer.render_window(
+                        slot.win_id,
+                        slot,
+                        layout.atlas_w,
+                        layout.atlas_h,
+                        scale,
+                    );
                 }
                 self.active_layout = Some(layout);
             }
@@ -553,8 +575,18 @@ impl ApplicationHandler for SeamApp {
             WindowEvent::RedrawRequested => {
                 if let Some(layout) = self.active_layout.clone() {
                     if let Some(slot) = layout.slots.iter().find(|s| s.win_id == remote_id) {
-                        self.renderer
-                            .render_window(remote_id, slot, layout.atlas_w, layout.atlas_h);
+                        let scale = self
+                            .windows_by_remote
+                            .get(&remote_id)
+                            .map(|w| w.scale_factor() as f32)
+                            .unwrap_or(1.0);
+                        self.renderer.render_window(
+                            remote_id,
+                            slot,
+                            layout.atlas_w,
+                            layout.atlas_h,
+                            scale,
+                        );
                     }
                 }
             }

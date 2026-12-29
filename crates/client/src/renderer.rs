@@ -14,7 +14,14 @@ pub trait Renderer {
     fn resize_window(&mut self, win_id: u32, width: u32, height: u32);
     fn remove_window(&mut self, win_id: u32);
     fn upload_frame(&mut self, frame: &DecodedFrame);
-    fn render_window(&mut self, win_id: u32, slot: &AtlasSlot, atlas_w: u16, atlas_h: u16);
+    fn render_window(
+        &mut self,
+        win_id: u32,
+        slot: &AtlasSlot,
+        atlas_w: u16,
+        atlas_h: u16,
+        scale_factor: f32,
+    );
 }
 
 /// Create the optimal renderer: prefers GPU (`WgpuRenderer`) when feature `gpu` is enabled
@@ -91,7 +98,14 @@ impl Renderer for SoftbufferRenderer {
         self.latest_frame = Some(frame.clone());
     }
 
-    fn render_window(&mut self, win_id: u32, slot: &AtlasSlot, _atlas_w: u16, _atlas_h: u16) {
+    fn render_window(
+        &mut self,
+        win_id: u32,
+        slot: &AtlasSlot,
+        _atlas_w: u16,
+        _atlas_h: u16,
+        _scale_factor: f32,
+    ) {
         let (Some(frame), Some(surface), Some(&(w, h))) = (
             self.latest_frame.as_ref(),
             self.surfaces.get_mut(&win_id),
@@ -115,7 +129,8 @@ mod gpu_backend {
 
     const SHADER_WGSL: &str = r#"
 struct Uniforms {
-    uv_rect: vec4<f32>, // x, y, w, h in normalized atlas UV
+    uv_rect: vec4<f32>,   // x, y, w, h in normalized atlas UV
+    ndc_scale: vec4<f32>, // sx, sy (slot_px / surface_px), pad, pad
 };
 
 @group(0) @binding(0) var y_tex: texture_2d<f32>;
@@ -131,19 +146,20 @@ struct VsOut {
 
 @vertex
 fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
-    var positions = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>( 3.0, -1.0),
-        vec2<f32>(-1.0,  3.0),
-    );
-    var uvs = array<vec2<f32>, 3>(
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
         vec2<f32>(0.0, 1.0),
-        vec2<f32>(2.0, 1.0),
-        vec2<f32>(0.0, -1.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
     );
+    let c = corners[idx];
+    let x = -1.0 + 2.0 * c.x * u.ndc_scale.x;
+    let y =  1.0 - 2.0 * c.y * u.ndc_scale.y;
     var out: VsOut;
-    out.pos = vec4<f32>(positions[idx], 0.0, 1.0);
-    out.uv = u.uv_rect.xy + uvs[idx] * u.uv_rect.zw;
+    out.pos = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = u.uv_rect.xy + c * u.uv_rect.zw;
     return out;
 }
 
@@ -165,6 +181,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
     struct Uniforms {
         uv_rect: [f32; 4],
+        ndc_scale: [f32; 4],
     }
 
     struct GpuWindow {
@@ -464,7 +481,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             write_plane(&atlas.v_tex, &frame.v, w / 2, h / 2);
         }
 
-        fn render_window(&mut self, win_id: u32, slot: &AtlasSlot, atlas_w: u16, atlas_h: u16) {
+        fn render_window(
+            &mut self,
+            win_id: u32,
+            slot: &AtlasSlot,
+            atlas_w: u16,
+            atlas_h: u16,
+            scale_factor: f32,
+        ) {
             let (Some(win), Some(atlas), Some((_, pipeline))) = (
                 self.windows.get(&win_id),
                 self.atlas.as_ref(),
@@ -474,6 +498,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             };
             let aw = atlas_w.max(1) as f32;
             let ah = atlas_h.max(1) as f32;
+            let scale = scale_factor.max(0.25);
+            let surf_w = win.config.width.max(1) as f32;
+            let surf_h = win.config.height.max(1) as f32;
+            let sx = (slot.w as f32 * scale) / surf_w;
+            let sy = (slot.h as f32 * scale) / surf_h;
             let uni = Uniforms {
                 uv_rect: [
                     slot.x as f32 / aw,
@@ -481,6 +510,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     slot.w as f32 / aw,
                     slot.h as f32 / ah,
                 ],
+                ndc_scale: [sx, sy, 0.0, 0.0],
             };
             self.queue
                 .write_buffer(&win.uniform_buf, 0, bytemuck::bytes_of(&uni));
@@ -516,7 +546,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &atlas.bind_group, &[]);
                 pass.set_bind_group(1, &win.uniform_bg, &[]);
-                pass.draw(0..3, 0..1);
+                pass.draw(0..6, 0..1);
             }
             self.queue.submit(std::iter::once(enc.finish()));
             self.queue.present(output);
