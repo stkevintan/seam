@@ -4,7 +4,10 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 
-use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, RateControlMode};
+use openh264::encoder::{
+    BitRate, Complexity, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, RateControlMode,
+    UsageType,
+};
 use openh264::formats::YUVBuffer;
 use openh264::OpenH264API;
 
@@ -70,10 +73,17 @@ pub struct OpenH264Encoder {
 
 impl OpenH264Encoder {
     pub fn new(w: usize, h: usize, fps: u32, bitrate_bps: u32) -> Result<Self, String> {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 4) as u16)
+            .unwrap_or(2);
         let config = EncoderConfig::new()
             .bitrate(BitRate::from_bps(bitrate_bps))
             .max_frame_rate(FrameRate::from_hz(fps as f32))
             .rate_control_mode(RateControlMode::Bitrate)
+            .usage_type(UsageType::ScreenContentRealTime)
+            .complexity(Complexity::Low)
+            .intra_frame_period(IntraFramePeriod::from_num_frames(fps.max(1) * 3))
+            .num_threads(threads)
             .skip_frames(false);
 
         let encoder = Encoder::with_api_config(OpenH264API::from_source(), config)

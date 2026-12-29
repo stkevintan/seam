@@ -71,6 +71,38 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
     let mut buf = vec![0u8; 65536];
 
     loop {
+        // 1. Always drain any queued inbound UDP packets (STUN keepalives, RTCP, DataChannel input)
+        //    non-blockingly BEFORE encoding so slow CPU frames can never starve the network loop.
+        let _ = socket.set_nonblocking(true);
+        for _ in 0..64 {
+            match socket.recv_from(&mut buf) {
+                Ok((n, source)) => {
+                    if let Ok(contents) = (&buf[..n]).try_into() {
+                        let input = Input::Receive(
+                            Instant::now(),
+                            Receive {
+                                proto: Protocol::Udp,
+                                source,
+                                destination: local_addr,
+                                contents,
+                            },
+                        );
+                        if let Err(e) = rtc.handle_input(input) {
+                            tracing::error!("rtc receive error: {e}");
+                            return;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    tracing::error!("udp recv error: {e}");
+                    return;
+                }
+            }
+        }
+        let _ = socket.set_nonblocking(false);
+
         let now = Instant::now();
 
         // Drain any captured PulseAudio PCMU frames (20ms / 160 samples @ 8kHz).
@@ -92,7 +124,6 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
 
         // Produce next video frame if media & ctrl channel are ready.
         if sent_initial && now >= next_frame_at {
-            next_frame_at = now + frame_interval;
             let (events, snap) = source.step_frame();
             for ev in events {
                 let target = match &ev {
@@ -142,6 +173,9 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
                     Err(e) => tracing::warn!("encode error: {e}"),
                 }
             }
+            // Schedule next frame AFTER encoding finishes so slow CPU encodes never put
+            // `next_frame_at` permanently in the past and starve the UDP recv loop.
+            next_frame_at = Instant::now() + frame_interval;
             if now.saturating_duration_since(last_stats_at) >= Duration::from_secs(5) {
                 tracing::info!(
                     "video stats (5s): frames={} max_au={}B write_err={} pli_rx={} bwe={:?}",
