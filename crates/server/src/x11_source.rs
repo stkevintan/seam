@@ -970,7 +970,28 @@ impl WindowSource for X11CompositeSource {
                 }
                 Event::PropertyNotify(e) => {
                     if e.window == self.root && e.atom == self.atoms.net_active_window {
-                        self.focused_window = None;
+                        let active = self
+                            .conn
+                            .get_property(
+                                false,
+                                self.root,
+                                self.atoms.net_active_window,
+                                AtomEnum::WINDOW,
+                                0,
+                                1,
+                            )
+                            .ok()
+                            .and_then(|c| c.reply().ok())
+                            .and_then(|r| r.value32().and_then(|mut it| it.next()))
+                            .filter(|&w| w != 0);
+                        self.focused_window = active.and_then(|active_win| {
+                            let frame_win = self
+                                .client_to_frame
+                                .get(&active_win)
+                                .copied()
+                                .unwrap_or(active_win);
+                            self.windows.contains_key(&frame_win).then_some(frame_win)
+                        });
                     } else if e.atom == self.atoms.net_wm_name
                         || e.atom == AtomEnum::WM_NAME.into()
                     {

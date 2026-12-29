@@ -317,8 +317,7 @@ impl RootlessWm {
 
     fn handle_client_message(&mut self, ev: ClientMessageEvent) {
         if ev.type_ == self.atoms.net_active_window {
-            if ev.window != 0 && ev.window != self.root {
-                let _ = self.conn.map_window(ev.window);
+            if self.managed.contains(&ev.window) {
                 self.activate_window(ev.window);
             }
         } else if ev.type_ == self.atoms.net_close_window {
