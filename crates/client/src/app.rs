@@ -447,35 +447,18 @@ impl SeamApp {
         }
 
         let mut latest_frame = None;
-        while let Ok(ev) = self.conn.events.try_recv() {
-            match ev {
-                ClientEvent::Control(msg) => self.handle_s2c(event_loop, msg),
-                ClientEvent::VideoFrame { epoch, frame } => {
+        loop {
+            match self.conn.events.try_recv() {
+                Ok(ClientEvent::Control(msg)) => self.handle_s2c(event_loop, msg),
+                Ok(ClientEvent::VideoFrame { epoch, frame }) => {
                     latest_frame = Some((epoch, frame));
                 }
-                ClientEvent::Disconnected => {
-                    tracing::warn!("server disconnected, scheduling auto-reconnect in 1s");
-                    for win_id in self.windows_by_remote.keys().copied().collect::<Vec<_>>() {
-                        self.renderer.remove_window(win_id);
-                    }
-                    self.windows_by_remote.clear();
-                    self.remote_by_winit.clear();
-                    self.meta_by_remote.clear();
-                    self.layouts.clear();
-                    self.active_layout = None;
-                    self.suppressed_keys.clear();
-                    self.ime_composing = false;
-                    #[cfg(windows)]
-                    {
-                        self.tray_icons.clear();
-                        self.tray_id_by_icon_id.clear();
-                    }
-                    self.disconnected = true;
-                    self.reconnect_attempt = 1;
-                    self.reconnect_at = Some(Instant::now() + Duration::from_secs(1));
+                Ok(ClientEvent::Disconnected) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.handle_disconnect();
                     return;
                 }
-                ClientEvent::Connected => {}
+                Ok(ClientEvent::Connected) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
             }
         }
 
@@ -501,6 +484,28 @@ impl SeamApp {
                 self.active_layout = Some(layout);
             }
         }
+    }
+
+    fn handle_disconnect(&mut self) {
+        tracing::warn!("server disconnected, scheduling auto-reconnect in 1s");
+        for win_id in self.windows_by_remote.keys().copied().collect::<Vec<_>>() {
+            self.renderer.remove_window(win_id);
+        }
+        self.windows_by_remote.clear();
+        self.remote_by_winit.clear();
+        self.meta_by_remote.clear();
+        self.layouts.clear();
+        self.active_layout = None;
+        self.suppressed_keys.clear();
+        self.ime_composing = false;
+        #[cfg(windows)]
+        {
+            self.tray_icons.clear();
+            self.tray_id_by_icon_id.clear();
+        }
+        self.disconnected = true;
+        self.reconnect_attempt = 1;
+        self.reconnect_at = Some(Instant::now() + Duration::from_secs(1));
     }
 
     fn sync_ime_cursor_area(&self, remote_id: u32) {

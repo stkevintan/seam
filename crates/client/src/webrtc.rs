@@ -239,6 +239,7 @@ fn run_client_loop(
             }
             Err(e) => {
                 tracing::error!("client rtc poll error: {e}");
+                let _ = ev_tx.send(ClientEvent::Disconnected);
                 return;
             }
         };
@@ -264,6 +265,7 @@ fn run_client_loop(
                     );
                     if let Err(e) = rtc.handle_input(input) {
                         tracing::error!("client rtc receive error: {e}");
+                        let _ = ev_tx.send(ClientEvent::Disconnected);
                         return;
                     }
                 }
@@ -276,11 +278,13 @@ fn run_client_loop(
             {
                 if let Err(e) = rtc.handle_input(Input::Timeout(Instant::now())) {
                     tracing::error!("client rtc timeout error: {e}");
+                    let _ = ev_tx.send(ClientEvent::Disconnected);
                     return;
                 }
             }
             Err(e) => {
                 tracing::error!("client udp recv error: {e}");
+                let _ = ev_tx.send(ClientEvent::Disconnected);
                 return;
             }
         }

@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::io::{BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use openh264::encoder::{
     BitRate, Complexity, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, RateControlMode,
@@ -256,6 +256,13 @@ impl VideoEncoder for NvencEncoder {
         self.frames_sent += 1;
 
         let mut out = Vec::new();
+        // Wait briefly for ffmpeg/NVENC to finish the submitted frame on this
+        // dedicated worker thread so dirty-only scheduling doesn't leave the
+        // final frame of a UI burst sitting in `self.rx` until the 2s keepalive.
+        if let Ok(annex_b) = self.rx.recv_timeout(Duration::from_millis(50)) {
+            let ep = self.pending_epochs.pop_front().unwrap_or(epoch);
+            out.push(EncodedFrame { epoch: ep, annex_b });
+        }
         while let Ok(annex_b) = self.rx.try_recv() {
             let ep = self.pending_epochs.pop_front().unwrap_or(epoch);
             out.push(EncodedFrame { epoch: ep, annex_b });
@@ -268,10 +275,17 @@ impl VideoEncoder for NvencEncoder {
     }
 
     fn force_keyframe(&mut self) {
-        // Never kill/respawn ffmpeg mid-stream: spawning CUDA/NVENC blocks the
-        // session loop for ~300ms and triggers a PLI restart death spiral over
-        // lossy links (e.g. VPN). With a 1s GOP (-g fps) and SPS/PPS prepended
-        // to every IDR in flv_reader_loop, decoders recover cleanly on their own.
+        // Now that encoding runs on the dedicated `seam-encoder` worker thread
+        // (off the UDP/STUN/RTCP loop), a rate-limited ffmpeg restart safely
+        // produces a fresh IDR+SPS+PPS on PLI even during idle dirty-only periods
+        // (where a 60-90 frame GOP would otherwise take 2-3 minutes at 0.5 fps).
+        const PLI_RESTART_COOLDOWN: Duration = Duration::from_secs(4);
+        if self.last_restart.elapsed() >= PLI_RESTART_COOLDOWN {
+            tracing::info!("nvenc: PLI keyframe requested, restarting ffmpeg for immediate IDR");
+            if let Err(e) = self.restart(self.w, self.h) {
+                tracing::warn!("nvenc PLI restart failed: {e}");
+            }
+        }
     }
 }
 

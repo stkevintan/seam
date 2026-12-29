@@ -198,9 +198,9 @@ class SeamTrayWatcher(dbus.service.Object):
         if w == 0 or h == 0:
             w, h, rgba = default_tray_icon_rgba()
 
-        id_b = key.encode("utf-8")[:255]
-        title_b = title.encode("utf-8")[:255]
-        tip_b = tooltip.encode("utf-8")[:512]
+        id_b = key.encode("utf-8")[:255].decode("utf-8", errors="ignore").encode("utf-8")
+        title_b = title.encode("utf-8")[:255].decode("utf-8", errors="ignore").encode("utf-8")
+        tip_b = tooltip.encode("utf-8")[:512].decode("utf-8", errors="ignore").encode("utf-8")
         pkt = (
             struct.pack("!BHHHHH", 1, len(id_b), len(title_b), len(tip_b), w, h)
             + id_b
@@ -215,7 +215,7 @@ class SeamTrayWatcher(dbus.service.Object):
                 pass
 
     def _send_remove(self, key):
-        id_b = key.encode("utf-8")[:255]
+        id_b = key.encode("utf-8")[:255].decode("utf-8", errors="ignore").encode("utf-8")
         pkt = struct.pack("!BH", 2, len(id_b)) + id_b
         for peer in list(self._peers):
             try:
