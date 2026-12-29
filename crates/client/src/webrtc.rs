@@ -84,6 +84,10 @@ impl ClientConnection {
         if opts.decoder == DecoderKind::MediaFoundation {
             return Err("mf-h264 decoder is only supported on Windows".to_string());
         }
+        #[cfg(not(target_os = "macos"))]
+        if opts.decoder == DecoderKind::VideoToolbox {
+            return Err("vt-h264 decoder is only supported on macOS".to_string());
+        }
 
         let (ev_tx, ev_rx) = mpsc::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel();

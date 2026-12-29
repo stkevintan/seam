@@ -2,6 +2,7 @@ use crate::decoder::DecodedFrame;
 
 /// Convert an NV12 frame (Y plane followed by interleaved UV plane) into planar I420 (`DecodedFrame`),
 /// cropping to `(visible_w, visible_h)` when the coded surface has macroblock padding (e.g. 1088 -> 1080).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn nv12_to_i420(
     y_plane: &[u8],
     y_stride: usize,
@@ -74,6 +75,7 @@ pub(crate) fn nv12_to_i420(
 }
 
 /// Convert a planar IYUV/I420 buffer with arbitrary row stride and coded height into `DecodedFrame`.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn iyuv_to_i420(
     buf: &[u8],
     y_stride: usize,

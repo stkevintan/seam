@@ -49,6 +49,7 @@ pub enum DecoderKind {
     #[default]
     Auto,
     MediaFoundation,
+    VideoToolbox,
     OpenH264,
 }
 
@@ -58,10 +59,21 @@ impl std::str::FromStr for DecoderKind {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_ascii_lowercase().as_str() {
             "auto" => Ok(DecoderKind::Auto),
-            "mf" | "mediafoundation" | "mf-h264" | "hw" => Ok(DecoderKind::MediaFoundation),
+            "mf" | "mediafoundation" | "mf-h264" => Ok(DecoderKind::MediaFoundation),
+            "vt" | "videotoolbox" | "vt-h264" => Ok(DecoderKind::VideoToolbox),
+            "hw" => {
+                #[cfg(target_os = "macos")]
+                {
+                    Ok(DecoderKind::VideoToolbox)
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    Ok(DecoderKind::MediaFoundation)
+                }
+            }
             "openh264" | "sw" | "software" => Ok(DecoderKind::OpenH264),
             other => Err(format!(
-                "invalid --decoder '{other}' (expected auto|mf|openh264)"
+                "invalid --decoder '{other}' (expected auto|mf|vt|openh264)"
             )),
         }
     }
@@ -73,8 +85,8 @@ pub trait VideoDecoder: Send {
 }
 
 /// Create the requested H.264 decoder backend.
-/// On Windows, `DecoderKind::Auto` prefers Media Foundation (`mf-h264`, D3D11 DXVA when available)
-/// and falls back cleanly to `OpenH264Decoder`.
+/// - On Windows, `DecoderKind::Auto` prefers Media Foundation (`mf-h264`) and falls back to OpenH264.
+/// - On macOS, `DecoderKind::Auto` prefers VideoToolbox (`vt-h264`) and falls back to OpenH264.
 pub fn create_decoder(kind: DecoderKind) -> Result<Box<dyn VideoDecoder>, String> {
     match kind {
         DecoderKind::Auto => {
@@ -84,6 +96,15 @@ pub fn create_decoder(kind: DecoderKind) -> Result<Box<dyn VideoDecoder>, String
                     Ok(dec) => return Ok(Box::new(dec)),
                     Err(e) => {
                         tracing::warn!("mf-h264 unavailable ({e}), falling back to OpenH264");
+                    }
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                match crate::vt_decoder::VtH264Decoder::new() {
+                    Ok(dec) => return Ok(Box::new(dec)),
+                    Err(e) => {
+                        tracing::warn!("vt-h264 unavailable ({e}), falling back to OpenH264");
                     }
                 }
             }
@@ -97,6 +118,16 @@ pub fn create_decoder(kind: DecoderKind) -> Result<Box<dyn VideoDecoder>, String
             #[cfg(not(target_os = "windows"))]
             {
                 Err("Media Foundation decoder is only supported on Windows".into())
+            }
+        }
+        DecoderKind::VideoToolbox => {
+            #[cfg(target_os = "macos")]
+            {
+                Ok(Box::new(crate::vt_decoder::VtH264Decoder::new()?))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Err("VideoToolbox decoder is only supported on macOS".into())
             }
         }
         DecoderKind::OpenH264 => Ok(Box::new(OpenH264Decoder::new()?)),
