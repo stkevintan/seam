@@ -1,6 +1,6 @@
 use std::net::{IpAddr, SocketAddr};
 
-use seam_client::app::run_gui;
+use seam_client::app::{run_gui, ConnectConfig};
 use seam_client::webrtc::ClientConnection;
 
 fn main() {
@@ -15,6 +15,7 @@ fn main() {
 
     let mut server: SocketAddr = "127.0.0.1:9000".parse().unwrap();
     let mut local_ip: Option<IpAddr> = None;
+    let mut auth_token: Option<String> = std::env::var("SEAM_TOKEN").ok().filter(|s| !s.is_empty());
     let mut force_software = false;
 
     let mut args = std::env::args().skip(1);
@@ -31,6 +32,13 @@ fn main() {
                     local_ip = Some(v.parse().expect("invalid --local-ip"));
                 }
             }
+            "--token" => {
+                if let Some(v) = args.next() {
+                    if !v.is_empty() {
+                        auth_token = Some(v);
+                    }
+                }
+            }
             "--software" => force_software = true,
             _ => {}
         }
@@ -38,11 +46,17 @@ fn main() {
 
     let local_ip = local_ip.unwrap_or_else(|| detect_outbound_ip(server));
     tracing::info!(
-        "seam-client {} (ime-fix-v2) connecting to seam-server at {server} from local IP {local_ip} ...",
+        "seam-client {} (m3-v1) connecting to seam-server at {server} from local IP {local_ip} ...",
         env!("CARGO_PKG_VERSION")
     );
-    let conn = ClientConnection::connect(server, local_ip).expect("WebRTC connection failed");
-    run_gui(conn, force_software).expect("GUI exited with error");
+    let conn = ClientConnection::connect(server, local_ip, auth_token.as_deref())
+        .expect("WebRTC connection failed");
+    let connect_cfg = ConnectConfig {
+        server,
+        local_ip,
+        auth_token,
+    };
+    run_gui(conn, connect_cfg, force_software).expect("GUI exited with error");
 }
 
 fn detect_outbound_ip(target: SocketAddr) -> IpAddr {

@@ -93,6 +93,7 @@ pub struct X11CompositeSource {
     bulk_rx: BulkAssembler,
     next_transfer_id: u32,
     last_epoch: u32,
+    frame_dirty: bool,
 }
 
 enum ClipboardEvent {
@@ -191,6 +192,7 @@ impl X11CompositeSource {
             bulk_rx: BulkAssembler::default(),
             next_transfer_id: 1,
             last_epoch: 0,
+            frame_dirty: true,
         };
 
         src.scan_existing_windows();
@@ -546,6 +548,7 @@ impl X11CompositeSource {
         let expected_32 = sw * sh * 4;
         let expected_24 = sw * sh * 3;
 
+        let mut changed = false;
         if data.len() >= expected_32 {
             // Standard X11 24/32-bit ZPixmap: BGRX (depth 24) or premultiplied BGRA (depth 32).
             // Composite 32-bit ARGB alpha over a neutral light surface so WeChat/Qt rounded
@@ -561,21 +564,31 @@ impl X11CompositeSource {
                     let b = data[s];
                     let g = data[s + 1];
                     let r = data[s + 2];
-                    if has_alpha {
+                    let (nr, ng, nb) = if has_alpha {
                         let a = data[s + 3];
                         if a < 255 {
                             let inv = (255 - a) as u16;
-                            self.atlas_rgba[d] = r.saturating_add(((BG * inv) / 255) as u8);
-                            self.atlas_rgba[d + 1] = g.saturating_add(((BG * inv) / 255) as u8);
-                            self.atlas_rgba[d + 2] = b.saturating_add(((BG * inv) / 255) as u8);
-                            self.atlas_rgba[d + 3] = 255;
-                            continue;
+                            (
+                                r.saturating_add(((BG * inv) / 255) as u8),
+                                g.saturating_add(((BG * inv) / 255) as u8),
+                                b.saturating_add(((BG * inv) / 255) as u8),
+                            )
+                        } else {
+                            (r, g, b)
                         }
+                    } else {
+                        (r, g, b)
+                    };
+                    if self.atlas_rgba[d] != nr
+                        || self.atlas_rgba[d + 1] != ng
+                        || self.atlas_rgba[d + 2] != nb
+                    {
+                        self.atlas_rgba[d] = nr;
+                        self.atlas_rgba[d + 1] = ng;
+                        self.atlas_rgba[d + 2] = nb;
+                        self.atlas_rgba[d + 3] = 255;
+                        changed = true;
                     }
-                    self.atlas_rgba[d] = r;
-                    self.atlas_rgba[d + 1] = g;
-                    self.atlas_rgba[d + 2] = b;
-                    self.atlas_rgba[d + 3] = 255;
                 }
             }
         } else if data.len() >= expected_24 {
@@ -585,14 +598,24 @@ impl X11CompositeSource {
                 for x in 0..sw {
                     let s = src_row + x * 3;
                     let d = dst_row + x * 4;
-                    self.atlas_rgba[d] = data[s + 2];
-                    self.atlas_rgba[d + 1] = data[s + 1];
-                    self.atlas_rgba[d + 2] = data[s];
-                    self.atlas_rgba[d + 3] = 255;
+                    let (nr, ng, nb) = (data[s + 2], data[s + 1], data[s]);
+                    if self.atlas_rgba[d] != nr
+                        || self.atlas_rgba[d + 1] != ng
+                        || self.atlas_rgba[d + 2] != nb
+                    {
+                        self.atlas_rgba[d] = nr;
+                        self.atlas_rgba[d + 1] = ng;
+                        self.atlas_rgba[d + 2] = nb;
+                        self.atlas_rgba[d + 3] = 255;
+                        changed = true;
+                    }
                 }
             }
         }
 
+        if changed {
+            self.frame_dirty = true;
+        }
         if let Some(tw) = self.windows.get_mut(&xwin) {
             tw.dirty = false;
             tw.last_capture = now;
@@ -789,6 +812,7 @@ impl WindowSource for X11CompositeSource {
         let snap = self.atlas.snapshot();
         if layout_changed || snap.epoch != self.last_epoch {
             self.last_epoch = snap.epoch;
+            self.frame_dirty = true;
             // Clear atlas on layout change and force repaint of all visible windows into their slots.
             self.atlas_rgba.fill(24);
             for tw in self.windows.values_mut() {
@@ -853,6 +877,12 @@ impl WindowSource for X11CompositeSource {
 
     fn atlas_rgba(&self) -> &[u8] {
         &self.atlas_rgba
+    }
+
+    fn take_dirty(&mut self) -> bool {
+        let d = self.frame_dirty;
+        self.frame_dirty = false;
+        d
     }
 
     fn atlas_dims(&self) -> (usize, usize) {

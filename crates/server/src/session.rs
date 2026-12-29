@@ -1,5 +1,7 @@
 use std::io::ErrorKind;
 use std::net::UdpSocket;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use seam_proto::{
@@ -12,14 +14,106 @@ use str0m::net::{Protocol, Receive};
 use str0m::{Event, IceConnectionState, Input, Output, Rtc};
 
 use crate::audio::spawn_pulse_pcmu_capture;
-use crate::encoder::create_encoder;
+use crate::encoder::{create_encoder, EncodedFrame};
 use crate::scene::DemoScene;
 use crate::source::WindowSource;
 use crate::x11_source::X11CompositeSource;
 use crate::{CaptureMode, ServerConfig};
 
+struct EncodeJob {
+    rgba: Vec<u8>,
+    width: usize,
+    height: usize,
+    epoch: u32,
+    force_keyframe: bool,
+}
+
+struct AsyncEncoder {
+    slot: Arc<(Mutex<Option<EncodeJob>>, Condvar)>,
+    stop: Arc<AtomicBool>,
+    rx: mpsc::Receiver<Vec<EncodedFrame>>,
+    _worker: std::thread::JoinHandle<()>,
+}
+
+impl AsyncEncoder {
+    fn spawn(mut encoder: Box<dyn crate::encoder::VideoEncoder>) -> Result<Self, String> {
+        let slot: Arc<(Mutex<Option<EncodeJob>>, Condvar)> =
+            Arc::new((Mutex::new(None), Condvar::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel::<Vec<EncodedFrame>>();
+
+        let slot_w = slot.clone();
+        let stop_w = stop.clone();
+        let worker = std::thread::Builder::new()
+            .name("seam-encoder".into())
+            .spawn(move || {
+                loop {
+                    let job = {
+                        let (lock, cvar) = &*slot_w;
+                        let mut guard = lock.lock().unwrap();
+                        while guard.is_none() && !stop_w.load(Ordering::Relaxed) {
+                            guard = cvar.wait(guard).unwrap();
+                        }
+                        if stop_w.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        guard.take()
+                    };
+                    if let Some(job) = job {
+                        if job.force_keyframe {
+                            encoder.force_keyframe();
+                        }
+                        match encoder.encode_rgba(&job.rgba, job.width, job.height, job.epoch) {
+                            Ok(frames) if !frames.is_empty() => {
+                                if tx.send(frames).is_err() {
+                                    return;
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(e) => tracing::warn!("encode error: {e}"),
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("spawn seam-encoder thread failed: {e}"))?;
+
+        Ok(Self {
+            slot,
+            stop,
+            rx,
+            _worker: worker,
+        })
+    }
+
+    fn submit(&self, rgba: &[u8], width: usize, height: usize, epoch: u32, force_keyframe: bool) {
+        let (lock, cvar) = &*self.slot;
+        let mut guard = lock.lock().unwrap();
+        let keep_kf = force_keyframe || guard.as_ref().is_some_and(|j| j.force_keyframe);
+        let mut buf = guard.take().map(|j| j.rgba).unwrap_or_default();
+        buf.clear();
+        buf.extend_from_slice(rgba);
+        *guard = Some(EncodeJob {
+            rgba: buf,
+            width,
+            height,
+            epoch,
+            force_keyframe: keep_kf,
+        });
+        cvar.notify_one();
+    }
+}
+
+impl Drop for AsyncEncoder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let (lock, cvar) = &*self.slot;
+        let _guard = lock.lock().unwrap();
+        cvar.notify_one();
+    }
+}
+
 pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
-    let mut encoder = match create_encoder(
+    let encoder = match create_encoder(
         config.encoder,
         config.atlas_w as usize,
         config.atlas_h as usize,
@@ -27,11 +121,18 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
         config.bitrate_bps,
     ) {
         Ok(e) => {
-            tracing::info!("session encoder active: {}", e.name());
+            tracing::info!("session encoder active: {} (async dirty-only)", e.name());
             e
         }
         Err(err) => {
             tracing::error!("encoder init failed: {err}");
+            return;
+        }
+    };
+    let async_enc = match AsyncEncoder::spawn(encoder) {
+        Ok(a) => a,
+        Err(err) => {
+            tracing::error!("{err}");
             return;
         }
     };
@@ -59,10 +160,15 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
     let mut sent_initial = false;
 
     let frame_interval = Duration::from_secs_f64(1.0 / config.fps.max(1) as f64);
+    let keepalive_interval = Duration::from_secs(2);
     let mut next_frame_at = Instant::now() + frame_interval;
+    let mut last_encode_submit = Instant::now() - keepalive_interval;
+    let mut last_encoded_epoch: u32 = u32::MAX;
+    let mut pending_keyframe = false;
     let session_start = Instant::now();
     let mut last_stats_at = Instant::now();
     let mut stat_frames: u64 = 0;
+    let mut stat_skipped: u64 = 0;
     let mut stat_write_err: u64 = 0;
     let mut stat_pli_rx: u64 = 0;
     let mut stat_max_au: usize = 0;
@@ -122,8 +228,45 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
             }
         }
 
-        // Produce next video frame if media & ctrl channel are ready.
-        if sent_initial && now >= next_frame_at {
+        // Drain any encoded video frames produced asynchronously by the encoder worker.
+        if let Some(mid) = video_mid {
+            while let Ok(frames) = async_enc.rx.try_recv() {
+                let emit_now = Instant::now();
+                for frame in frames {
+                    if frame.annex_b.is_empty() {
+                        continue;
+                    }
+                    let sei = build_epoch_sei_nalu(frame.epoch);
+                    let mut au = Vec::with_capacity(sei.len() + frame.annex_b.len());
+                    au.extend_from_slice(&sei);
+                    au.extend_from_slice(&frame.annex_b);
+
+                    if let Some(writer) = rtc.writer(mid) {
+                        let pt = writer
+                            .payload_params()
+                            .find(|p| p.spec().codec == str0m::format::Codec::H264)
+                            .map(|p| p.pt());
+                        if let Some(pt) = pt {
+                            let pts_90k =
+                                (emit_now.saturating_duration_since(session_start).as_secs_f64()
+                                    * 90_000.0) as u64;
+                            let time = MediaTime::new(pts_90k, str0m::media::Frequency::NINETY_KHZ);
+                            let au_len = au.len();
+                            stat_max_au = stat_max_au.max(au_len);
+                            if let Err(e) = writer.write(pt, emit_now, time, au) {
+                                stat_write_err += 1;
+                                tracing::debug!("video write skipped: {e}");
+                            } else {
+                                stat_frames += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Produce next video frame if media & ctrl channel are ready (dirty-only + async encode).
+        if sent_initial && (pending_keyframe || now >= next_frame_at) {
             let (events, snap) = source.step_frame();
             for ev in events {
                 let target = match &ev {
@@ -134,58 +277,33 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
                     send_s2c(&mut rtc, cid, &ev);
                 }
             }
-            if let Some(mid) = video_mid {
-                let (aw, ah) = source.atlas_dims();
-                match encoder.encode_rgba(source.atlas_rgba(), aw, ah, snap.epoch) {
-                    Ok(frames) => {
-                        for frame in frames {
-                            if frame.annex_b.is_empty() {
-                                continue;
-                            }
-                            let sei = build_epoch_sei_nalu(frame.epoch);
-                            let mut au = Vec::with_capacity(sei.len() + frame.annex_b.len());
-                            au.extend_from_slice(&sei);
-                            au.extend_from_slice(&frame.annex_b);
-
-                            if let Some(writer) = rtc.writer(mid) {
-                                let pt = writer
-                                    .payload_params()
-                                    .find(|p| p.spec().codec == str0m::format::Codec::H264)
-                                    .map(|p| p.pt());
-                                if let Some(pt) = pt {
-                                    let pts_90k =
-                                        (now.saturating_duration_since(session_start).as_secs_f64()
-                                            * 90_000.0) as u64;
-                                    let time =
-                                        MediaTime::new(pts_90k, str0m::media::Frequency::NINETY_KHZ);
-                                    let au_len = au.len();
-                                    stat_max_au = stat_max_au.max(au_len);
-                                    if let Err(e) = writer.write(pt, now, time, au) {
-                                        stat_write_err += 1;
-                                        tracing::debug!("video write skipped: {e}");
-                                    } else {
-                                        stat_frames += 1;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => tracing::warn!("encode error: {e}"),
+            if video_mid.is_some() {
+                let dirty = source.take_dirty();
+                let epoch_changed = snap.epoch != last_encoded_epoch;
+                let keepalive = now.saturating_duration_since(last_encode_submit) >= keepalive_interval;
+                if pending_keyframe || dirty || epoch_changed || keepalive {
+                    let (aw, ah) = source.atlas_dims();
+                    async_enc.submit(source.atlas_rgba(), aw, ah, snap.epoch, pending_keyframe);
+                    pending_keyframe = false;
+                    last_encoded_epoch = snap.epoch;
+                    last_encode_submit = now;
+                } else {
+                    stat_skipped += 1;
                 }
             }
-            // Schedule next frame AFTER encoding finishes so slow CPU encodes never put
-            // `next_frame_at` permanently in the past and starve the UDP recv loop.
             next_frame_at = Instant::now() + frame_interval;
             if now.saturating_duration_since(last_stats_at) >= Duration::from_secs(5) {
                 tracing::info!(
-                    "video stats (5s): frames={} max_au={}B write_err={} pli_rx={} bwe={:?}",
+                    "video stats (5s): frames={} skipped={} max_au={}B write_err={} pli_rx={} bwe={:?}",
                     stat_frames,
+                    stat_skipped,
                     stat_max_au,
                     stat_write_err,
                     stat_pli_rx,
                     last_bwe
                 );
                 stat_frames = 0;
+                stat_skipped = 0;
                 stat_write_err = 0;
                 stat_pli_rx = 0;
                 stat_max_au = 0;
@@ -216,7 +334,7 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
                     }
                     Event::KeyframeRequest(_) => {
                         stat_pli_rx += 1;
-                        encoder.force_keyframe();
+                        pending_keyframe = true;
                     }
                     Event::EgressBitrateEstimate(bwe) => {
                         last_bwe = Some(format!("{bwe:?}"));
@@ -240,7 +358,7 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
                                     for m in source.initial_messages() {
                                         send_s2c(&mut rtc, cid, &m);
                                     }
-                                    encoder.force_keyframe();
+                                    pending_keyframe = true;
                                     sent_initial = true;
                                 }
                             }
@@ -299,7 +417,7 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
             continue;
         }
 
-        let _ = socket.set_read_timeout(Some(wait.min(Duration::from_millis(50))));
+        let _ = socket.set_read_timeout(Some(wait.min(Duration::from_millis(8))));
         match socket.recv_from(&mut buf) {
             Ok((n, source)) => {
                 if let Ok(contents) = (&buf[..n]).try_into() {

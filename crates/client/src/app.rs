@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,11 +13,20 @@ use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+#[cfg(target_os = "windows")]
+use winit::platform::windows::WindowAttributesExtWindows;
 use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
 
 use crate::keymap::winit_keycode_to_evdev;
 use crate::renderer::{create_renderer, Renderer};
 use crate::webrtc::{ClientConnection, ClientEvent};
+
+#[derive(Debug, Clone)]
+pub struct ConnectConfig {
+    pub server: SocketAddr,
+    pub local_ip: IpAddr,
+    pub auth_token: Option<String>,
+}
 
 #[derive(Debug, Clone)]
 struct LayoutSnapshot {
@@ -28,6 +38,10 @@ struct LayoutSnapshot {
 
 struct SeamApp {
     conn: ClientConnection,
+    connect_cfg: ConnectConfig,
+    disconnected: bool,
+    reconnect_at: Option<Instant>,
+    reconnect_attempt: u32,
     renderer: Box<dyn Renderer>,
     windows_by_remote: HashMap<u32, Arc<Window>>,
     remote_by_winit: HashMap<WindowId, u32>,
@@ -61,7 +75,7 @@ struct SeamApp {
 }
 
 impl SeamApp {
-    fn new(conn: ClientConnection, force_software: bool) -> Self {
+    fn new(conn: ClientConnection, connect_cfg: ConnectConfig, force_software: bool) -> Self {
         let clipboard = match arboard::Clipboard::new() {
             Ok(cb) => Some(cb),
             Err(e) => {
@@ -71,6 +85,10 @@ impl SeamApp {
         };
         Self {
             conn,
+            connect_cfg,
+            disconnected: false,
+            reconnect_at: None,
+            reconnect_attempt: 0,
             renderer: create_renderer(force_software),
             windows_by_remote: HashMap::new(),
             remote_by_winit: HashMap::new(),
@@ -334,7 +352,12 @@ impl SeamApp {
         if is_transient_overlay {
             attrs = attrs
                 .with_decorations(false)
+                .with_active(false)
                 .with_window_level(WindowLevel::AlwaysOnTop);
+            #[cfg(target_os = "windows")]
+            {
+                attrs = attrs.with_skip_taskbar(true);
+            }
         }
         match event_loop.create_window(attrs) {
             Ok(win) => {
@@ -364,6 +387,41 @@ impl SeamApp {
     }
 
     fn drain_network(&mut self, event_loop: &ActiveEventLoop) {
+        if self.disconnected {
+            if let Some(due) = self.reconnect_at {
+                if Instant::now() >= due {
+                    tracing::info!(
+                        "attempting reconnect #{} to {} ...",
+                        self.reconnect_attempt,
+                        self.connect_cfg.server
+                    );
+                    match ClientConnection::connect(
+                        self.connect_cfg.server,
+                        self.connect_cfg.local_ip,
+                        self.connect_cfg.auth_token.as_deref(),
+                    ) {
+                        Ok(new_conn) => {
+                            tracing::info!("reconnected to seam-server!");
+                            self.conn = new_conn;
+                            self.disconnected = false;
+                            self.reconnect_at = None;
+                            self.reconnect_attempt = 0;
+                        }
+                        Err(e) => {
+                            self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
+                            let delay_secs = (1u64 << self.reconnect_attempt.min(3)).min(5);
+                            tracing::warn!(
+                                "reconnect failed: {e}; retrying in {delay_secs}s"
+                            );
+                            self.reconnect_at =
+                                Some(Instant::now() + Duration::from_secs(delay_secs));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
         let mut latest_frame = None;
         while let Ok(ev) = self.conn.events.try_recv() {
             match ev {
@@ -372,8 +430,20 @@ impl SeamApp {
                     latest_frame = Some((epoch, frame));
                 }
                 ClientEvent::Disconnected => {
-                    tracing::info!("server disconnected, exiting");
-                    event_loop.exit();
+                    tracing::warn!("server disconnected, scheduling auto-reconnect in 1s");
+                    for win_id in self.windows_by_remote.keys().copied().collect::<Vec<_>>() {
+                        self.renderer.remove_window(win_id);
+                    }
+                    self.windows_by_remote.clear();
+                    self.remote_by_winit.clear();
+                    self.meta_by_remote.clear();
+                    self.layouts.clear();
+                    self.active_layout = None;
+                    self.suppressed_keys.clear();
+                    self.ime_composing = false;
+                    self.disconnected = true;
+                    self.reconnect_attempt = 1;
+                    self.reconnect_at = Some(Instant::now() + Duration::from_secs(1));
                     return;
                 }
                 ClientEvent::Connected => {}
@@ -671,9 +741,13 @@ impl ApplicationHandler for SeamApp {
     }
 }
 
-pub fn run_gui(conn: ClientConnection, force_software: bool) -> Result<(), String> {
+pub fn run_gui(
+    conn: ClientConnection,
+    connect_cfg: ConnectConfig,
+    force_software: bool,
+) -> Result<(), String> {
     let event_loop = EventLoop::new().map_err(|e| format!("event loop init failed: {e}"))?;
-    let mut app = SeamApp::new(conn, force_software);
+    let mut app = SeamApp::new(conn, connect_cfg, force_software);
     event_loop
         .run_app(&mut app)
         .map_err(|e| format!("event loop failed: {e}"))

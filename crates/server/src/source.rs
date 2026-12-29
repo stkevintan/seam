@@ -17,4 +17,9 @@ pub trait WindowSource: Send {
 
     /// Handle an incoming client-to-server input or window-management message.
     fn handle_input(&mut self, msg: C2S) -> Vec<S2C>;
+
+    /// Returns true if atlas pixels or layout changed since the last call, resetting the flag.
+    fn take_dirty(&mut self) -> bool {
+        true
+    }
 }

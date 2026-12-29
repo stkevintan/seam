@@ -13,6 +13,11 @@ fn main() {
     str0m::crypto::from_feature_flags().install_process_default();
 
     let mut config = ServerConfig::default();
+    if let Ok(tok) = std::env::var("SEAM_TOKEN") {
+        if !tok.is_empty() {
+            config.auth_token = Some(tok);
+        }
+    }
     let mut mode_str = String::from("demo");
     let mut display: Option<String> = None;
     let mut atlas_override = false;
@@ -76,6 +81,13 @@ fn main() {
                     config.bitrate_bps = v.parse::<u32>().expect("invalid --bitrate");
                 }
             }
+            "--token" => {
+                if let Some(v) = args.next() {
+                    if !v.is_empty() {
+                        config.auth_token = Some(v);
+                    }
+                }
+            }
             "--encoder" => {
                 if let Some(v) = args.next() {
                     config.encoder = match v.as_str() {
@@ -103,12 +115,13 @@ fn main() {
     };
 
     tracing::info!(
-        "starting seam-server mode={:?} atlas={}x{} fps={} bitrate={}",
+        "starting seam-server mode={:?} atlas={}x{} fps={} bitrate={} auth={}",
         config.mode,
         config.atlas_w,
         config.atlas_h,
         config.fps,
-        config.bitrate_bps
+        config.bitrate_bps,
+        if config.auth_token.is_some() { "bearer" } else { "none" }
     );
 
     let handle = spawn_server(config).expect("failed to start seam-server");

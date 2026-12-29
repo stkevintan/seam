@@ -43,6 +43,7 @@ fn handle_http(mut stream: TcpStream, config: ServerConfig) -> Result<(), String
     }
 
     let mut content_len = 0usize;
+    let mut auth_header: Option<String> = None;
     loop {
         let mut line = String::new();
         reader.read_line(&mut line).map_err(|e| e.to_string())?;
@@ -52,7 +53,24 @@ fn handle_http(mut stream: TcpStream, config: ServerConfig) -> Result<(), String
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("authorization") {
+                auth_header = Some(v.trim().to_string());
             }
+        }
+    }
+
+    if let Some(expected) = config.auth_token.as_deref() {
+        let provided = auth_header
+            .as_deref()
+            .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")));
+        if !provided.is_some_and(|tok| ct_eq(tok.as_bytes(), expected.as_bytes())) {
+            tracing::warn!(
+                "rejected unauthorized /offer from {:?}",
+                stream.peer_addr().ok()
+            );
+            let resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes());
+            return Ok(());
         }
     }
 
@@ -173,4 +191,15 @@ fn bind_udp_socket(
         }
         None => UdpSocket::bind((bind_ip, 0)).map_err(|e| e.to_string()),
     }
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
