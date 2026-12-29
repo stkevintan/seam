@@ -122,6 +122,7 @@ enum ClipboardCmd {
     SuppressText(String),
     SetImagePng(Vec<u8>),
     SetUriList(String),
+    ResetDedup,
 }
 
 impl X11CompositeSource {
@@ -1272,8 +1273,10 @@ impl WindowSource for X11CompositeSource {
                             let _ = self.clip_set_tx.send(ClipboardCmd::SetImagePng(done.bytes));
                         }
                         BulkKind::FileDrop => {
-                            let drop_dir = std::path::Path::new("/tmp/seam-drops");
-                            let _ = std::fs::create_dir_all(drop_dir);
+                            let drop_dir = std::path::PathBuf::from(format!(
+                                "/tmp/seam-drops/{transfer_id}"
+                            ));
+                            let _ = std::fs::create_dir_all(&drop_dir);
                             let safe_name: String = std::path::Path::new(&done.name)
                                 .file_name()
                                 .and_then(|s| s.to_str())
@@ -1297,12 +1300,51 @@ impl WindowSource for X11CompositeSource {
                                     dest.display(),
                                     done.win_id
                                 );
-                                // Put file URI into X11 clipboard (text/uri-list) so Ctrl+V in WeChat
-                                // or any Linux app immediately attaches/pastes the dropped file.
-                                let uri = format!("file://{}\r\n", dest.display());
-                                let _ = self.clip_set_tx.send(ClipboardCmd::SetUriList(uri));
                                 if done.win_id != 0 {
                                     self.raise_and_focus(done.win_id);
+                                    let _ = self.conn.flush();
+                                }
+                                // Percent-encode per RFC 3986/8089 so spaces & CJK filenames work
+                                // in Qt/GTK apps (Telegram, WeChat), then trigger Ctrl+V so the
+                                // target app immediately opens its send-file dialog.
+                                let uri = format!("{}\r\n", percent_encode_file_uri(&dest));
+                                let pasted = if let Ok(mut child) = Command::new("xclip")
+                                    .env("DISPLAY", &self.display_name)
+                                    .env("LC_ALL", "C.UTF-8")
+                                    .args(["-i", "-selection", "clipboard", "-t", "text/uri-list"])
+                                    .stdin(Stdio::piped())
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .spawn()
+                                {
+                                    if let Some(mut stdin) = child.stdin.take() {
+                                        let _ = std::io::Write::write_all(&mut stdin, uri.as_bytes());
+                                    }
+                                    child.wait().map(|s| s.success()).unwrap_or(false)
+                                } else {
+                                    false
+                                };
+                                if pasted {
+                                    let _ = self.clip_set_tx.send(ClipboardCmd::ResetDedup);
+                                    for (ty, kc) in [
+                                        (xproto::KEY_PRESS_EVENT, 37u8),
+                                        (xproto::KEY_PRESS_EVENT, 55u8),
+                                        (xproto::KEY_RELEASE_EVENT, 55u8),
+                                        (xproto::KEY_RELEASE_EVENT, 37u8),
+                                    ] {
+                                        let _ = xtest::fake_input(
+                                            &self.conn,
+                                            ty,
+                                            kc,
+                                            x11rb::CURRENT_TIME,
+                                            self.root,
+                                            0,
+                                            0,
+                                            0,
+                                        );
+                                    }
+                                } else {
+                                    let _ = self.clip_set_tx.send(ClipboardCmd::SetUriList(uri));
                                 }
                             }
                         }
@@ -1380,9 +1422,14 @@ fn spawn_x11_clipboard_worker(display: String) -> (Receiver<ClipboardEvent>, Sen
                         ClipboardCmd::SuppressText(txt) => {
                             last_text = txt;
                         }
+                        ClipboardCmd::ResetDedup => {
+                            last_text.clear();
+                            last_img_hash = 0;
+                        }
                         ClipboardCmd::SetText(txt) => {
                             if txt != last_text {
                                 last_text = txt.clone();
+                                last_img_hash = 0;
                                 if let Ok(mut child) = Command::new("xclip")
                                     .env("DISPLAY", &display)
                                     .args(["-i", "-selection", "clipboard"])
@@ -1402,6 +1449,7 @@ fn spawn_x11_clipboard_worker(display: String) -> (Receiver<ClipboardEvent>, Sen
                             let h = fnv1a64(&png_bytes);
                             if h != last_img_hash {
                                 last_img_hash = h;
+                                last_text.clear();
                                 if let Ok(mut child) = Command::new("xclip")
                                     .env("DISPLAY", &display)
                                     .args(["-i", "-selection", "clipboard", "-t", "image/png"])
@@ -1418,6 +1466,8 @@ fn spawn_x11_clipboard_worker(display: String) -> (Receiver<ClipboardEvent>, Sen
                             }
                         }
                         ClipboardCmd::SetUriList(uri_list) => {
+                            last_text.clear();
+                            last_img_hash = 0;
                             if let Ok(mut child) = Command::new("xclip")
                                 .env("DISPLAY", &display)
                                 .args(["-i", "-selection", "clipboard", "-t", "text/uri-list"])
@@ -1467,6 +1517,7 @@ fn spawn_x11_clipboard_worker(display: String) -> (Receiver<ClipboardEvent>, Sen
                                 let h = fnv1a64(&out.stdout);
                                 if h != last_img_hash {
                                     last_img_hash = h;
+                                    last_text.clear();
                                     if out_tx.send(ClipboardEvent::ImagePng(out.stdout)).is_err() {
                                         break;
                                     }
@@ -1485,6 +1536,7 @@ fn spawn_x11_clipboard_worker(display: String) -> (Receiver<ClipboardEvent>, Sen
                                 if let Ok(txt) = String::from_utf8(out.stdout) {
                                     if !txt.is_empty() && txt != last_text {
                                         last_text = txt.clone();
+                                        last_img_hash = 0;
                                         if out_tx.send(ClipboardEvent::Text(txt)).is_err() {
                                             break;
                                         }
@@ -1500,4 +1552,38 @@ fn spawn_x11_clipboard_worker(display: String) -> (Receiver<ClipboardEvent>, Sen
         });
 
     (out_rx, in_tx)
+}
+
+/// Encode a Unix file path as an RFC 3986 / RFC 8089 `file://` URI suitable for X11
+/// `text/uri-list` clipboards (percent-encoding spaces, `#`, `%`, and non-ASCII UTF-8 bytes).
+fn percent_encode_file_uri(path: &std::path::Path) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::from("file://");
+    for &b in path.as_os_str().as_encoded_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::percent_encode_file_uri;
+    use std::path::Path;
+
+    #[test]
+    fn percent_encode_file_uri_handles_spaces_cjk_and_reserved() {
+        assert_eq!(
+            percent_encode_file_uri(Path::new("/tmp/seam-drops/1/hello.txt")),
+            "file:///tmp/seam-drops/1/hello.txt"
+        );
+        assert_eq!(
+            percent_encode_file_uri(Path::new("/tmp/seam-drops/2/微信 截图#1%.png")),
+            "file:///tmp/seam-drops/2/%E5%BE%AE%E4%BF%A1%20%E6%88%AA%E5%9B%BE%231%25.png"
+        );
+    }
 }
