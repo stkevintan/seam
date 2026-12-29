@@ -33,7 +33,7 @@ struct SeamApp {
     remote_by_winit: HashMap<WindowId, u32>,
     meta_by_remote: HashMap<u32, WindowMeta>,
     layouts: VecDeque<LayoutSnapshot>,
-    latest_epoch: Option<u32>,
+    active_layout: Option<LayoutSnapshot>,
     clipboard: Option<arboard::Clipboard>,
     last_clipboard: String,
     last_clipboard_img_hash: u64,
@@ -44,6 +44,12 @@ struct SeamApp {
     /// forwarded as `C2S::WindowResize` (suppresses Windows transient WM_CREATE
     /// size spikes and server-initiated `WindowUpdate` echo loops).
     suppress_resize_until: HashMap<u32, Instant>,
+    /// Timestamp of the last user-initiated local resize per window, used to
+    /// prevent server `WindowUpdate` echoes from fighting active drags.
+    last_local_resize: HashMap<u32, Instant>,
+    /// Coalesced outbound resize requests flushed at most once every 50ms.
+    pending_resize: HashMap<u32, (u16, u16, f32)>,
+    last_resize_flush: Instant,
 }
 
 impl SeamApp {
@@ -61,8 +67,8 @@ impl SeamApp {
             windows_by_remote: HashMap::new(),
             remote_by_winit: HashMap::new(),
             meta_by_remote: HashMap::new(),
-            layouts: VecDeque::with_capacity(8),
-            latest_epoch: None,
+            layouts: VecDeque::with_capacity(64),
+            active_layout: None,
             clipboard,
             last_clipboard: String::new(),
             last_clipboard_img_hash: 0,
@@ -70,6 +76,9 @@ impl SeamApp {
             bulk_rx: BulkAssembler::default(),
             next_transfer_id: 1,
             suppress_resize_until: HashMap::new(),
+            last_local_resize: HashMap::new(),
+            pending_resize: HashMap::new(),
+            last_resize_flush: Instant::now() - Duration::from_secs(1),
         }
     }
 
@@ -175,12 +184,21 @@ impl SeamApp {
                 }
                 if let Some(win) = self.windows_by_remote.get(&patch.win_id) {
                     if let (Some(w), Some(h)) = (patch.w, patch.h) {
-                        let scale = win.scale_factor();
-                        let cur = win.inner_size().to_logical::<u32>(scale);
-                        if cur.width != w as u32 || cur.height != h as u32 {
-                            self.suppress_resize_until
-                                .insert(patch.win_id, Instant::now() + Duration::from_millis(200));
-                            let _ = win.request_inner_size(LogicalSize::new(w as f64, h as f64));
+                        let recently_dragged = self
+                            .last_local_resize
+                            .get(&patch.win_id)
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(800));
+                        if !recently_dragged {
+                            let scale = win.scale_factor();
+                            let cur = win.inner_size().to_logical::<u32>(scale);
+                            if cur.width != w as u32 || cur.height != h as u32 {
+                                self.suppress_resize_until.insert(
+                                    patch.win_id,
+                                    Instant::now() + Duration::from_millis(200),
+                                );
+                                let _ =
+                                    win.request_inner_size(LogicalSize::new(w as f64, h as f64));
+                            }
                         }
                     }
                     if let Some(title) = patch.title {
@@ -191,6 +209,8 @@ impl SeamApp {
             S2C::WindowDestroy { win_id } => {
                 self.meta_by_remote.remove(&win_id);
                 self.suppress_resize_until.remove(&win_id);
+                self.last_local_resize.remove(&win_id);
+                self.pending_resize.remove(&win_id);
                 if let Some(win) = self.windows_by_remote.remove(&win_id) {
                     self.remote_by_winit.remove(&win.id());
                     self.renderer.remove_window(win_id);
@@ -202,7 +222,7 @@ impl SeamApp {
                 atlas_h,
                 slots,
             } => {
-                if self.layouts.len() >= 8 {
+                if self.layouts.len() >= 64 {
                     self.layouts.pop_front();
                 }
                 self.layouts.push_back(LayoutSnapshot {
@@ -336,14 +356,31 @@ impl SeamApp {
         }
 
         if let Some((epoch, frame)) = latest_frame {
-            self.latest_epoch = epoch;
             self.renderer.upload_frame(&frame);
             if let Some(layout) = self.find_layout(epoch).cloned() {
                 for slot in &layout.slots {
                     self.renderer
                         .render_window(slot.win_id, slot, layout.atlas_w, layout.atlas_h);
                 }
+                self.active_layout = Some(layout);
             }
+        }
+    }
+
+    fn flush_pending_resizes(&mut self) {
+        if self.pending_resize.is_empty()
+            || self.last_resize_flush.elapsed() < Duration::from_millis(50)
+        {
+            return;
+        }
+        self.last_resize_flush = Instant::now();
+        for (win_id, (w, h, scale)) in self.pending_resize.drain() {
+            self.conn.send(C2S::WindowResize {
+                win_id,
+                w,
+                h,
+                scale,
+            });
         }
     }
 }
@@ -357,6 +394,7 @@ impl ApplicationHandler for SeamApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.drain_network(event_loop);
+        self.flush_pending_resizes();
         self.poll_local_clipboard();
         event_loop.set_control_flow(ControlFlow::WaitUntil(
             std::time::Instant::now() + Duration::from_millis(8),
@@ -404,12 +442,12 @@ impl ApplicationHandler for SeamApp {
                                 m.w = logical.width as u16;
                                 m.h = logical.height as u16;
                             }
-                            self.conn.send(C2S::WindowResize {
-                                win_id: remote_id,
-                                w: logical.width as u16,
-                                h: logical.height as u16,
-                                scale: scale as f32,
-                            });
+                            self.last_local_resize.insert(remote_id, Instant::now());
+                            self.pending_resize.insert(
+                                remote_id,
+                                (logical.width as u16, logical.height as u16, scale as f32),
+                            );
+                            self.flush_pending_resizes();
                         }
                     }
                 }
@@ -513,7 +551,7 @@ impl ApplicationHandler for SeamApp {
                 }
             }
             WindowEvent::RedrawRequested => {
-                if let Some(layout) = self.find_layout(self.latest_epoch).cloned() {
+                if let Some(layout) = self.active_layout.clone() {
                     if let Some(slot) = layout.slots.iter().find(|s| s.win_id == remote_id) {
                         self.renderer
                             .render_window(remote_id, slot, layout.atlas_w, layout.atlas_h);

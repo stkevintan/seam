@@ -83,31 +83,31 @@ impl SlackShelfAtlas {
                 }
                 return Ok(changed);
             }
-            // Outgrew current slot: remove and re-allocate.
-            self.entries.remove(&win_id);
         }
 
         let alloc_w = align_slot(w, self.max_w);
         let alloc_h = align_slot(h, self.max_h);
 
-        if let Some((x, y)) = self.try_place(alloc_w, alloc_h) {
-            self.entries.insert(
-                win_id,
-                Entry {
-                    x,
-                    y,
-                    alloc_w,
-                    alloc_h,
-                    content_w: w,
-                    content_h: h,
-                    hidden_since: None,
-                },
-            );
-            self.epoch = self.epoch.wrapping_add(1).max(1);
-            return Ok(true);
+        if !self.entries.contains_key(&win_id) {
+            if let Some((x, y)) = self.try_place(alloc_w, alloc_h) {
+                self.entries.insert(
+                    win_id,
+                    Entry {
+                        x,
+                        y,
+                        alloc_w,
+                        alloc_h,
+                        content_w: w,
+                        content_h: h,
+                        hidden_since: None,
+                    },
+                );
+                self.epoch = self.epoch.wrapping_add(1).max(1);
+                return Ok(true);
+            }
         }
 
-        // Fallback: drop hidden slots and repack all active windows tightly.
+        // Transactional repack: old entries remain intact if repack fails with OutOfSpace.
         self.repack_with_extra(Some((win_id, w, h, alloc_w, alloc_h)))?;
         self.epoch = self.epoch.wrapping_add(1).max(1);
         Ok(true)
@@ -189,10 +189,11 @@ impl SlackShelfAtlas {
         &mut self,
         extra: Option<(u32, u16, u16, u16, u16)>,
     ) -> Result<(), AtlasError> {
+        let extra_id = extra.map(|e| e.0);
         let mut active: Vec<(u32, u16, u16, u16, u16)> = self
             .entries
             .iter()
-            .filter(|(_, e)| e.hidden_since.is_none())
+            .filter(|(id, e)| e.hidden_since.is_none() && Some(**id) != extra_id)
             .map(|(&id, e)| (id, e.content_w, e.content_h, e.alloc_w, e.alloc_h))
             .collect();
         if let Some(ex) = extra {
@@ -337,5 +338,21 @@ mod tests {
         let snap = atlas.snapshot();
         assert_eq!(snap.slots.len(), 4);
         assert!(snap.slots.iter().any(|s| s.win_id == 5));
+    }
+
+    #[test]
+    fn failed_grow_preserves_existing_window() {
+        let t0 = Instant::now();
+        let mut atlas = SlackShelfAtlas::new(512, 512, Duration::from_secs(5));
+        atlas.upsert_window(1, 200, 200, t0).unwrap();
+        atlas.upsert_window(2, 200, 200, t0).unwrap();
+        atlas.upsert_window(3, 200, 200, t0).unwrap();
+        atlas.upsert_window(4, 200, 200, t0).unwrap();
+        // Growing window 1 beyond remaining space must fail without dropping window 1.
+        assert!(atlas.upsert_window(1, 400, 400, t0).is_err());
+        let snap = atlas.snapshot();
+        assert_eq!(snap.slots.len(), 4);
+        let s1 = snap.slots.iter().find(|s| s.win_id == 1).unwrap();
+        assert_eq!((s1.w, s1.h), (200, 200));
     }
 }

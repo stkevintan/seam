@@ -77,12 +77,15 @@ pub struct X11CompositeSource {
     conn: RustConnection,
     display_name: String,
     root: Window,
+    screen_w: u16,
+    screen_h: u16,
     atoms: Atoms,
     atlas: SlackShelfAtlas,
     atlas_rgba: Vec<u8>,
     windows: HashMap<u32, TrackedWindow>,
     damage_to_win: HashMap<damage::Damage, u32>,
     last_pointer: HashMap<u32, (f32, f32)>,
+    client_resize_until: HashMap<u32, Instant>,
     focused_window: Option<u32>,
     clip_rx: Receiver<ClipboardEvent>,
     clip_set_tx: Sender<ClipboardCmd>,
@@ -109,6 +112,8 @@ impl X11CompositeSource {
             .map_err(|e| format!("X11 connect({display:?}) failed: {e}"))?;
         let screen = &conn.setup().roots[screen_num];
         let root = screen.root;
+        let screen_w = screen.width_in_pixels;
+        let screen_h = screen.height_in_pixels;
 
         // Verify required X11 extensions.
         let comp_ver = composite::query_version(&conn, 0, 4)
@@ -170,12 +175,15 @@ impl X11CompositeSource {
             conn,
             display_name,
             root,
+            screen_w,
+            screen_h,
             atoms,
             atlas,
             atlas_rgba,
             windows: HashMap::new(),
             damage_to_win: HashMap::new(),
             last_pointer: HashMap::new(),
+            client_resize_until: HashMap::new(),
             focused_window: None,
             clip_rx,
             clip_set_tx,
@@ -717,17 +725,32 @@ impl WindowSource for X11CompositeSource {
                             if let Some((old, _, _)) = tw.pixmap.take() {
                                 let _ = self.conn.free_pixmap(old);
                             }
-                            if let Ok(true) = self.atlas.upsert_window(e.window, w, h, now) {
-                                layout_changed = true;
+                            match self.atlas.upsert_window(e.window, w, h, now) {
+                                Ok(true) => layout_changed = true,
+                                Ok(false) => {}
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "atlas upsert on resize xwin=0x{:x} ({}x{}) failed: {err}",
+                                        e.window,
+                                        w,
+                                        h
+                                    );
+                                }
                             }
-                            events.push(S2C::WindowUpdate(WindowMetaPatch {
-                                win_id: e.window,
-                                rel_x: None,
-                                rel_y: None,
-                                w: Some(w),
-                                h: Some(h),
-                                title: None,
-                            }));
+                            let from_client = self
+                                .client_resize_until
+                                .get(&e.window)
+                                .is_some_and(|&until| now < until);
+                            if !from_client {
+                                events.push(S2C::WindowUpdate(WindowMetaPatch {
+                                    win_id: e.window,
+                                    rel_x: None,
+                                    rel_y: None,
+                                    w: Some(w),
+                                    h: Some(h),
+                                    title: None,
+                                }));
+                            }
                         }
                     }
                 }
@@ -947,12 +970,26 @@ impl WindowSource for X11CompositeSource {
             }
             C2S::WindowResize { win_id, w, h, .. } => {
                 let (aw, ah) = self.atlas.dimensions();
-                let w = w.clamp(64, aw) as u32;
-                let h = h.clamp(48, ah) as u32;
-                let _ = self.conn.configure_window(
-                    win_id,
-                    &ConfigureWindowAux::new().width(w).height(h),
-                );
+                let max_w = aw.min(self.screen_w).max(64);
+                let max_h = ah.min(self.screen_h).max(48);
+                let w = w.clamp(64, max_w) as u32;
+                let h = h.clamp(48, max_h) as u32;
+                self.client_resize_until
+                    .insert(win_id, Instant::now() + Duration::from_millis(600));
+                let mut aux = ConfigureWindowAux::new().width(w).height(h);
+                if let Some(tw) = self.windows.get(&win_id) {
+                    if !tw.override_redirect {
+                        let max_x = (self.screen_w as i32 - w as i32).max(0);
+                        let max_y = (self.screen_h as i32 - h as i32).max(0);
+                        let nx = (tw.root_x as i32).clamp(0, max_x);
+                        let ny = (tw.root_y as i32).clamp(0, max_y);
+                        if nx != tw.root_x as i32 || ny != tw.root_y as i32 {
+                            aux = aux.x(nx).y(ny);
+                        }
+                    }
+                }
+                let _ = self.conn.configure_window(win_id, &aux);
+                let _ = self.conn.flush();
             }
             C2S::WindowClose { win_id } => {
                 self.send_wm_delete(win_id);

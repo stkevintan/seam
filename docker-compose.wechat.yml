@@ -3,11 +3,16 @@ services:
     image: seam-wechat:latest
     container_name: seam-wechat
     network_mode: host
-    restart: unless-stopped
+    restart: always
     shm_size: "1g"
+    security_opt:
+      - seccomp:unconfined
+    cap_add:
+      - SYS_PTRACE
     environment:
       - RUST_LOG=info
       - SEAM_AUDIO_SOURCE=seam_sink.monitor
+      - QTWEBENGINE_DISABLE_SANDBOX=1
     devices:
       - /dev/nvidia0:/dev/nvidia0
       - /dev/nvidiactl:/dev/nvidiactl
