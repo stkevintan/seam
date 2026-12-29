@@ -22,7 +22,7 @@ use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, RtcConfig};
 
 use crate::audio::{AudioPlayer, MicCapture};
-use crate::decoder::{DecodedFrame, OpenH264Decoder, VideoDecoder};
+use crate::decoder::{create_decoder, DecodedFrame, DecoderKind};
 
 #[derive(Debug, Clone)]
 pub struct TlsClientConfig {
@@ -39,6 +39,7 @@ pub struct ConnectOptions {
     pub auth_token: Option<String>,
     pub tls: Option<TlsClientConfig>,
     pub mic_enabled: bool,
+    pub decoder: DecoderKind,
 }
 
 #[derive(Debug)]
@@ -69,6 +70,7 @@ impl ClientConnection {
             auth_token: auth_token.map(str::to_string),
             tls: None,
             mic_enabled: false,
+            decoder: DecoderKind::Auto,
         };
         Self::connect_with_options(server_addr, local_ip, &opts)
     }
@@ -129,6 +131,7 @@ impl ClientConnection {
             .map_err(|e| format!("accept_answer failed: {e}"))?;
 
         let mic_enabled = opts.mic_enabled;
+        let decoder_kind = opts.decoder;
         let join = std::thread::Builder::new()
             .name("seam-client-webrtc".into())
             .spawn(move || {
@@ -142,6 +145,7 @@ impl ClientConnection {
                     pointer_id,
                     bulk_id,
                     mic_enabled,
+                    decoder_kind,
                     ev_tx,
                     cmd_rx,
                     stop_clone,
@@ -193,12 +197,16 @@ fn run_client_loop(
     pointer_id: ChannelId,
     bulk_id: ChannelId,
     mic_enabled: bool,
+    decoder_kind: DecoderKind,
     ev_tx: Sender<ClientEvent>,
     cmd_rx: Receiver<(C2S, bool)>,
     stop: Arc<AtomicBool>,
 ) {
-    let mut decoder = match OpenH264Decoder::new() {
-        Ok(d) => d,
+    let mut decoder = match create_decoder(decoder_kind) {
+        Ok(d) => {
+            tracing::info!("video decoder backend: {}", d.name());
+            d
+        }
         Err(e) => {
             tracing::error!("{e}");
             return;
