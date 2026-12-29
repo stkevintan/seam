@@ -29,10 +29,14 @@ use crate::source::WindowSource;
 #[derive(Debug, Clone, Copy)]
 struct Atoms {
     net_wm_name: Atom,
+    net_active_window: Atom,
     utf8_string: Atom,
+    wm_state: Atom,
     wm_protocols: Atom,
     wm_delete_window: Atom,
     net_wm_window_type: Atom,
+    type_dock: Atom,
+    type_desktop: Atom,
     type_menu: Atom,
     type_dropdown_menu: Atom,
     type_popup_menu: Atom,
@@ -50,10 +54,14 @@ impl Atoms {
         };
         Ok(Self {
             net_wm_name: intern(b"_NET_WM_NAME")?,
+            net_active_window: intern(b"_NET_ACTIVE_WINDOW")?,
             utf8_string: intern(b"UTF8_STRING")?,
+            wm_state: intern(b"WM_STATE")?,
             wm_protocols: intern(b"WM_PROTOCOLS")?,
             wm_delete_window: intern(b"WM_DELETE_WINDOW")?,
             net_wm_window_type: intern(b"_NET_WM_WINDOW_TYPE")?,
+            type_dock: intern(b"_NET_WM_WINDOW_TYPE_DOCK")?,
+            type_desktop: intern(b"_NET_WM_WINDOW_TYPE_DESKTOP")?,
             type_menu: intern(b"_NET_WM_WINDOW_TYPE_MENU")?,
             type_dropdown_menu: intern(b"_NET_WM_WINDOW_TYPE_DROPDOWN_MENU")?,
             type_popup_menu: intern(b"_NET_WM_WINDOW_TYPE_POPUP_MENU")?,
@@ -64,6 +72,9 @@ impl Atoms {
 
 struct TrackedWindow {
     meta: WindowMeta,
+    /// The actual application window (may differ from the tracked root-child
+    /// `win_id` when a reparenting WM like Openbox wraps it in a frame window).
+    client_win: Window,
     override_redirect: bool,
     root_x: i16,
     root_y: i16,
@@ -95,6 +106,8 @@ pub struct X11CompositeSource {
     atlas: SlackShelfAtlas,
     atlas_rgba: Vec<u8>,
     windows: HashMap<u32, TrackedWindow>,
+    /// Maps reparented child `client_win` -> tracked root-child frame `win_id`.
+    client_to_frame: HashMap<u32, u32>,
     damage_to_win: HashMap<damage::Damage, u32>,
     last_pointer: HashMap<u32, (f32, f32)>,
     client_resize_until: HashMap<u32, Instant>,
@@ -212,6 +225,7 @@ impl X11CompositeSource {
             atlas,
             atlas_rgba,
             windows: HashMap::new(),
+            client_to_frame: HashMap::new(),
             damage_to_win: HashMap::new(),
             last_pointer: HashMap::new(),
             client_resize_until: HashMap::new(),
@@ -273,22 +287,59 @@ impl X11CompositeSource {
         let w = geom.width.min(aw);
         let h = geom.height.min(ah);
 
-        let title = self.read_window_title(xwin);
-        let app_id = self.read_wm_class(xwin);
-        let mut parent_id = self.read_transient_for(xwin);
-        let kind = self.detect_window_kind(xwin, attr.override_redirect, parent_id);
+        // Unwrap reparenting WM frames (e.g. Openbox) to inspect the real client window.
+        let client_win = if attr.override_redirect {
+            xwin
+        } else {
+            self.find_client_window(xwin, 0)
+        };
+
+        // Skip desktop backgrounds and dock/panel bars (e.g. tint2).
+        if self.is_ignored_window_type(xwin)
+            || (client_win != xwin && self.is_ignored_window_type(client_win))
+        {
+            return false;
+        }
+
+        let title = {
+            let t = self.read_window_title(client_win);
+            if t.is_empty() && client_win != xwin {
+                self.read_window_title(xwin)
+            } else {
+                t
+            }
+        };
+        let app_id = {
+            let c = self.read_wm_class(client_win);
+            if c.is_empty() && client_win != xwin {
+                self.read_wm_class(xwin)
+            } else {
+                c
+            }
+        };
+        let mut parent_id = self
+            .read_transient_for(client_win)
+            .or_else(|| (client_win != xwin).then(|| self.read_transient_for(xwin)).flatten());
+        let kind = self.detect_window_kind(client_win, attr.override_redirect, parent_id);
         if parent_id.is_none()
             && matches!(kind, WindowKind::Popup | WindowKind::Menu | WindowKind::Tooltip)
         {
             parent_id = self.infer_popup_parent(geom.x, geom.y);
         }
 
-        // Subscribe to property & structure events on this window.
+        // Subscribe to property & structure events on this window (and reparented client).
         let _ = self.conn.change_window_attributes(
             xwin,
             &ChangeWindowAttributesAux::new()
                 .event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY),
         );
+        if client_win != xwin {
+            let _ = self.conn.change_window_attributes(
+                client_win,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+            );
+            self.client_to_frame.insert(client_win, xwin);
+        }
 
         // Create XDamage tracker for this window.
         let dmg_id = self.conn.generate_id().ok();
@@ -360,10 +411,16 @@ impl X11CompositeSource {
         );
 
         events.push(S2C::WindowCreate(meta.clone()));
+        if !attr.override_redirect {
+            // A newly mapped toplevel/dialog may be stacked above the previously focused window
+            // by the X11 server or WM; invalidate cached focus so the next click raises if needed.
+            self.focused_window = None;
+        }
         self.windows.insert(
             xwin,
             TrackedWindow {
                 meta,
+                client_win,
                 override_redirect: attr.override_redirect,
                 root_x: geom.x,
                 root_y: geom.y,
@@ -374,6 +431,58 @@ impl X11CompositeSource {
             },
         );
         layout_changed
+    }
+
+    fn has_wm_state(&self, xwin: Window) -> bool {
+        self.conn
+            .get_property(false, xwin, self.atoms.wm_state, AtomEnum::ANY, 0, 2)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|r| r.value_len > 0)
+    }
+
+    fn find_client_window(&self, xwin: Window, depth: u8) -> Window {
+        if self.has_wm_state(xwin) || depth >= 4 {
+            return xwin;
+        }
+        let Ok(cookie) = self.conn.query_tree(xwin) else {
+            return xwin;
+        };
+        let Ok(tree) = cookie.reply() else {
+            return xwin;
+        };
+        for &child in &tree.children {
+            if self.has_wm_state(child) {
+                return child;
+            }
+        }
+        for &child in &tree.children {
+            let found = self.find_client_window(child, depth + 1);
+            if found != child && self.has_wm_state(found) {
+                return found;
+            }
+        }
+        xwin
+    }
+
+    fn is_ignored_window_type(&self, xwin: Window) -> bool {
+        let Ok(cookie) = self.conn.get_property(
+            false,
+            xwin,
+            self.atoms.net_wm_window_type,
+            AtomEnum::ATOM,
+            0,
+            8,
+        ) else {
+            return false;
+        };
+        let Ok(reply) = cookie.reply() else {
+            return false;
+        };
+        let Some(mut atoms) = reply.value32() else {
+            return false;
+        };
+        atoms.any(|a| a == self.atoms.type_dock || a == self.atoms.type_desktop)
     }
 
     fn infer_popup_parent(&self, px: i16, py: i16) -> Option<u32> {
@@ -402,6 +511,12 @@ impl X11CompositeSource {
         let Some(tw) = self.windows.remove(&xwin) else {
             return false;
         };
+        if tw.client_win != xwin {
+            self.client_to_frame.remove(&tw.client_win);
+        }
+        if self.focused_window == Some(xwin) {
+            self.focused_window = None;
+        }
         if let Some(dmg) = tw.damage {
             self.damage_to_win.remove(&dmg);
             let _ = damage::destroy(&self.conn, dmg);
@@ -460,8 +575,12 @@ impl X11CompositeSource {
             .reply()
             .ok()?;
         let parent = reply.value32()?.next()?;
-        if parent != 0 && self.windows.contains_key(&parent) {
-            Some(parent)
+        if parent == 0 {
+            return None;
+        }
+        let frame = self.client_to_frame.get(&parent).copied().unwrap_or(parent);
+        if self.windows.contains_key(&frame) {
+            Some(frame)
         } else {
             None
         }
@@ -657,11 +776,14 @@ impl X11CompositeSource {
     }
 
     fn raise_and_focus(&mut self, xwin: Window) {
-        if let Some(tw) = self.windows.get(&xwin) {
+        let focus_target = if let Some(tw) = self.windows.get(&xwin) {
             if tw.override_redirect {
                 return;
             }
-        }
+            tw.client_win
+        } else {
+            xwin
+        };
         self.focused_window = Some(xwin);
         let _ = self.conn.configure_window(
             xwin,
@@ -669,7 +791,7 @@ impl X11CompositeSource {
         );
         let _ = self
             .conn
-            .set_input_focus(InputFocus::PARENT, xwin, x11rb::CURRENT_TIME);
+            .set_input_focus(InputFocus::PARENT, focus_target, x11rb::CURRENT_TIME);
     }
 
     fn warp_pointer_to_window(&self, xwin: Window, x: f32, y: f32) {
@@ -690,10 +812,16 @@ impl X11CompositeSource {
     }
 
     fn send_wm_delete(&self, xwin: Window) {
+        let target = self
+            .windows
+            .get(&xwin)
+            .map(|tw| tw.client_win)
+            .unwrap_or_else(|| self.find_client_window(xwin, 0));
+
         let mut supports_delete = false;
         if let Ok(cookie) = self.conn.get_property(
             false,
-            xwin,
+            target,
             self.atoms.wm_protocols,
             AtomEnum::ATOM,
             0,
@@ -711,15 +839,19 @@ impl X11CompositeSource {
         if supports_delete {
             let ev = ClientMessageEvent::new(
                 32,
-                xwin,
+                target,
                 self.atoms.wm_protocols,
                 [self.atoms.wm_delete_window, x11rb::CURRENT_TIME, 0, 0, 0],
             );
             let _ = self
                 .conn
-                .send_event(false, xwin, EventMask::NO_EVENT, ev);
+                .send_event(false, target, EventMask::NO_EVENT, ev);
+        } else if target != xwin {
+            // Never kill_client on a reparenting WM frame (that kills the WM itself!).
+            // Destroy only the inner client window instead.
+            let _ = self.conn.destroy_window(target);
         } else {
-            let _ = self.conn.kill_client(xwin);
+            let _ = self.conn.destroy_window(xwin);
         }
     }
 }
@@ -825,21 +957,32 @@ impl WindowSource for X11CompositeSource {
                     }
                 }
                 Event::PropertyNotify(e) => {
-                    if (e.atom == self.atoms.net_wm_name || e.atom == AtomEnum::WM_NAME.into())
-                        && self.windows.contains_key(&e.window)
+                    if e.window == self.root && e.atom == self.atoms.net_active_window {
+                        self.focused_window = None;
+                    } else if e.atom == self.atoms.net_wm_name
+                        || e.atom == AtomEnum::WM_NAME.into()
                     {
-                        let title = self.read_window_title(e.window);
-                        if let Some(tw) = self.windows.get_mut(&e.window) {
-                            if !title.is_empty() && tw.meta.title != title {
-                                tw.meta.title = title.clone();
-                                events.push(S2C::WindowUpdate(WindowMetaPatch {
-                                    win_id: e.window,
-                                    rel_x: None,
-                                    rel_y: None,
-                                    w: None,
-                                    h: None,
-                                    title: Some(title),
-                                }));
+                        let frame_win = self
+                            .client_to_frame
+                            .get(&e.window)
+                            .copied()
+                            .unwrap_or(e.window);
+                        if let Some(client_win) =
+                            self.windows.get(&frame_win).map(|tw| tw.client_win)
+                        {
+                            let title = self.read_window_title(client_win);
+                            if let Some(tw) = self.windows.get_mut(&frame_win) {
+                                if !title.is_empty() && tw.meta.title != title {
+                                    tw.meta.title = title.clone();
+                                    events.push(S2C::WindowUpdate(WindowMetaPatch {
+                                        win_id: frame_win,
+                                        rel_x: None,
+                                        rel_y: None,
+                                        w: None,
+                                        h: None,
+                                        title: Some(title),
+                                    }));
+                                }
                             }
                         }
                     }
@@ -992,7 +1135,7 @@ impl WindowSource for X11CompositeSource {
                 if x11_btn == 0 {
                     return Vec::new();
                 }
-                if pressed {
+                if pressed && self.focused_window != Some(win_id) {
                     self.raise_and_focus(win_id);
                 }
                 if let Some(&(x, y)) = self.last_pointer.get(&win_id) {
@@ -1077,6 +1220,8 @@ impl WindowSource for X11CompositeSource {
             C2S::WindowFocus { win_id, focused } => {
                 if focused {
                     self.raise_and_focus(win_id);
+                } else if self.focused_window == Some(win_id) {
+                    self.focused_window = None;
                 }
             }
             C2S::WindowResize { win_id, w: req_w, h: req_h, .. } => {
