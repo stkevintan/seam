@@ -2149,6 +2149,12 @@ xkb_symbols "(unnamed)" {
                 wl_compositor::Request::CreateSurface { id } => {
                     let surf = data_init.init(id, ());
                     let sid = surf.id();
+                    state.outputs.retain(|o| o.is_alive());
+                    for output in &state.outputs {
+                        if output.client().as_ref().map(|c| c.id()) == Some(client.id()) {
+                            surf.enter(output);
+                        }
+                    }
                     state.surfaces.insert(
                         sid.clone(),
                         SurfaceState {
@@ -3078,7 +3084,7 @@ xkb_symbols "(unnamed)" {
         fn bind(
             state: &mut Self,
             _handle: &DisplayHandle,
-            _client: &Client,
+            client: &Client,
             resource: New<WlOutput>,
             _global_data: &(),
             data_init: &mut DataInit<'_, Self>,
@@ -3104,6 +3110,13 @@ xkb_symbols "(unnamed)" {
             if output.version() >= 2 {
                 output.scale(scale);
                 output.done();
+            }
+            for surf in state.surfaces.values() {
+                if surf.resource.is_alive()
+                    && surf.resource.client().as_ref().map(|c| c.id()) == Some(client.id())
+                {
+                    surf.resource.enter(&output);
+                }
             }
             state.outputs.push(output);
         }

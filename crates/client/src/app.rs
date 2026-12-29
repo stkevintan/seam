@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use seam_proto::{
-    fnv1a64, split_bulk_c2s, AtlasSlot, BulkAssembler, BulkKind, C2S, MAX_BULK_BYTES, S2C,
+    fnv1a64, split_bulk_c2s, AtlasSlot, BulkAssembler, BulkKind, C2S, MAX_BULK_BYTES, Rect, S2C,
     WindowKind, WindowMeta,
 };
 use winit::application::ApplicationHandler;
@@ -68,6 +68,8 @@ struct SeamApp {
     last_cursor: HashMap<u32, (f32, f32)>,
     /// Last left-click logical position per window so the OS IME candidate box stays anchored.
     last_click_pos: HashMap<u32, (f32, f32)>,
+    /// Server-reported IME caret rectangle per window (takes precedence over `last_click_pos`).
+    ime_cursor_rect: HashMap<u32, Rect>,
     /// True while the OS IME has an active preedit composition string (suppresses raw pinyin KeyEvents).
     ime_composing: bool,
     /// Physical keys suppressed on press by the OS IME so their matching release is also suppressed.
@@ -113,6 +115,7 @@ impl SeamApp {
             last_resize_flush: Instant::now() - Duration::from_secs(1),
             last_cursor: HashMap::new(),
             last_click_pos: HashMap::new(),
+            ime_cursor_rect: HashMap::new(),
             ime_composing: false,
             suppressed_keys: HashSet::new(),
             modifiers: ModifiersState::empty(),
@@ -297,6 +300,8 @@ impl SeamApp {
                 self.last_local_resize.remove(&win_id);
                 self.pending_resize.remove(&win_id);
                 self.last_cursor.remove(&win_id);
+                self.last_click_pos.remove(&win_id);
+                self.ime_cursor_rect.remove(&win_id);
                 if let Some(win) = self.windows_by_remote.remove(&win_id) {
                     self.remote_by_winit.remove(&win.id());
                     self.renderer.remove_window(win_id);
@@ -401,17 +406,16 @@ impl SeamApp {
                 enabled,
                 cursor_rect,
             } => {
+                if !enabled {
+                    self.ime_cursor_rect.remove(&win_id);
+                } else if cursor_rect.w > 0 || cursor_rect.h > 0 {
+                    self.ime_cursor_rect.insert(win_id, cursor_rect);
+                }
                 if let Some(win) = self.windows_by_remote.get(&win_id) {
                     win.set_ime_allowed(enabled);
-                    if cursor_rect.w > 0 || cursor_rect.h > 0 {
-                        win.set_ime_cursor_area(
-                            LogicalPosition::new(cursor_rect.x as f64, cursor_rect.y as f64),
-                            LogicalSize::new(
-                                cursor_rect.w.max(1) as f64,
-                                cursor_rect.h.max(1) as f64,
-                            ),
-                        );
-                    }
+                }
+                if enabled {
+                    self.sync_ime_cursor_area(win_id);
                 }
             }
             _ => {}
@@ -630,6 +634,8 @@ impl SeamApp {
         self.active_layout = None;
         self.suppressed_keys.clear();
         self.ime_composing = false;
+        self.ime_cursor_rect.clear();
+        self.last_click_pos.clear();
         #[cfg(windows)]
         {
             self.tray_icons.clear();
@@ -642,7 +648,12 @@ impl SeamApp {
 
     fn sync_ime_cursor_area(&self, remote_id: u32) {
         if let Some(win) = self.windows_by_remote.get(&remote_id) {
-            if let Some(&(x, y)) = self.last_click_pos.get(&remote_id) {
+            if let Some(&rect) = self.ime_cursor_rect.get(&remote_id) {
+                win.set_ime_cursor_area(
+                    LogicalPosition::new(rect.x as f64, rect.y as f64),
+                    LogicalSize::new(rect.w.max(1) as f64, rect.h.max(1) as f64),
+                );
+            } else if let Some(&(x, y)) = self.last_click_pos.get(&remote_id) {
                 win.set_ime_cursor_area(
                     LogicalPosition::new(x as f64, y as f64),
                     LogicalSize::new(1.0, 24.0),
