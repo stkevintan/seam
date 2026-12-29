@@ -46,7 +46,10 @@ impl ClientConnection {
         let socket = UdpSocket::bind((local_ip, 0)).map_err(|e| e.to_string())?;
         let local_addr = socket.local_addr().map_err(|e| e.to_string())?;
 
-        let mut rtc = RtcConfig::new().build(Instant::now());
+        let mut rtc = RtcConfig::new()
+            .set_reordering_size_video(256)
+            .set_mtu(1150..=1200)
+            .build(Instant::now());
         let candidate = Candidate::host(local_addr, "udp").map_err(|e| e.to_string())?;
         rtc.add_local_candidate(candidate);
 

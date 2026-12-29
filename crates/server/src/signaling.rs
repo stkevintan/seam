@@ -83,7 +83,7 @@ fn handle_http(mut stream: TcpStream, config: ServerConfig) -> Result<(), String
     let initial_bps = (config.bitrate_bps as u64).max(500_000);
     let mut rtc = RtcConfig::new()
         .enable_bwe(Some(Bitrate::bps(initial_bps)))
-        .set_mtu(1100..=1200)
+        .set_mtu(1150..=1200)
         .build(Instant::now());
     rtc.bwe()
         .set_bitrate(Bitrate::ZERO, Bitrate::bps(initial_bps));
