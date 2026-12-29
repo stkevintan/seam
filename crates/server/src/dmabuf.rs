@@ -228,12 +228,13 @@ mod linux {
 
         let raw_fd = plane.fd.as_raw_fd();
 
-        // Bounds-check against fstat size when reported (> 0) to prevent SIGBUS.
+        // Bounds-check against fstat size to prevent SIGBUS on truncated/empty fds.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(raw_fd, &mut st) } == 0 && st.st_size > 0 {
-            if (end_offset as u64) > (st.st_size as u64) {
-                return None;
-            }
+        if unsafe { libc::fstat(raw_fd, &mut st) } != 0
+            || st.st_size <= 0
+            || (end_offset as u64) > (st.st_size as u64)
+        {
+            return None;
         }
 
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -461,6 +462,7 @@ mod linux {
         gl_delete_framebuffers: unsafe extern "C" fn(c_int, *const c_uint),
         gl_framebuffer_texture_2d: unsafe extern "C" fn(c_uint, c_uint, c_uint, c_uint, c_int),
         gl_check_framebuffer_status: unsafe extern "C" fn(c_uint) -> c_uint,
+        gl_get_error: unsafe extern "C" fn() -> c_uint,
         gl_pixel_storei: unsafe extern "C" fn(c_uint, c_int),
         gl_read_pixels: unsafe extern "C" fn(c_int, c_int, c_int, c_int, c_uint, c_uint, *mut c_void),
     }
@@ -759,6 +761,7 @@ mod linux {
                     Some(gl_bind_framebuffer),
                     Some(gl_framebuffer_texture_2d),
                     Some(gl_check_framebuffer_status),
+                    Some(gl_get_error),
                     Some(gl_pixel_storei),
                     Some(gl_read_pixels),
                 ) = (
@@ -792,6 +795,7 @@ mod linux {
                         lib_gles,
                         c"glCheckFramebufferStatus",
                     ),
+                    dlsym_fn::<unsafe extern "C" fn() -> c_uint>(lib_gles, c"glGetError"),
                     dlsym_fn::<unsafe extern "C" fn(c_uint, c_int)>(lib_gles, c"glPixelStorei"),
                     dlsym_fn::<unsafe extern "C" fn(c_int, c_int, c_int, c_int, c_uint, c_uint, *mut c_void)>(
                         lib_gles,
@@ -839,6 +843,7 @@ mod linux {
                     gl_delete_framebuffers,
                     gl_framebuffer_texture_2d,
                     gl_check_framebuffer_status,
+                    gl_get_error,
                     gl_pixel_storei,
                     gl_read_pixels,
                 })
@@ -959,37 +964,64 @@ mod linux {
                     return None;
                 }
 
+                // Drain any prior GL error before binding the new EGLImage so we can
+                // detect glEGLImageTargetTexture2DOES failure and never leak stale pixels.
+                for _ in 0..8 {
+                    if (self.gl_get_error)() == 0 {
+                        break;
+                    }
+                }
+
                 (self.gl_bind_texture)(GL_TEXTURE_2D, self.tex);
                 (self.gl_egl_image_target_tex_2d)(GL_TEXTURE_2D, image);
-                (self.gl_bind_framebuffer)(GL_FRAMEBUFFER, self.fbo);
-                (self.gl_framebuffer_texture_2d)(
-                    GL_FRAMEBUFFER,
-                    GL_COLOR_ATTACHMENT0,
-                    GL_TEXTURE_2D,
-                    self.tex,
-                    0,
-                );
+                let target_ok = (self.gl_get_error)() == 0;
 
-                let complete =
-                    (self.gl_check_framebuffer_status)(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-                let mut out = if complete {
-                    let mut px = vec![0u8; byte_len];
-                    (self.gl_pixel_storei)(GL_PACK_ALIGNMENT, 1);
-                    (self.gl_read_pixels)(
+                let mut out = if target_ok {
+                    (self.gl_bind_framebuffer)(GL_FRAMEBUFFER, self.fbo);
+                    (self.gl_framebuffer_texture_2d)(
+                        GL_FRAMEBUFFER,
+                        GL_COLOR_ATTACHMENT0,
+                        GL_TEXTURE_2D,
+                        self.tex,
                         0,
-                        0,
-                        buf.width as c_int,
-                        buf.height as c_int,
-                        GL_RGBA,
-                        GL_UNSIGNED_BYTE,
-                        px.as_mut_ptr() as *mut c_void,
                     );
-                    Some(px)
+
+                    let complete = (self.gl_check_framebuffer_status)(GL_FRAMEBUFFER)
+                        == GL_FRAMEBUFFER_COMPLETE;
+                    let res = if complete {
+                        let mut px = vec![0u8; byte_len];
+                        (self.gl_pixel_storei)(GL_PACK_ALIGNMENT, 1);
+                        (self.gl_read_pixels)(
+                            0,
+                            0,
+                            buf.width as c_int,
+                            buf.height as c_int,
+                            GL_RGBA,
+                            GL_UNSIGNED_BYTE,
+                            px.as_mut_ptr() as *mut c_void,
+                        );
+                        if (self.gl_get_error)() == 0 {
+                            Some(px)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    (self.gl_framebuffer_texture_2d)(
+                        GL_FRAMEBUFFER,
+                        GL_COLOR_ATTACHMENT0,
+                        GL_TEXTURE_2D,
+                        0,
+                        0,
+                    );
+                    (self.gl_bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                    res
                 } else {
                     None
                 };
 
-                (self.gl_bind_framebuffer)(GL_FRAMEBUFFER, 0);
                 (self.gl_bind_texture)(GL_TEXTURE_2D, 0);
                 (self.egl_destroy_image)(self.display, image);
 
@@ -1087,14 +1119,24 @@ mod linux {
             }
         }
 
-        /// Reads a DMA-BUF into top-down RGBA8888: tries fast Tier 1 `mmap` first,
-        /// falling back to Tier 2 surfaceless EGL/GLES2 import when needed.
+        /// Reads a DMA-BUF into top-down RGBA8888:
+        /// - Explicit `DRM_FORMAT_MOD_LINEAR`: tries Tier 1 `mmap` first, then Tier 2 EGL.
+        /// - Implicit `DRM_FORMAT_MOD_INVALID` and tiled modifiers: tries Tier 2 EGL first so
+        ///   implicitly tiled GPU buffers are detiled properly, falling back to `mmap` only for
+        ///   `DRM_FORMAT_MOD_INVALID` when EGL is unavailable or fails.
         pub fn read_to_rgba(&self, buf: &Arc<DmabufBufferData>) -> Option<Vec<u8>> {
-            if let Some(px) = read_dmabuf_via_mmap(buf) {
-                return Some(px);
+            if buf.modifier() == DRM_FORMAT_MOD_LINEAR {
+                if let Some(px) = read_dmabuf_via_mmap(buf) {
+                    return Some(px);
+                }
             }
             if let Some(ref egl) = self.egl {
-                return egl.read_dmabuf(buf);
+                if let Some(px) = egl.read_dmabuf(buf) {
+                    return Some(px);
+                }
+            }
+            if buf.modifier() == DRM_FORMAT_MOD_INVALID {
+                return read_dmabuf_via_mmap(buf);
             }
             None
         }
@@ -1200,6 +1242,24 @@ mod tests {
             planes: buf.planes,
         };
         assert!(read_dmabuf_via_mmap(&oob).is_none());
+
+        // Empty (0-byte) memfd must also return None cleanly (no SIGBUS).
+        let empty_raw = unsafe { libc::memfd_create(c"seam-dmabuf-empty".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(empty_raw >= 0);
+        let empty_buf = DmabufBufferData {
+            width: 1,
+            height: 1,
+            format: DRM_FORMAT_ARGB8888,
+            y_invert: false,
+            planes: vec![DmabufPlane {
+                fd: unsafe { OwnedFd::from_raw_fd(empty_raw) },
+                plane_idx: 0,
+                offset: 0,
+                stride: 4,
+                modifier: DRM_FORMAT_MOD_LINEAR,
+            }],
+        };
+        assert!(read_dmabuf_via_mmap(&empty_buf).is_none());
 
         // Sealed format_table memfd must contain the exact 16-byte entries.
         let pairs = [(DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR)];
