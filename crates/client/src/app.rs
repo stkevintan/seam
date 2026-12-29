@@ -136,23 +136,35 @@ impl SeamApp {
         self.last_clipboard_poll = Instant::now();
         let mut pending_png: Option<Vec<u8>> = None;
         if let Some(cb) = self.clipboard.as_mut() {
-            if let Ok(text) = cb.get_text() {
-                if !text.is_empty() && text != self.last_clipboard {
-                    self.last_clipboard = text.clone();
-                    tracing::debug!("clipboard sync client->server ({} bytes)", text.len());
-                    self.conn.send(C2S::ClipboardUpdate { text });
-                }
-            } else if let Ok(img) = cb.get_image() {
-                let h = fnv1a64(&img.bytes) ^ ((img.width as u64) << 32) ^ (img.height as u64);
-                if h != self.last_clipboard_img_hash && img.width > 0 && img.height > 0 {
-                    self.last_clipboard_img_hash = h;
-                    if let Some(png_bytes) =
-                        encode_rgba_to_png(img.width as u32, img.height as u32, &img.bytes)
-                    {
-                        if png_bytes.len() <= MAX_BULK_BYTES {
-                            pending_png = Some(png_bytes);
+            // Check image before text: browsers/apps on Windows often populate both CF_DIB and
+            // a text/URL fallback simultaneously when copying an image.
+            if let Ok(img) = cb.get_image() {
+                if img.width > 0 && img.height > 0 {
+                    let h = fnv1a64(&img.bytes) ^ ((img.width as u64) << 32) ^ (img.height as u64);
+                    if h != self.last_clipboard_img_hash {
+                        self.last_clipboard_img_hash = h;
+                        self.last_clipboard.clear();
+                        if let Some(png_bytes) =
+                            encode_rgba_to_png(img.width as u32, img.height as u32, &img.bytes)
+                        {
+                            if png_bytes.len() <= MAX_BULK_BYTES {
+                                pending_png = Some(png_bytes);
+                            } else {
+                                tracing::warn!(
+                                    "clipboard image too large to sync ({} > {} bytes)",
+                                    png_bytes.len(),
+                                    MAX_BULK_BYTES
+                                );
+                            }
                         }
                     }
+                }
+            } else if let Ok(text) = cb.get_text() {
+                if !text.is_empty() && text != self.last_clipboard {
+                    self.last_clipboard = text.clone();
+                    self.last_clipboard_img_hash = 0;
+                    tracing::debug!("clipboard sync client->server ({} bytes)", text.len());
+                    self.conn.send(C2S::ClipboardUpdate { text });
                 }
             }
         }
@@ -283,6 +295,7 @@ impl SeamApp {
             S2C::ClipboardUpdate { text } => {
                 if !text.is_empty() && text != self.last_clipboard {
                     self.last_clipboard = text.clone();
+                    self.last_clipboard_img_hash = 0;
                     if let Some(cb) = self.clipboard.as_mut() {
                         if let Err(e) = cb.set_text(text) {
                             tracing::warn!("set local clipboard failed: {e}");
@@ -313,6 +326,7 @@ impl SeamApp {
                         if let Some((w, h, rgba)) = decode_png_to_rgba(&done.bytes) {
                             let h_val = fnv1a64(&rgba) ^ ((w as u64) << 32) ^ (h as u64);
                             self.last_clipboard_img_hash = h_val;
+                            self.last_clipboard.clear();
                             if let Some(cb) = self.clipboard.as_mut() {
                                 let img = arboard::ImageData {
                                     width: w,
@@ -831,35 +845,47 @@ impl ApplicationHandler for SeamApp {
                     self.suppressed_keys.clear();
                 }
             },
-            WindowEvent::DroppedFile(path) => {
-                if let Ok(bytes) = std::fs::read(&path) {
-                    if !bytes.is_empty() && bytes.len() <= MAX_BULK_BYTES {
-                        let name = path
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("dropped-file")
-                            .to_string();
-                        let tid = self.next_tid();
-                        let chunks = split_bulk_c2s(
-                            tid,
-                            BulkKind::FileDrop,
-                            remote_id,
-                            &name,
-                            &bytes,
-                        );
-                        tracing::info!(
-                            "file drop client->server: {} ({} bytes, {} chunks) -> win=0x{:x}",
-                            name,
-                            bytes.len(),
-                            chunks.len(),
-                            remote_id
-                        );
-                        for c in chunks {
-                            self.conn.send(c);
-                        }
+            WindowEvent::DroppedFile(path) => match std::fs::read(&path) {
+                Ok(bytes) if bytes.is_empty() => {
+                    tracing::warn!("ignoring empty dropped file: {}", path.display());
+                }
+                Ok(bytes) if bytes.len() > MAX_BULK_BYTES => {
+                    tracing::warn!(
+                        "dropped file {} exceeds {} MiB limit ({} bytes)",
+                        path.display(),
+                        MAX_BULK_BYTES / (1024 * 1024),
+                        bytes.len()
+                    );
+                }
+                Ok(bytes) => {
+                    let name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("dropped-file")
+                        .to_string();
+                    let tid = self.next_tid();
+                    let chunks = split_bulk_c2s(
+                        tid,
+                        BulkKind::FileDrop,
+                        remote_id,
+                        &name,
+                        &bytes,
+                    );
+                    tracing::info!(
+                        "file drop client->server: {} ({} bytes, {} chunks) -> win=0x{:x}",
+                        name,
+                        bytes.len(),
+                        chunks.len(),
+                        remote_id
+                    );
+                    for c in chunks {
+                        self.conn.send(c);
                     }
                 }
-            }
+                Err(e) => {
+                    tracing::warn!("failed reading dropped file {}: {e}", path.display());
+                }
+            },
             WindowEvent::RedrawRequested => {
                 if let Some(layout) = self.active_layout.clone() {
                     if let Some(slot) = layout.slots.iter().find(|s| s.win_id == remote_id) {
