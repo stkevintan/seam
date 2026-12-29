@@ -273,9 +273,9 @@ fn spawn_nvenc_ffmpeg(
 ) -> Result<(Child, ChildStdin, Receiver<Vec<u8>>), String> {
     let size = format!("{w}x{h}");
     let fps_s = fps.max(1).to_string();
-    let gop = (fps.max(1) * 2).max(30).to_string();
+    let gop = (fps.max(1) * 3).max(60).to_string();
     let br = bitrate_bps.to_string();
-    let bufsize = (bitrate_bps / 8).clamp(150_000, 300_000).to_string();
+    let bufsize = (bitrate_bps / 5).clamp(150_000, 220_000).to_string();
 
     let mut child = Command::new("ffmpeg")
         .args([
@@ -319,7 +319,7 @@ fn spawn_nvenc_ffmpeg(
             "-bf",
             "0",
             "-rc",
-            "cbr",
+            "vbr",
             "-g",
             &gop,
             "-b:v",
