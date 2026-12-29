@@ -322,10 +322,11 @@ mod win {
                 visible_h: 0,
                 default_stride: 0,
                 frame_pts_100ns: 0,
-                com_init_thread: com_initialized.then(|| std::thread::current().id()),
+                com_init_thread: None,
             };
 
             dec.configure_output_type()?;
+            dec.com_init_thread = com_initialized.then(|| std::thread::current().id());
 
             unsafe {
                 let _ = dec
@@ -447,6 +448,7 @@ mod win {
                     self.visible_h = cy as usize;
                 }
             }
+            self.default_stride = 0;
             if let Ok(stride_u32) = unsafe { mt.GetUINT32(&MF_MT_DEFAULT_STRIDE) } {
                 let stride_i32 = stride_u32 as i32;
                 if stride_i32 != 0 {
