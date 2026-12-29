@@ -7,6 +7,7 @@ pub mod source;
 pub mod wayland_source;
 pub mod x11_source;
 pub mod x11_wm;
+pub mod xwayland;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -32,8 +33,13 @@ pub enum TlsServerConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureMode {
     Demo,
-    X11 { display: Option<String> },
-    Wayland { socket: Option<String> },
+    X11 {
+        display: Option<String>,
+    },
+    Wayland {
+        socket: Option<String>,
+        xwayland: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -105,9 +111,9 @@ pub fn spawn_server(config: ServerConfig) -> std::io::Result<ServerHandle> {
     let mut wayland_handle = None;
     let wm_join = match &config.mode {
         CaptureMode::X11 { display } => x11_wm::spawn_rootless_wm(display.clone(), stop.clone()),
-        CaptureMode::Wayland { socket } => {
+        CaptureMode::Wayland { socket, xwayland } => {
             let (handle, join) =
-                wayland_source::spawn_wayland_compositor(socket.clone(), stop.clone())?;
+                wayland_source::spawn_wayland_compositor(socket.clone(), *xwayland, stop.clone())?;
             wayland_handle = Some(handle);
             Some(join)
         }

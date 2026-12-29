@@ -22,6 +22,7 @@ fn main() {
     let mut mode_str = String::from("demo");
     let mut display: Option<String> = None;
     let mut wayland_socket: Option<String> = None;
+    let mut xwayland = false;
     let mut atlas_override = false;
     let mut tls_cert: Option<PathBuf> = None;
     let mut tls_key: Option<PathBuf> = None;
@@ -73,6 +74,7 @@ fn main() {
                     }
                 }
             }
+            "--xwayland" => xwayland = true,
             "--atlas" => {
                 if let Some(v) = args.next() {
                     if let Some((w, h)) = v.split_once('x') {
@@ -160,6 +162,7 @@ fn main() {
             }
             CaptureMode::Wayland {
                 socket: wayland_socket,
+                xwayland,
             }
         }
         "demo" => CaptureMode::Demo,
