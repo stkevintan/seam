@@ -13,6 +13,11 @@ fn main() {
     str0m::crypto::from_feature_flags().install_process_default();
 
     let mut config = ServerConfig::default();
+    if let Ok(tok) = std::env::var("SEAM_TOKEN") {
+        if !tok.is_empty() {
+            config.auth_token = Some(tok);
+        }
+    }
     let mut mode_str = String::from("demo");
     let mut display: Option<String> = None;
     let mut atlas_override = false;
@@ -28,6 +33,21 @@ fn main() {
             "--advertise-ip" => {
                 if let Some(v) = args.next() {
                     config.advertise_ip = Some(v.parse::<IpAddr>().expect("invalid --advertise-ip"));
+                }
+            }
+            "--udp-port-range" => {
+                if let Some(v) = args.next() {
+                    let (s, e) = if let Some((a, b)) = v.split_once('-') {
+                        (
+                            a.parse::<u16>().expect("invalid --udp-port-range start"),
+                            b.parse::<u16>().expect("invalid --udp-port-range end"),
+                        )
+                    } else {
+                        let p = v.parse::<u16>().expect("invalid --udp-port-range port");
+                        (p, p)
+                    };
+                    assert!(s > 0 && s <= e, "invalid --udp-port-range {s}-{e}");
+                    config.udp_port_range = Some((s, e));
                 }
             }
             "--mode" => {
@@ -61,6 +81,13 @@ fn main() {
                     config.bitrate_bps = v.parse::<u32>().expect("invalid --bitrate");
                 }
             }
+            "--token" => {
+                if let Some(v) = args.next() {
+                    if !v.is_empty() {
+                        config.auth_token = Some(v);
+                    }
+                }
+            }
             "--encoder" => {
                 if let Some(v) = args.next() {
                     config.encoder = match v.as_str() {
@@ -88,12 +115,13 @@ fn main() {
     };
 
     tracing::info!(
-        "starting seam-server mode={:?} atlas={}x{} fps={} bitrate={}",
+        "starting seam-server mode={:?} atlas={}x{} fps={} bitrate={} auth={}",
         config.mode,
         config.atlas_w,
         config.atlas_h,
         config.fps,
-        config.bitrate_bps
+        config.bitrate_bps,
+        if config.auth_token.is_some() { "bearer" } else { "none" }
     );
 
     let handle = spawn_server(config).expect("failed to start seam-server");

@@ -4,7 +4,10 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, RateControlMode};
+use openh264::encoder::{
+    BitRate, Complexity, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, RateControlMode,
+    UsageType,
+};
 use openh264::formats::YUVBuffer;
 use openh264::OpenH264API;
 
@@ -70,10 +73,17 @@ pub struct OpenH264Encoder {
 
 impl OpenH264Encoder {
     pub fn new(w: usize, h: usize, fps: u32, bitrate_bps: u32) -> Result<Self, String> {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 4) as u16)
+            .unwrap_or(2);
         let config = EncoderConfig::new()
             .bitrate(BitRate::from_bps(bitrate_bps))
             .max_frame_rate(FrameRate::from_hz(fps as f32))
             .rate_control_mode(RateControlMode::Bitrate)
+            .usage_type(UsageType::ScreenContentRealTime)
+            .complexity(Complexity::Low)
+            .intra_frame_period(IntraFramePeriod::from_num_frames(fps.max(1) * 3))
+            .num_threads(threads)
             .skip_frames(false);
 
         let encoder = Encoder::with_api_config(OpenH264API::from_source(), config)
@@ -246,6 +256,20 @@ impl VideoEncoder for NvencEncoder {
         self.frames_sent += 1;
 
         let mut out = Vec::new();
+        // Wait briefly for ffmpeg/NVENC to finish the submitted frame on this
+        // dedicated worker thread so dirty-only scheduling doesn't leave the
+        // final frame of a UI burst sitting in `self.rx` until the 2s keepalive.
+        // Allow extra time on the first frame after cold start / PLI restart
+        // while ffmpeg initializes CUDA/NVENC (~150-350ms).
+        let wait = if self.frames_sent == 1 {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(50)
+        };
+        if let Ok(annex_b) = self.rx.recv_timeout(wait) {
+            let ep = self.pending_epochs.pop_front().unwrap_or(epoch);
+            out.push(EncodedFrame { epoch: ep, annex_b });
+        }
         while let Ok(annex_b) = self.rx.try_recv() {
             let ep = self.pending_epochs.pop_front().unwrap_or(epoch);
             out.push(EncodedFrame { epoch: ep, annex_b });
@@ -258,11 +282,15 @@ impl VideoEncoder for NvencEncoder {
     }
 
     fn force_keyframe(&mut self) {
-        // First frame of a fresh ffmpeg instance is always an IDR with SPS+PPS.
-        // Mid-stream PLI restarts the pipeline (rate-limited to avoid thrashing).
-        if self.frames_sent > 2 && self.last_restart.elapsed() >= Duration::from_millis(500) {
+        // Now that encoding runs on the dedicated `seam-encoder` worker thread
+        // (off the UDP/STUN/RTCP loop), a rate-limited ffmpeg restart safely
+        // produces a fresh IDR+SPS+PPS on PLI even during idle dirty-only periods
+        // (where a 60-90 frame GOP would otherwise take 2-3 minutes at 0.5 fps).
+        const PLI_RESTART_COOLDOWN: Duration = Duration::from_secs(4);
+        if self.last_restart.elapsed() >= PLI_RESTART_COOLDOWN {
+            tracing::info!("nvenc: PLI keyframe requested, restarting ffmpeg for immediate IDR");
             if let Err(e) = self.restart(self.w, self.h) {
-                tracing::warn!("nvenc force_keyframe restart failed: {e}");
+                tracing::warn!("nvenc PLI restart failed: {e}");
             }
         }
     }
@@ -276,9 +304,9 @@ fn spawn_nvenc_ffmpeg(
 ) -> Result<(Child, ChildStdin, Receiver<Vec<u8>>), String> {
     let size = format!("{w}x{h}");
     let fps_s = fps.max(1).to_string();
-    let gop = fps.max(1).to_string();
+    let gop = (fps.max(1) * 3).max(60).to_string();
     let br = bitrate_bps.to_string();
-    let bufsize = (bitrate_bps / 2).max(500_000).to_string();
+    let bufsize = (bitrate_bps / 5).clamp(150_000, 220_000).to_string();
 
     let mut child = Command::new("ffmpeg")
         .args([
@@ -321,6 +349,8 @@ fn spawn_nvenc_ffmpeg(
             "0",
             "-bf",
             "0",
+            "-rc",
+            "vbr",
             "-g",
             &gop,
             "-b:v",

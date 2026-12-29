@@ -22,7 +22,7 @@ fn m0_webrtc_atlas_epoch_and_input_roundtrip() {
     })
     .expect("spawn_server");
 
-    let conn = ClientConnection::connect(server.addr, "127.0.0.1".parse().unwrap())
+    let conn = ClientConnection::connect(server.addr, "127.0.0.1".parse().unwrap(), None)
         .expect("client connect");
 
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -140,4 +140,34 @@ fn m0_webrtc_atlas_epoch_and_input_roundtrip() {
         "window 1/2 atlas crop color isolation check failed"
     );
     assert!(got_pong, "did not receive Pong for Ping(777)");
+}
+
+#[test]
+fn m3_bearer_token_auth_rejects_invalid_and_accepts_valid() {
+    str0m::crypto::from_feature_flags().install_process_default();
+
+    let cfg = ServerConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        advertise_ip: Some("127.0.0.1".parse().unwrap()),
+        fps: 15,
+        auth_token: Some("seam-secret-test-token".into()),
+        ..Default::default()
+    };
+    let server = spawn_server(cfg).expect("start auth server");
+    let local_ip = "127.0.0.1".parse().unwrap();
+
+    let err_none = ClientConnection::connect(server.addr, local_ip, None)
+        .err()
+        .expect("expected missing token to be rejected");
+    assert!(err_none.contains("401"), "expected 401, got: {err_none}");
+
+    let err_wrong = ClientConnection::connect(server.addr, local_ip, Some("wrong-token"))
+        .err()
+        .expect("expected wrong token to be rejected");
+    assert!(err_wrong.contains("401"), "expected 401, got: {err_wrong}");
+
+    let conn = ClientConnection::connect(server.addr, local_ip, Some("seam-secret-test-token"))
+        .expect("expected valid token to succeed");
+    conn.shutdown();
+    server.stop();
 }

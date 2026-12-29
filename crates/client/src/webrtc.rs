@@ -37,7 +37,11 @@ pub struct ClientConnection {
 }
 
 impl ClientConnection {
-    pub fn connect(server_addr: SocketAddr, local_ip: IpAddr) -> Result<Self, String> {
+    pub fn connect(
+        server_addr: SocketAddr,
+        local_ip: IpAddr,
+        auth_token: Option<&str>,
+    ) -> Result<Self, String> {
         let (ev_tx, ev_rx) = mpsc::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -46,7 +50,10 @@ impl ClientConnection {
         let socket = UdpSocket::bind((local_ip, 0)).map_err(|e| e.to_string())?;
         let local_addr = socket.local_addr().map_err(|e| e.to_string())?;
 
-        let mut rtc = RtcConfig::new().build(Instant::now());
+        let mut rtc = RtcConfig::new()
+            .set_reordering_size_video(256)
+            .set_mtu(1150..=1200)
+            .build(Instant::now());
         let candidate = Candidate::host(local_addr, "udp").map_err(|e| e.to_string())?;
         rtc.add_local_candidate(candidate);
 
@@ -68,7 +75,7 @@ impl ClientConnection {
             .apply()
             .ok_or_else(|| "failed to build SDP offer".to_string())?;
 
-        let answer_sdp = http_post_offer(server_addr, &offer.to_sdp_string())?;
+        let answer_sdp = http_post_offer(server_addr, &offer.to_sdp_string(), auth_token)?;
         let answer =
             SdpAnswer::from_sdp_string(&answer_sdp).map_err(|e| format!("bad answer SDP: {e}"))?;
         rtc.sdp_api()
@@ -232,6 +239,7 @@ fn run_client_loop(
             }
             Err(e) => {
                 tracing::error!("client rtc poll error: {e}");
+                let _ = ev_tx.send(ClientEvent::Disconnected);
                 return;
             }
         };
@@ -257,6 +265,7 @@ fn run_client_loop(
                     );
                     if let Err(e) = rtc.handle_input(input) {
                         tracing::error!("client rtc receive error: {e}");
+                        let _ = ev_tx.send(ClientEvent::Disconnected);
                         return;
                     }
                 }
@@ -269,22 +278,32 @@ fn run_client_loop(
             {
                 if let Err(e) = rtc.handle_input(Input::Timeout(Instant::now())) {
                     tracing::error!("client rtc timeout error: {e}");
+                    let _ = ev_tx.send(ClientEvent::Disconnected);
                     return;
                 }
             }
             Err(e) => {
                 tracing::error!("client udp recv error: {e}");
+                let _ = ev_tx.send(ClientEvent::Disconnected);
                 return;
             }
         }
     }
 }
 
-fn http_post_offer(addr: SocketAddr, offer_sdp: &str) -> Result<String, String> {
+fn http_post_offer(
+    addr: SocketAddr,
+    offer_sdp: &str,
+    auth_token: Option<&str>,
+) -> Result<String, String> {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
         .map_err(|e| format!("connect {addr} failed: {e}"))?;
+    let auth_line = match auth_token {
+        Some(t) if !t.is_empty() => format!("Authorization: Bearer {t}\r\n"),
+        _ => String::new(),
+    };
     let req = format!(
-        "POST /offer HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST /offer HTTP/1.1\r\nHost: {addr}\r\n{auth_line}Content-Type: application/sdp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         offer_sdp.len(),
         offer_sdp
     );

@@ -161,6 +161,17 @@ pub enum S2C {
         summary: String,
         body: String,
     },
+    TrayUpdate {
+        id: String,
+        title: String,
+        tooltip: String,
+        icon_w: u16,
+        icon_h: u16,
+        icon_rgba: Vec<u8>,
+    },
+    TrayRemove {
+        id: String,
+    },
     Pong {
         seq: u64,
     },
@@ -222,6 +233,11 @@ pub enum C2S {
     },
     ClipboardUpdate {
         text: String,
+    },
+    TrayActivate {
+        id: String,
+        x: i32,
+        y: i32,
     },
     BulkChunk {
         transfer_id: u32,

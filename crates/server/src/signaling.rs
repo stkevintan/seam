@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use str0m::bwe::Bitrate;
 use str0m::change::SdpOffer;
 use str0m::{Candidate, RtcConfig};
 
@@ -42,6 +43,7 @@ fn handle_http(mut stream: TcpStream, config: ServerConfig) -> Result<(), String
     }
 
     let mut content_len = 0usize;
+    let mut auth_header: Option<String> = None;
     loop {
         let mut line = String::new();
         reader.read_line(&mut line).map_err(|e| e.to_string())?;
@@ -51,7 +53,24 @@ fn handle_http(mut stream: TcpStream, config: ServerConfig) -> Result<(), String
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("authorization") {
+                auth_header = Some(v.trim().to_string());
             }
+        }
+    }
+
+    if let Some(expected) = config.auth_token.as_deref() {
+        let provided = auth_header
+            .as_deref()
+            .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")));
+        if !provided.is_some_and(|tok| ct_eq(tok.as_bytes(), expected.as_bytes())) {
+            tracing::warn!(
+                "rejected unauthorized /offer from {:?}",
+                stream.peer_addr().ok()
+            );
+            let resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes());
+            return Ok(());
         }
     }
 
@@ -68,20 +87,41 @@ fn handle_http(mut stream: TcpStream, config: ServerConfig) -> Result<(), String
     let offer_sdp = strip_colliding_local_candidates(&raw_offer_sdp, peer_ip);
     let offer = SdpOffer::from_sdp_string(&offer_sdp).map_err(|e| format!("bad offer: {e}"))?;
 
+    let local_if_ip = stream
+        .local_addr()
+        .map(|a| a.ip())
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
     let bind_ip = match config.advertise_ip {
-        Some(ip) => ip,
-        None => stream
-            .local_addr()
-            .map(|a| a.ip())
-            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+        Some(ip) if UdpSocket::bind((ip, 0)).is_ok() => ip,
+        _ => local_if_ip,
     };
-    let socket = UdpSocket::bind((bind_ip, 0)).map_err(|e| e.to_string())?;
+    let socket = bind_udp_socket(bind_ip, config.udp_port_range)?;
     let local_addr = socket.local_addr().map_err(|e| e.to_string())?;
-    tracing::info!("new WebRTC session bound on UDP {local_addr}");
 
-    let mut rtc = RtcConfig::new().build(Instant::now());
-    let candidate = Candidate::host(local_addr, "udp").map_err(|e| e.to_string())?;
-    rtc.add_local_candidate(candidate);
+    let initial_bps = (config.bitrate_bps as u64).max(500_000);
+    let mut rtc = RtcConfig::new()
+        .enable_bwe(Some(Bitrate::bps(initial_bps)))
+        .set_mtu(1150..=1200)
+        .build(Instant::now());
+    rtc.bwe()
+        .set_bitrate(Bitrate::ZERO, Bitrate::bps(initial_bps));
+    let host_cand = Candidate::host(local_addr, "udp").map_err(|e| e.to_string())?;
+    rtc.add_local_candidate(host_cand);
+    if let Some(adv_ip) = config.advertise_ip {
+        if adv_ip != local_addr.ip() {
+            let pub_addr = std::net::SocketAddr::new(adv_ip, local_addr.port());
+            let srflx =
+                Candidate::server_reflexive(pub_addr, local_addr, "udp").map_err(|e| e.to_string())?;
+            rtc.add_local_candidate(srflx);
+            tracing::info!(
+                "new WebRTC session bound on UDP {local_addr} (advertising srflx {pub_addr})"
+            );
+        } else {
+            tracing::info!("new WebRTC session bound on UDP {local_addr}");
+        }
+    } else {
+        tracing::info!("new WebRTC session bound on UDP {local_addr}");
+    }
 
     let answer = rtc
         .sdp_api()
@@ -129,4 +169,37 @@ fn strip_colliding_local_candidates(sdp: &str, peer_ip: Option<std::net::IpAddr>
         out.push_str(line);
     }
     out
+}
+
+fn bind_udp_socket(
+    bind_ip: std::net::IpAddr,
+    port_range: Option<(u16, u16)>,
+) -> Result<UdpSocket, String> {
+    match port_range {
+        Some((start, end)) => {
+            let mut last_err = None;
+            for port in start..=end {
+                match UdpSocket::bind((bind_ip, port)) {
+                    Ok(sock) => return Ok(sock),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Err(format!(
+                "no free UDP port on {bind_ip} in range {start}-{end}: {:?}",
+                last_err
+            ))
+        }
+        None => UdpSocket::bind((bind_ip, 0)).map_err(|e| e.to_string()),
+    }
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
