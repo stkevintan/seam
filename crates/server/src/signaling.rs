@@ -1,26 +1,138 @@
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::{ServerConfig as RustlsServerConfig, ServerConnection, StreamOwned};
 use str0m::bwe::Bitrate;
 use str0m::change::SdpOffer;
 use str0m::{Candidate, RtcConfig};
 
 use crate::session::run_session;
-use crate::ServerConfig;
+use crate::{ServerConfig, TlsServerConfig};
 
-pub fn serve_loop(listener: TcpListener, config: ServerConfig, stop: Arc<AtomicBool>) {
+pub fn build_tls_config(
+    tls: &TlsServerConfig,
+    listen_addr: SocketAddr,
+    advertise_ip: Option<IpAddr>,
+) -> io::Result<Arc<RustlsServerConfig>> {
+    let (certs, key): (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) = match tls {
+        TlsServerConfig::PemFiles {
+            cert_path,
+            key_path,
+        } => {
+            let mut cert_reader = BufReader::new(File::open(cert_path).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("open TLS cert {}: {e}", cert_path.display()),
+                )
+            })?);
+            let certs = rustls_pemfile::certs(&mut cert_reader)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("parse TLS cert: {e}")))?;
+            if certs.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("no certificates found in {}", cert_path.display()),
+                ));
+            }
+            let mut key_reader = BufReader::new(File::open(key_path).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("open TLS key {}: {e}", key_path.display()),
+                )
+            })?);
+            let key = rustls_pemfile::private_key(&mut key_reader)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("parse TLS key: {e}")))?
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("no private key found in {}", key_path.display()),
+                    )
+                })?;
+            tracing::info!(
+                "loaded TLS certificate ({} cert(s)) from {}",
+                certs.len(),
+                cert_path.display()
+            );
+            (certs, key)
+        }
+        TlsServerConfig::SelfSigned { sans } => {
+            let mut all_sans = vec!["localhost".to_string(), "127.0.0.1".to_string()];
+            if !listen_addr.ip().is_unspecified() {
+                let s = listen_addr.ip().to_string();
+                if !all_sans.contains(&s) {
+                    all_sans.push(s);
+                }
+            }
+            if let Some(adv) = advertise_ip {
+                let s = adv.to_string();
+                if !all_sans.contains(&s) {
+                    all_sans.push(s);
+                }
+            }
+            for s in sans {
+                if !s.is_empty() && !all_sans.contains(s) {
+                    all_sans.push(s.clone());
+                }
+            }
+            let certified = rcgen::generate_simple_self_signed(all_sans.clone()).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("generate self-signed TLS cert: {e}"),
+                )
+            })?;
+            let cert_der = certified.cert.der().clone();
+            let key_der = PrivateKeyDer::try_from(certified.signing_key.serialize_der())
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("serialize TLS key: {e}")))?;
+            tracing::info!("generated ephemeral self-signed TLS cert for SANs={all_sans:?}");
+            (vec![cert_der], key_der)
+        }
+    };
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let server_cfg = RustlsServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("TLS protocol config: {e}")))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("TLS server config: {e}")))?;
+    Ok(Arc::new(server_cfg))
+}
+
+pub fn serve_loop(
+    listener: TcpListener,
+    config: ServerConfig,
+    tls: Option<Arc<RustlsServerConfig>>,
+    stop: Arc<AtomicBool>,
+) {
     for stream in listener.incoming() {
         if stop.load(Ordering::SeqCst) {
             break;
         }
         match stream {
             Ok(s) => {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+                let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
+                let peer_addr = s.peer_addr().ok();
+                let local_addr = s.local_addr().ok();
                 let cfg = config.clone();
+                let tls_cfg = tls.clone();
                 std::thread::spawn(move || {
-                    if let Err(e) = handle_http(s, cfg) {
+                    let res = match tls_cfg {
+                        Some(arc) => match ServerConnection::new(arc) {
+                            Ok(conn) => {
+                                let tls_stream = StreamOwned::new(conn, s);
+                                handle_http(tls_stream, peer_addr, local_addr, cfg)
+                            }
+                            Err(e) => Err(format!("TLS connection init failed: {e}")),
+                        },
+                        None => handle_http(s, peer_addr, local_addr, cfg),
+                    };
+                    if let Err(e) = res {
                         tracing::warn!("signaling request error: {e}");
                     }
                 });
@@ -32,63 +144,73 @@ pub fn serve_loop(listener: TcpListener, config: ServerConfig, stop: Arc<AtomicB
     }
 }
 
-fn handle_http(mut stream: TcpStream, config: ServerConfig) -> Result<(), String> {
-    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
-    let mut req_line = String::new();
-    reader.read_line(&mut req_line).map_err(|e| e.to_string())?;
-    if !req_line.starts_with("POST /offer") {
-        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        let _ = stream.write_all(resp.as_bytes());
-        return Ok(());
-    }
-
-    let mut content_len = 0usize;
-    let mut auth_header: Option<String> = None;
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        if line == "\r\n" || line == "\n" || line.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0);
-            } else if k.eq_ignore_ascii_case("authorization") {
-                auth_header = Some(v.trim().to_string());
-            }
-        }
-    }
-
-    if let Some(expected) = config.auth_token.as_deref() {
-        let provided = auth_header
-            .as_deref()
-            .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")));
-        if !provided.is_some_and(|tok| ct_eq(tok.as_bytes(), expected.as_bytes())) {
-            tracing::warn!(
-                "rejected unauthorized /offer from {:?}",
-                stream.peer_addr().ok()
-            );
-            let resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+fn handle_http<S: Read + Write>(
+    mut stream: S,
+    peer_addr: Option<SocketAddr>,
+    local_addr: Option<SocketAddr>,
+    config: ServerConfig,
+) -> Result<(), String> {
+    let raw_offer_sdp = {
+        let mut reader = BufReader::new(&mut stream);
+        let mut req_line = String::new();
+        reader.read_line(&mut req_line).map_err(|e| e.to_string())?;
+        if !req_line.starts_with("POST /offer") {
+            drop(reader);
+            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
             return Ok(());
         }
-    }
 
-    if content_len == 0 || content_len > 256 * 1024 {
-        let resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        let _ = stream.write_all(resp.as_bytes());
-        return Ok(());
-    }
+        let mut content_len = 0usize;
+        let mut auth_header: Option<String> = None;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).map_err(|e| e.to_string())?;
+            if line == "\r\n" || line == "\n" || line.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                } else if k.eq_ignore_ascii_case("authorization") {
+                    auth_header = Some(v.trim().to_string());
+                }
+            }
+        }
 
-    let mut body = vec![0u8; content_len];
-    reader.read_exact(&mut body).map_err(|e| e.to_string())?;
-    let raw_offer_sdp = String::from_utf8(body).map_err(|e| e.to_string())?;
-    let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
+        if let Some(expected) = config.auth_token.as_deref() {
+            let provided = auth_header
+                .as_deref()
+                .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")));
+            if !provided.is_some_and(|tok| ct_eq(tok.as_bytes(), expected.as_bytes())) {
+                tracing::warn!("rejected unauthorized /offer from {peer_addr:?}");
+                drop(reader);
+                let resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                return Ok(());
+            }
+        }
+
+        if content_len == 0 || content_len > 256 * 1024 {
+            drop(reader);
+            let resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            return Ok(());
+        }
+
+        let mut body = vec![0u8; content_len];
+        reader.read_exact(&mut body).map_err(|e| e.to_string())?;
+        String::from_utf8(body).map_err(|e| e.to_string())?
+    };
+
+    let peer_ip = peer_addr.map(|a| a.ip());
     let offer_sdp = strip_colliding_local_candidates(&raw_offer_sdp, peer_ip);
     let offer = SdpOffer::from_sdp_string(&offer_sdp).map_err(|e| format!("bad offer: {e}"))?;
 
-    let local_if_ip = stream
-        .local_addr()
+    let local_if_ip = local_addr
         .map(|a| a.ip())
         .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
     let bind_ip = match config.advertise_ip {
@@ -140,6 +262,7 @@ fn handle_http(mut stream: TcpStream, config: ServerConfig) -> Result<(), String
     );
     stream.write_all(header.as_bytes()).map_err(|e| e.to_string())?;
     stream.write_all(answer_sdp.as_bytes()).map_err(|e| e.to_string())?;
+    let _ = stream.flush();
     Ok(())
 }
 

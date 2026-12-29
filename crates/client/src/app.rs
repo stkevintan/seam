@@ -19,13 +19,13 @@ use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
 
 use crate::keymap::winit_keycode_to_evdev;
 use crate::renderer::{create_renderer, Renderer};
-use crate::webrtc::{ClientConnection, ClientEvent};
+use crate::webrtc::{ClientConnection, ClientEvent, ConnectOptions};
 
 #[derive(Debug, Clone)]
 pub struct ConnectConfig {
     pub server: SocketAddr,
     pub local_ip: IpAddr,
-    pub auth_token: Option<String>,
+    pub options: ConnectOptions,
 }
 
 #[derive(Debug, Clone)]
@@ -433,10 +433,10 @@ impl SeamApp {
                         self.reconnect_attempt,
                         self.connect_cfg.server
                     );
-                    match ClientConnection::connect(
+                    match ClientConnection::connect_with_options(
                         self.connect_cfg.server,
                         self.connect_cfg.local_ip,
-                        self.connect_cfg.auth_token.as_deref(),
+                        &self.connect_cfg.options,
                     ) {
                         Ok(new_conn) => {
                             tracing::info!("reconnected to seam-server!");

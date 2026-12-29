@@ -1,22 +1,45 @@
-use std::io::{ErrorKind, Read, Write};
+use std::fs::File;
+use std::io::{BufReader, ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
 use seam_proto::{
     decode_s2c, encode_c2s, extract_epoch_from_annexb, C2S, DC_BULK, DC_CTRL, DC_INPUT, DC_POINTER,
     S2C,
 };
 use str0m::change::SdpAnswer;
 use str0m::channel::{ChannelConfig, ChannelId, Reliability};
-use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid};
+use str0m::format::Codec;
+use str0m::media::{Direction, Frequency, KeyframeRequestKind, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, RtcConfig};
 
-use crate::audio::AudioPlayer;
+use crate::audio::{AudioPlayer, MicCapture};
 use crate::decoder::{DecodedFrame, OpenH264Decoder, VideoDecoder};
+
+#[derive(Debug, Clone)]
+pub struct TlsClientConfig {
+    /// SNI / hostname (or IP string) used for TLS certificate verification.
+    pub server_name: String,
+    /// Optional custom PEM CA certificate bundle (`--tls-ca`).
+    pub ca_cert_path: Option<PathBuf>,
+    /// Skip TLS certificate verification (for `--tls-self-signed` dev/LAN servers).
+    pub insecure_skip_verify: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConnectOptions {
+    pub auth_token: Option<String>,
+    pub tls: Option<TlsClientConfig>,
+    pub mic_enabled: bool,
+}
 
 #[derive(Debug)]
 pub enum ClientEvent {
@@ -42,6 +65,19 @@ impl ClientConnection {
         local_ip: IpAddr,
         auth_token: Option<&str>,
     ) -> Result<Self, String> {
+        let opts = ConnectOptions {
+            auth_token: auth_token.map(str::to_string),
+            tls: None,
+            mic_enabled: false,
+        };
+        Self::connect_with_options(server_addr, local_ip, &opts)
+    }
+
+    pub fn connect_with_options(
+        server_addr: SocketAddr,
+        local_ip: IpAddr,
+        opts: &ConnectOptions,
+    ) -> Result<Self, String> {
         let (ev_tx, ev_rx) = mpsc::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -59,7 +95,12 @@ impl ClientConnection {
 
         let mut api = rtc.sdp_api();
         let video_mid = api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
-        let audio_mid = api.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+        let audio_dir = if opts.mic_enabled {
+            Direction::SendRecv
+        } else {
+            Direction::RecvOnly
+        };
+        let audio_mid = api.add_media(MediaKind::Audio, audio_dir, None, None, None);
         let ctrl_id = api.add_channel(DC_CTRL.into());
         let input_id = api.add_channel(DC_INPUT.into());
         let pointer_id = api.add_channel_with_config(ChannelConfig {
@@ -75,13 +116,19 @@ impl ClientConnection {
             .apply()
             .ok_or_else(|| "failed to build SDP offer".to_string())?;
 
-        let answer_sdp = http_post_offer(server_addr, &offer.to_sdp_string(), auth_token)?;
+        let answer_sdp = http_post_offer(
+            server_addr,
+            &offer.to_sdp_string(),
+            opts.auth_token.as_deref(),
+            opts.tls.as_ref(),
+        )?;
         let answer =
             SdpAnswer::from_sdp_string(&answer_sdp).map_err(|e| format!("bad answer SDP: {e}"))?;
         rtc.sdp_api()
             .accept_answer(pending, answer)
             .map_err(|e| format!("accept_answer failed: {e}"))?;
 
+        let mic_enabled = opts.mic_enabled;
         let join = std::thread::Builder::new()
             .name("seam-client-webrtc".into())
             .spawn(move || {
@@ -94,6 +141,7 @@ impl ClientConnection {
                     input_id,
                     pointer_id,
                     bulk_id,
+                    mic_enabled,
                     ev_tx,
                     cmd_rx,
                     stop_clone,
@@ -144,6 +192,7 @@ fn run_client_loop(
     input_id: ChannelId,
     pointer_id: ChannelId,
     bulk_id: ChannelId,
+    mic_enabled: bool,
     ev_tx: Sender<ClientEvent>,
     cmd_rx: Receiver<(C2S, bool)>,
     stop: Arc<AtomicBool>,
@@ -156,6 +205,18 @@ fn run_client_loop(
         }
     };
     let mut audio_player = AudioPlayer::try_new();
+    let (_mic_capture, mic_rx) = if mic_enabled {
+        match MicCapture::try_new() {
+            Some((cap, rx)) => (Some(cap), Some(rx)),
+            None => {
+                tracing::warn!("--mic requested but no local microphone input device available");
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
+    let mut mic_pts: u64 = 0;
     let local_addr = socket.local_addr().unwrap();
     let mut buf = vec![0u8; 65536];
     let mut open_channels = 0u8;
@@ -177,6 +238,28 @@ fn run_client_loop(
             if let Ok(bytes) = encode_c2s(&cmd) {
                 if let Some(mut ch) = rtc.channel(target) {
                     let _ = ch.write(true, &bytes);
+                }
+            }
+        }
+
+        // Flush opt-in microphone PCMU frames over WebRTC audio uplink.
+        if let Some(ref rx) = mic_rx {
+            while let Ok(pcmu) = rx.try_recv() {
+                if let Some(writer) = rtc.writer(audio_mid) {
+                    let pt = writer
+                        .payload_params()
+                        .find(|p| p.spec().codec == Codec::PCMU)
+                        .map(|p| p.pt());
+                    if let Some(pt) = pt {
+                        let len = pcmu.len() as u64;
+                        let _ = writer.write(
+                            pt,
+                            Instant::now(),
+                            MediaTime::new(mic_pts, Frequency::EIGHT_KHZ),
+                            pcmu,
+                        );
+                        mic_pts = mic_pts.wrapping_add(len);
+                    }
                 }
             }
         }
@@ -291,35 +374,140 @@ fn run_client_loop(
     }
 }
 
+#[derive(Debug)]
+struct InsecureCertVerifier;
+
+impl ServerCertVerifier for InsecureCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        rustls::crypto::aws_lc_rs::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn build_tls_client_config(tls: &TlsClientConfig) -> Result<Arc<rustls::ClientConfig>, String> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("rustls client protocol config failed: {e}"))?;
+
+    let cfg = if tls.insecure_skip_verify {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(InsecureCertVerifier))
+            .with_no_client_auth()
+    } else {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        if let Some(ref ca_path) = tls.ca_cert_path {
+            let file = File::open(ca_path)
+                .map_err(|e| format!("failed to open --tls-ca '{}': {e}", ca_path.display()))?;
+            let certs: Vec<CertificateDer<'static>> =
+                rustls_pemfile::certs(&mut BufReader::new(file))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("failed to parse --tls-ca PEM: {e}"))?;
+            let (added, _) = roots.add_parsable_certificates(certs);
+            if added == 0 {
+                return Err(format!(
+                    "no valid CA certificates found in '{}'",
+                    ca_path.display()
+                ));
+            }
+        }
+        builder.with_root_certificates(roots).with_no_client_auth()
+    };
+
+    Ok(Arc::new(cfg))
+}
+
 fn http_post_offer(
     addr: SocketAddr,
     offer_sdp: &str,
     auth_token: Option<&str>,
+    tls: Option<&TlsClientConfig>,
 ) -> Result<String, String> {
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+    let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
         .map_err(|e| format!("connect {addr} failed: {e}"))?;
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+
+    if let Some(tls_cfg) = tls {
+        let client_config = build_tls_client_config(tls_cfg)?;
+        let server_name = ServerName::try_from(tls_cfg.server_name.clone())
+            .map_err(|e| format!("invalid TLS server name '{}': {e}", tls_cfg.server_name))?;
+        let conn = rustls::ClientConnection::new(client_config, server_name)
+            .map_err(|e| format!("TLS client init failed: {e}"))?;
+        let mut tls_stream = rustls::StreamOwned::new(conn, tcp);
+        let host_hdr = format!("{}:{}", tls_cfg.server_name, addr.port());
+        http_post_offer_io(&mut tls_stream, &host_hdr, offer_sdp, auth_token)
+    } else {
+        http_post_offer_io(&mut tcp, &addr.to_string(), offer_sdp, auth_token)
+    }
+}
+
+fn http_post_offer_io<S: Read + Write>(
+    stream: &mut S,
+    host_header: &str,
+    offer_sdp: &str,
+    auth_token: Option<&str>,
+) -> Result<String, String> {
     let auth_line = match auth_token {
         Some(t) if !t.is_empty() => format!("Authorization: Bearer {t}\r\n"),
         _ => String::new(),
     };
     let req = format!(
-        "POST /offer HTTP/1.1\r\nHost: {addr}\r\n{auth_line}Content-Type: application/sdp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST /offer HTTP/1.1\r\nHost: {host_header}\r\n{auth_line}Content-Type: application/sdp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         offer_sdp.len(),
         offer_sdp
     );
     stream
         .write_all(req.as_bytes())
         .map_err(|e| format!("write offer failed: {e}"))?;
+    let _ = stream.flush();
 
     let mut resp = String::new();
-    stream
-        .read_to_string(&mut resp)
-        .map_err(|e| format!("read answer failed: {e}"))?;
+    match stream.read_to_string(&mut resp) {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof && resp.contains("\r\n\r\n") => {}
+        Err(e) => return Err(format!("read answer failed: {e}")),
+    }
     let (head, body) = resp
         .split_once("\r\n\r\n")
         .ok_or_else(|| "malformed HTTP response from signaling server".to_string())?;
     if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
-        return Err(format!("signaling error: {}", head.lines().next().unwrap_or(head)));
+        return Err(format!(
+            "signaling error: {}",
+            head.lines().next().unwrap_or(head)
+        ));
     }
     Ok(body.to_string())
 }

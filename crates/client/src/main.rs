@@ -1,7 +1,8 @@
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::path::PathBuf;
 
 use seam_client::app::{run_gui, ConnectConfig};
-use seam_client::webrtc::ClientConnection;
+use seam_client::webrtc::{ClientConnection, ConnectOptions, TlsClientConfig};
 
 fn main() {
     tracing_subscriber::fmt()
@@ -13,18 +14,21 @@ fn main() {
 
     str0m::crypto::from_feature_flags().install_process_default();
 
-    let mut server: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+    let mut server_arg = "127.0.0.1:9000".to_string();
     let mut local_ip: Option<IpAddr> = None;
     let mut auth_token: Option<String> = std::env::var("SEAM_TOKEN").ok().filter(|s| !s.is_empty());
     let mut force_software = false;
+    let mut use_tls = false;
+    let mut tls_ca: Option<PathBuf> = None;
+    let mut tls_insecure = false;
+    let mut mic_enabled = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--server" => {
                 if let Some(v) = args.next() {
-                    let clean = v.strip_prefix("http://").unwrap_or(&v);
-                    server = clean.parse().expect("invalid --server host:port");
+                    server_arg = v;
                 }
             }
             "--local-ip" => {
@@ -39,24 +43,92 @@ fn main() {
                     }
                 }
             }
+            "--tls" => use_tls = true,
+            "--tls-ca" => {
+                if let Some(v) = args.next() {
+                    use_tls = true;
+                    tls_ca = Some(PathBuf::from(v));
+                }
+            }
+            "--tls-insecure" => {
+                use_tls = true;
+                tls_insecure = true;
+            }
+            "--mic" => mic_enabled = true,
             "--software" => force_software = true,
             _ => {}
         }
     }
 
+    let (server, server_name, url_tls) = parse_server_arg(&server_arg);
+    let tls_enabled = use_tls || url_tls;
+    let tls = if tls_enabled {
+        Some(TlsClientConfig {
+            server_name,
+            ca_cert_path: tls_ca,
+            insecure_skip_verify: tls_insecure,
+        })
+    } else {
+        None
+    };
+
+    let options = ConnectOptions {
+        auth_token,
+        tls,
+        mic_enabled,
+    };
+
     let local_ip = local_ip.unwrap_or_else(|| detect_outbound_ip(server));
     tracing::info!(
-        "seam-client {} (m3-v3) connecting to seam-server at {server} from local IP {local_ip} ...",
-        env!("CARGO_PKG_VERSION")
+        "seam-client {} (m4) connecting to seam-server at {server} from local IP {local_ip} (tls={} mic={}) ...",
+        env!("CARGO_PKG_VERSION"),
+        tls_enabled,
+        mic_enabled
     );
-    let conn = ClientConnection::connect(server, local_ip, auth_token.as_deref())
+    let conn = ClientConnection::connect_with_options(server, local_ip, &options)
         .expect("WebRTC connection failed");
     let connect_cfg = ConnectConfig {
         server,
         local_ip,
-        auth_token,
+        options,
     };
     run_gui(conn, connect_cfg, force_software).expect("GUI exited with error");
+}
+
+fn parse_server_arg(raw: &str) -> (SocketAddr, String, bool) {
+    let (url_tls, rest) = if let Some(s) = raw.strip_prefix("https://") {
+        (true, s)
+    } else if let Some(s) = raw.strip_prefix("http://") {
+        (false, s)
+    } else {
+        (false, raw)
+    };
+    let host_port = rest.split('/').next().unwrap_or(rest);
+    let host = if host_port.starts_with('[') {
+        host_port
+            .split(']')
+            .next()
+            .unwrap_or(host_port)
+            .trim_start_matches('[')
+            .to_string()
+    } else {
+        host_port
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(host_port)
+            .to_string()
+    };
+    let addr = host_port
+        .parse::<SocketAddr>()
+        .or_else(|_| {
+            host_port
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut it| it.next())
+                .ok_or_else(|| format!("invalid --server '{raw}'"))
+        })
+        .expect("invalid --server host:port");
+    (addr, host, url_tls)
 }
 
 fn detect_outbound_ip(target: SocketAddr) -> IpAddr {

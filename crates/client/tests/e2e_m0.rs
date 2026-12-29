@@ -171,3 +171,81 @@ fn m3_bearer_token_auth_rejects_invalid_and_accepts_valid() {
     conn.shutdown();
     server.stop();
 }
+
+#[test]
+fn m4_tls_self_signed_signaling_and_auth() {
+    use seam_client::webrtc::{ConnectOptions, TlsClientConfig};
+    use seam_server::TlsServerConfig;
+
+    str0m::crypto::from_feature_flags().install_process_default();
+
+    let cfg = ServerConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        advertise_ip: Some("127.0.0.1".parse().unwrap()),
+        fps: 15,
+        auth_token: Some("seam-tls-secret".into()),
+        tls: Some(TlsServerConfig::SelfSigned { sans: Vec::new() }),
+        ..Default::default()
+    };
+    let server = spawn_server(cfg).expect("start TLS signaling server");
+    let local_ip = "127.0.0.1".parse().unwrap();
+
+    // 1. Default strict verification must reject the self-signed certificate.
+    let strict_opts = ConnectOptions {
+        auth_token: Some("seam-tls-secret".into()),
+        tls: Some(TlsClientConfig {
+            server_name: "127.0.0.1".into(),
+            ca_cert_path: None,
+            insecure_skip_verify: false,
+        }),
+        mic_enabled: false,
+    };
+    assert!(
+        ClientConnection::connect_with_options(server.addr, local_ip, &strict_opts).is_err(),
+        "strict TLS verification should reject self-signed cert"
+    );
+
+    // 2. Wrong Bearer token over HTTPS must still return 401.
+    let wrong_tok_opts = ConnectOptions {
+        auth_token: Some("wrong-token".into()),
+        tls: Some(TlsClientConfig {
+            server_name: "127.0.0.1".into(),
+            ca_cert_path: None,
+            insecure_skip_verify: true,
+        }),
+        mic_enabled: false,
+    };
+    let err = ClientConnection::connect_with_options(server.addr, local_ip, &wrong_tok_opts)
+        .err()
+        .expect("wrong token over TLS should fail");
+    assert!(err.contains("401"), "expected 401 over TLS, got: {err}");
+
+    // 3. Valid token + insecure self-signed TLS should complete WebRTC handshake and deliver AtlasLayout.
+    let ok_opts = ConnectOptions {
+        auth_token: Some("seam-tls-secret".into()),
+        tls: Some(TlsClientConfig {
+            server_name: "127.0.0.1".into(),
+            ca_cert_path: None,
+            insecure_skip_verify: true,
+        }),
+        mic_enabled: false,
+    };
+    let conn = ClientConnection::connect_with_options(server.addr, local_ip, &ok_opts)
+        .expect("TLS signaling with valid token should succeed");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut got_layout = false;
+    while Instant::now() < deadline {
+        if let Ok(ClientEvent::Control(S2C::AtlasLayout { slots, .. })) =
+            conn.events.recv_timeout(Duration::from_millis(200))
+        {
+            if !slots.is_empty() {
+                got_layout = true;
+                break;
+            }
+        }
+    }
+    conn.shutdown();
+    server.stop();
+    assert!(got_layout, "did not receive AtlasLayout over TLS-signaled WebRTC session");
+}
