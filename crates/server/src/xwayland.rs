@@ -83,6 +83,8 @@ mod imp {
         WindowUnmapped {
             xid: u32,
         },
+        /// Xwayland process exited or its `-wm` connection closed; clear all XWayland windows.
+        Disconnected,
     }
 
     /// Commands sent from the Wayland compositor thread to the XWayland X11 WM thread.
@@ -619,6 +621,7 @@ mod imp {
                     Ok(None) => break,
                     Err(e) => {
                         tracing::warn!("Xwayland WM connection error: {e}");
+                        let _ = event_tx.send(XWaylandEvent::Disconnected);
                         let _ = child.kill();
                         let _ = child.wait();
                         return;
@@ -629,6 +632,7 @@ mod imp {
             thread::sleep(Duration::from_millis(8));
         }
 
+        let _ = event_tx.send(XWaylandEvent::Disconnected);
         let _ = child.kill();
         let _ = child.wait();
         tracing::info!("seam-xwayland stopped ({display_name})");
