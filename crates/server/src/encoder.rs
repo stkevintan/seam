@@ -49,18 +49,44 @@ pub fn create_encoder(
     bitrate_bps: u32,
 ) -> Result<Box<dyn VideoEncoder>, String> {
     match kind {
-        EncoderKind::Nvenc => Ok(Box::new(NvencEncoder::new(w, h, fps, bitrate_bps)?)),
+        EncoderKind::Nvenc => {
+            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+            match crate::nvenc_native::NvencNativeEncoder::new(w, h, fps, bitrate_bps) {
+                Ok(enc) => {
+                    tracing::info!("video encoder: nvenc-native (direct CUDA/NVENC hardware)");
+                    return Ok(Box::new(enc));
+                }
+                Err(reason) => {
+                    tracing::info!(
+                        "nvenc-native unavailable ({reason}); falling back to ffmpeg h264_nvenc"
+                    );
+                }
+            }
+            Ok(Box::new(NvencEncoder::new(w, h, fps, bitrate_bps)?))
+        }
         EncoderKind::OpenH264 => Ok(Box::new(OpenH264Encoder::new(w, h, fps, bitrate_bps)?)),
-        EncoderKind::Auto => match NvencEncoder::probe_and_new(w, h, fps, bitrate_bps) {
-            Ok(enc) => {
-                tracing::info!("video encoder: h264_nvenc (GPU hardware)");
-                Ok(Box::new(enc))
+        EncoderKind::Auto => {
+            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+            match crate::nvenc_native::NvencNativeEncoder::new(w, h, fps, bitrate_bps) {
+                Ok(enc) => {
+                    tracing::info!("video encoder: nvenc-native (direct CUDA/NVENC hardware)");
+                    return Ok(Box::new(enc));
+                }
+                Err(reason) => {
+                    tracing::info!("nvenc-native unavailable ({reason}); trying ffmpeg h264_nvenc");
+                }
             }
-            Err(reason) => {
-                tracing::info!("NVENC unavailable ({reason}); falling back to OpenH264 (CPU)");
-                Ok(Box::new(OpenH264Encoder::new(w, h, fps, bitrate_bps)?))
+            match NvencEncoder::probe_and_new(w, h, fps, bitrate_bps) {
+                Ok(enc) => {
+                    tracing::info!("video encoder: h264_nvenc (ffmpeg GPU hardware)");
+                    Ok(Box::new(enc))
+                }
+                Err(reason) => {
+                    tracing::info!("NVENC unavailable ({reason}); falling back to OpenH264 (CPU)");
+                    Ok(Box::new(OpenH264Encoder::new(w, h, fps, bitrate_bps)?))
+                }
             }
-        },
+        }
     }
 }
 

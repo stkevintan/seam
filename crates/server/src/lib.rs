@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod dmabuf;
 pub mod encoder;
+pub mod nvenc_native;
 pub mod scene;
 pub mod session;
 pub mod signaling;
