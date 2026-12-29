@@ -44,8 +44,63 @@ impl DecodedFrame {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DecoderKind {
+    #[default]
+    Auto,
+    MediaFoundation,
+    OpenH264,
+}
+
+impl std::str::FromStr for DecoderKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(DecoderKind::Auto),
+            "mf" | "mediafoundation" | "mf-h264" | "hw" => Ok(DecoderKind::MediaFoundation),
+            "openh264" | "sw" | "software" => Ok(DecoderKind::OpenH264),
+            other => Err(format!(
+                "invalid --decoder '{other}' (expected auto|mf|openh264)"
+            )),
+        }
+    }
+}
+
 pub trait VideoDecoder: Send {
+    fn name(&self) -> &'static str;
     fn decode_annexb(&mut self, annexb: &[u8]) -> Result<Option<DecodedFrame>, String>;
+}
+
+/// Create the requested H.264 decoder backend.
+/// On Windows, `DecoderKind::Auto` prefers Media Foundation (`mf-h264`, D3D11 DXVA when available)
+/// and falls back cleanly to `OpenH264Decoder`.
+pub fn create_decoder(kind: DecoderKind) -> Result<Box<dyn VideoDecoder>, String> {
+    match kind {
+        DecoderKind::Auto => {
+            #[cfg(target_os = "windows")]
+            {
+                match crate::mf_decoder::MfH264Decoder::new() {
+                    Ok(dec) => return Ok(Box::new(dec)),
+                    Err(e) => {
+                        tracing::warn!("mf-h264 unavailable ({e}), falling back to OpenH264");
+                    }
+                }
+            }
+            Ok(Box::new(OpenH264Decoder::new()?))
+        }
+        DecoderKind::MediaFoundation => {
+            #[cfg(target_os = "windows")]
+            {
+                Ok(Box::new(crate::mf_decoder::MfH264Decoder::new()?))
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                Err("Media Foundation decoder is only supported on Windows".into())
+            }
+        }
+        DecoderKind::OpenH264 => Ok(Box::new(OpenH264Decoder::new()?)),
+    }
 }
 
 pub struct OpenH264Decoder {
@@ -60,6 +115,10 @@ impl OpenH264Decoder {
 }
 
 impl VideoDecoder for OpenH264Decoder {
+    fn name(&self) -> &'static str {
+        "openh264 (CPU)"
+    }
+
     fn decode_annexb(&mut self, annexb: &[u8]) -> Result<Option<DecodedFrame>, String> {
         let mut latest = None;
         let mut last_err: Option<String> = None;

@@ -22,7 +22,7 @@ use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, RtcConfig};
 
 use crate::audio::{AudioPlayer, MicCapture};
-use crate::decoder::{DecodedFrame, OpenH264Decoder, VideoDecoder};
+use crate::decoder::{create_decoder, DecodedFrame, DecoderKind};
 
 #[derive(Debug, Clone)]
 pub struct TlsClientConfig {
@@ -39,6 +39,7 @@ pub struct ConnectOptions {
     pub auth_token: Option<String>,
     pub tls: Option<TlsClientConfig>,
     pub mic_enabled: bool,
+    pub decoder: DecoderKind,
 }
 
 #[derive(Debug)]
@@ -69,6 +70,7 @@ impl ClientConnection {
             auth_token: auth_token.map(str::to_string),
             tls: None,
             mic_enabled: false,
+            decoder: DecoderKind::Auto,
         };
         Self::connect_with_options(server_addr, local_ip, &opts)
     }
@@ -78,6 +80,11 @@ impl ClientConnection {
         local_ip: IpAddr,
         opts: &ConnectOptions,
     ) -> Result<Self, String> {
+        #[cfg(not(target_os = "windows"))]
+        if opts.decoder == DecoderKind::MediaFoundation {
+            return Err("mf-h264 decoder is only supported on Windows".to_string());
+        }
+
         let (ev_tx, ev_rx) = mpsc::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -129,6 +136,8 @@ impl ClientConnection {
             .map_err(|e| format!("accept_answer failed: {e}"))?;
 
         let mic_enabled = opts.mic_enabled;
+        let decoder_kind = opts.decoder;
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let join = std::thread::Builder::new()
             .name("seam-client-webrtc".into())
             .spawn(move || {
@@ -142,6 +151,8 @@ impl ClientConnection {
                     pointer_id,
                     bulk_id,
                     mic_enabled,
+                    decoder_kind,
+                    init_tx,
                     ev_tx,
                     cmd_rx,
                     stop_clone,
@@ -149,12 +160,22 @@ impl ClientConnection {
             })
             .map_err(|e| e.to_string())?;
 
-        Ok(Self {
-            events: ev_rx,
-            cmd_tx,
-            stop,
-            join: Some(join),
-        })
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                events: ev_rx,
+                cmd_tx,
+                stop,
+                join: Some(join),
+            }),
+            Ok(Err(e)) => {
+                let _ = join.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = join.join();
+                Err("webrtc worker exited before decoder initialization completed".to_string())
+            }
+        }
     }
 
     pub fn send(&self, msg: C2S) {
@@ -193,14 +214,21 @@ fn run_client_loop(
     pointer_id: ChannelId,
     bulk_id: ChannelId,
     mic_enabled: bool,
+    decoder_kind: DecoderKind,
+    init_tx: mpsc::SyncSender<Result<(), String>>,
     ev_tx: Sender<ClientEvent>,
     cmd_rx: Receiver<(C2S, bool)>,
     stop: Arc<AtomicBool>,
 ) {
-    let mut decoder = match OpenH264Decoder::new() {
-        Ok(d) => d,
+    let mut decoder = match create_decoder(decoder_kind) {
+        Ok(d) => {
+            tracing::info!("video decoder backend: {}", d.name());
+            let _ = init_tx.send(Ok(()));
+            d
+        }
         Err(e) => {
             tracing::error!("{e}");
+            let _ = init_tx.send(Err(e));
             return;
         }
     };

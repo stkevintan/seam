@@ -2,6 +2,7 @@ use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 
 use seam_client::app::{run_gui, ConnectConfig};
+use seam_client::decoder::DecoderKind;
 use seam_client::webrtc::{ClientConnection, ConnectOptions, TlsClientConfig};
 
 fn main() {
@@ -22,6 +23,7 @@ fn main() {
     let mut tls_ca: Option<PathBuf> = None;
     let mut tls_insecure = false;
     let mut mic_enabled = false;
+    let mut decoder = DecoderKind::Auto;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -56,6 +58,11 @@ fn main() {
             }
             "--mic" => mic_enabled = true,
             "--software" => force_software = true,
+            "--decoder" => {
+                if let Some(v) = args.next() {
+                    decoder = v.parse().expect("invalid --decoder");
+                }
+            }
             _ => {}
         }
     }
@@ -76,6 +83,7 @@ fn main() {
         auth_token,
         tls,
         mic_enabled,
+        decoder,
     };
 
     let local_ip = local_ip.unwrap_or_else(|| detect_outbound_ip(server));

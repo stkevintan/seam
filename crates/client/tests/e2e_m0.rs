@@ -198,7 +198,7 @@ fn m4_tls_self_signed_signaling_and_auth() {
             ca_cert_path: None,
             insecure_skip_verify: false,
         }),
-        mic_enabled: false,
+        ..Default::default()
     };
     assert!(
         ClientConnection::connect_with_options(server.addr, local_ip, &strict_opts).is_err(),
@@ -213,7 +213,7 @@ fn m4_tls_self_signed_signaling_and_auth() {
             ca_cert_path: None,
             insecure_skip_verify: true,
         }),
-        mic_enabled: false,
+        ..Default::default()
     };
     let err = ClientConnection::connect_with_options(server.addr, local_ip, &wrong_tok_opts)
         .err()
@@ -228,7 +228,7 @@ fn m4_tls_self_signed_signaling_and_auth() {
             ca_cert_path: None,
             insecure_skip_verify: true,
         }),
-        mic_enabled: false,
+        ..Default::default()
     };
     let conn = ClientConnection::connect_with_options(server.addr, local_ip, &ok_opts)
         .expect("TLS signaling with valid token should succeed");
