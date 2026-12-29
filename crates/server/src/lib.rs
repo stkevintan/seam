@@ -23,6 +23,8 @@ pub struct ServerConfig {
     pub listen_addr: SocketAddr,
     /// Explicit ICE candidate IP to advertise; `None` auto-detects from the signaling socket's local IP.
     pub advertise_ip: Option<std::net::IpAddr>,
+    /// Optional inclusive UDP port range for WebRTC media sockets (e.g. `58181..=58190` behind cloud NSGs).
+    pub udp_port_range: Option<(u16, u16)>,
     pub mode: CaptureMode,
     pub encoder: EncoderKind,
     pub atlas_w: u16,
@@ -36,6 +38,7 @@ impl Default for ServerConfig {
         Self {
             listen_addr: "0.0.0.0:9000".parse().unwrap(),
             advertise_ip: None,
+            udp_port_range: None,
             mode: CaptureMode::Demo,
             encoder: EncoderKind::Auto,
             atlas_w: 1280,

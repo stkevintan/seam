@@ -30,6 +30,21 @@ fn main() {
                     config.advertise_ip = Some(v.parse::<IpAddr>().expect("invalid --advertise-ip"));
                 }
             }
+            "--udp-port-range" => {
+                if let Some(v) = args.next() {
+                    let (s, e) = if let Some((a, b)) = v.split_once('-') {
+                        (
+                            a.parse::<u16>().expect("invalid --udp-port-range start"),
+                            b.parse::<u16>().expect("invalid --udp-port-range end"),
+                        )
+                    } else {
+                        let p = v.parse::<u16>().expect("invalid --udp-port-range port");
+                        (p, p)
+                    };
+                    assert!(s > 0 && s <= e, "invalid --udp-port-range {s}-{e}");
+                    config.udp_port_range = Some((s, e));
+                }
+            }
             "--mode" => {
                 if let Some(v) = args.next() {
                     mode_str = v;

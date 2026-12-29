@@ -69,16 +69,16 @@ fn handle_http(mut stream: TcpStream, config: ServerConfig) -> Result<(), String
     let offer_sdp = strip_colliding_local_candidates(&raw_offer_sdp, peer_ip);
     let offer = SdpOffer::from_sdp_string(&offer_sdp).map_err(|e| format!("bad offer: {e}"))?;
 
+    let local_if_ip = stream
+        .local_addr()
+        .map(|a| a.ip())
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
     let bind_ip = match config.advertise_ip {
-        Some(ip) => ip,
-        None => stream
-            .local_addr()
-            .map(|a| a.ip())
-            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+        Some(ip) if UdpSocket::bind((ip, 0)).is_ok() => ip,
+        _ => local_if_ip,
     };
-    let socket = UdpSocket::bind((bind_ip, 0)).map_err(|e| e.to_string())?;
+    let socket = bind_udp_socket(bind_ip, config.udp_port_range)?;
     let local_addr = socket.local_addr().map_err(|e| e.to_string())?;
-    tracing::info!("new WebRTC session bound on UDP {local_addr}");
 
     let initial_bps = (config.bitrate_bps as u64).max(500_000);
     let mut rtc = RtcConfig::new()
@@ -87,8 +87,23 @@ fn handle_http(mut stream: TcpStream, config: ServerConfig) -> Result<(), String
         .build(Instant::now());
     rtc.bwe()
         .set_bitrate(Bitrate::ZERO, Bitrate::bps(initial_bps));
-    let candidate = Candidate::host(local_addr, "udp").map_err(|e| e.to_string())?;
-    rtc.add_local_candidate(candidate);
+    let host_cand = Candidate::host(local_addr, "udp").map_err(|e| e.to_string())?;
+    rtc.add_local_candidate(host_cand);
+    if let Some(adv_ip) = config.advertise_ip {
+        if adv_ip != local_addr.ip() {
+            let pub_addr = std::net::SocketAddr::new(adv_ip, local_addr.port());
+            let srflx =
+                Candidate::server_reflexive(pub_addr, local_addr, "udp").map_err(|e| e.to_string())?;
+            rtc.add_local_candidate(srflx);
+            tracing::info!(
+                "new WebRTC session bound on UDP {local_addr} (advertising srflx {pub_addr})"
+            );
+        } else {
+            tracing::info!("new WebRTC session bound on UDP {local_addr}");
+        }
+    } else {
+        tracing::info!("new WebRTC session bound on UDP {local_addr}");
+    }
 
     let answer = rtc
         .sdp_api()
@@ -136,4 +151,26 @@ fn strip_colliding_local_candidates(sdp: &str, peer_ip: Option<std::net::IpAddr>
         out.push_str(line);
     }
     out
+}
+
+fn bind_udp_socket(
+    bind_ip: std::net::IpAddr,
+    port_range: Option<(u16, u16)>,
+) -> Result<UdpSocket, String> {
+    match port_range {
+        Some((start, end)) => {
+            let mut last_err = None;
+            for port in start..=end {
+                match UdpSocket::bind((bind_ip, port)) {
+                    Ok(sock) => return Ok(sock),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Err(format!(
+                "no free UDP port on {bind_ip} in range {start}-{end}: {:?}",
+                last_err
+            ))
+        }
+        None => UdpSocket::bind((bind_ip, 0)).map_err(|e| e.to_string()),
+    }
 }
