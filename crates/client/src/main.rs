@@ -37,7 +37,10 @@ fn main() {
     }
 
     let local_ip = local_ip.unwrap_or_else(|| detect_outbound_ip(server));
-    tracing::info!("connecting to seam-server at {server} from local IP {local_ip} ...");
+    tracing::info!(
+        "seam-client {} (ime-fix-v2) connecting to seam-server at {server} from local IP {local_ip} ...",
+        env!("CARGO_PKG_VERSION")
+    );
     let conn = ClientConnection::connect(server, local_ip).expect("WebRTC connection failed");
     run_gui(conn, force_software).expect("GUI exited with error");
 }
