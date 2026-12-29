@@ -5,6 +5,7 @@ pub mod session;
 pub mod signaling;
 pub mod source;
 pub mod x11_source;
+pub mod x11_wm;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -74,6 +75,7 @@ pub struct ServerHandle {
     pub addr: SocketAddr,
     stop: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
+    wm_join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ServerHandle {
@@ -82,6 +84,9 @@ impl ServerHandle {
         // Poke the listener so accept() unblocks immediately.
         let _ = std::net::TcpStream::connect(self.addr);
         if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+        if let Some(j) = self.wm_join.take() {
             let _ = j.join();
         }
     }
@@ -95,6 +100,10 @@ pub fn spawn_server(config: ServerConfig) -> std::io::Result<ServerHandle> {
         None => None,
     };
     let stop = Arc::new(AtomicBool::new(false));
+    let wm_join = match &config.mode {
+        CaptureMode::X11 { display } => x11_wm::spawn_rootless_wm(display.clone(), stop.clone()),
+        CaptureMode::Demo => None,
+    };
     let stop_clone = stop.clone();
 
     let join = std::thread::Builder::new()
@@ -107,5 +116,6 @@ pub fn spawn_server(config: ServerConfig) -> std::io::Result<ServerHandle> {
         addr,
         stop,
         join: Some(join),
+        wm_join,
     })
 }

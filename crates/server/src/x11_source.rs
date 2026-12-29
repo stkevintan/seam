@@ -792,6 +792,18 @@ impl X11CompositeSource {
         let _ = self
             .conn
             .set_input_focus(InputFocus::PARENT, focus_target, x11rb::CURRENT_TIME);
+        let active_ev = ClientMessageEvent::new(
+            32,
+            focus_target,
+            self.atoms.net_active_window,
+            [2, x11rb::CURRENT_TIME, 0, 0, 0],
+        );
+        let _ = self.conn.send_event(
+            false,
+            self.root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            active_ev,
+        );
     }
 
     fn warp_pointer_to_window(&self, xwin: Window, x: f32, y: f32) {
