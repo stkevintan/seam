@@ -792,6 +792,18 @@ impl X11CompositeSource {
         let _ = self
             .conn
             .set_input_focus(InputFocus::PARENT, focus_target, x11rb::CURRENT_TIME);
+        let active_ev = ClientMessageEvent::new(
+            32,
+            focus_target,
+            self.atoms.net_active_window,
+            [2, x11rb::CURRENT_TIME, 0, 0, 0],
+        );
+        let _ = self.conn.send_event(
+            false,
+            self.root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            active_ev,
+        );
     }
 
     fn warp_pointer_to_window(&self, xwin: Window, x: f32, y: f32) {
@@ -958,7 +970,28 @@ impl WindowSource for X11CompositeSource {
                 }
                 Event::PropertyNotify(e) => {
                     if e.window == self.root && e.atom == self.atoms.net_active_window {
-                        self.focused_window = None;
+                        let active = self
+                            .conn
+                            .get_property(
+                                false,
+                                self.root,
+                                self.atoms.net_active_window,
+                                AtomEnum::WINDOW,
+                                0,
+                                1,
+                            )
+                            .ok()
+                            .and_then(|c| c.reply().ok())
+                            .and_then(|r| r.value32().and_then(|mut it| it.next()))
+                            .filter(|&w| w != 0);
+                        self.focused_window = active.and_then(|active_win| {
+                            let frame_win = self
+                                .client_to_frame
+                                .get(&active_win)
+                                .copied()
+                                .unwrap_or(active_win);
+                            self.windows.contains_key(&frame_win).then_some(frame_win)
+                        });
                     } else if e.atom == self.atoms.net_wm_name
                         || e.atom == AtomEnum::WM_NAME.into()
                     {
