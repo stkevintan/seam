@@ -61,6 +61,12 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
     let frame_interval = Duration::from_secs_f64(1.0 / config.fps.max(1) as f64);
     let mut next_frame_at = Instant::now() + frame_interval;
     let session_start = Instant::now();
+    let mut last_stats_at = Instant::now();
+    let mut stat_frames: u64 = 0;
+    let mut stat_write_err: u64 = 0;
+    let mut stat_pli_rx: u64 = 0;
+    let mut stat_max_au: usize = 0;
+    let mut last_bwe: Option<String> = None;
     let local_addr = socket.local_addr().unwrap();
     let mut buf = vec![0u8; 65536];
 
@@ -121,8 +127,13 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
                                             * 90_000.0) as u64;
                                     let time =
                                         MediaTime::new(pts_90k, str0m::media::Frequency::NINETY_KHZ);
+                                    let au_len = au.len();
+                                    stat_max_au = stat_max_au.max(au_len);
                                     if let Err(e) = writer.write(pt, now, time, au) {
+                                        stat_write_err += 1;
                                         tracing::debug!("video write skipped: {e}");
+                                    } else {
+                                        stat_frames += 1;
                                     }
                                 }
                             }
@@ -130,6 +141,21 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
                     }
                     Err(e) => tracing::warn!("encode error: {e}"),
                 }
+            }
+            if now.saturating_duration_since(last_stats_at) >= Duration::from_secs(5) {
+                tracing::info!(
+                    "video stats (5s): frames={} max_au={}B write_err={} pli_rx={} bwe={:?}",
+                    stat_frames,
+                    stat_max_au,
+                    stat_write_err,
+                    stat_pli_rx,
+                    last_bwe
+                );
+                stat_frames = 0;
+                stat_write_err = 0;
+                stat_pli_rx = 0;
+                stat_max_au = 0;
+                last_stats_at = now;
             }
         }
 
@@ -155,7 +181,11 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
                         audio_mid = Some(m.mid);
                     }
                     Event::KeyframeRequest(_) => {
+                        stat_pli_rx += 1;
                         encoder.force_keyframe();
+                    }
+                    Event::EgressBitrateEstimate(bwe) => {
+                        last_bwe = Some(format!("{bwe:?}"));
                     }
                     Event::ChannelOpen(cid, label) => {
                         tracing::info!("datachannel open: {label} ({cid:?})");

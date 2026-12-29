@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::io::{BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, RateControlMode};
 use openh264::formats::YUVBuffer;
@@ -275,7 +275,7 @@ fn spawn_nvenc_ffmpeg(
     let fps_s = fps.max(1).to_string();
     let gop = fps.max(1).to_string();
     let br = bitrate_bps.to_string();
-    let bufsize = (bitrate_bps / 2).max(500_000).to_string();
+    let bufsize = (bitrate_bps / 3).max(250_000).to_string();
 
     let mut child = Command::new("ffmpeg")
         .args([

@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use str0m::bwe::Bitrate;
 use str0m::change::SdpOffer;
 use str0m::{Candidate, RtcConfig};
 
@@ -79,7 +80,13 @@ fn handle_http(mut stream: TcpStream, config: ServerConfig) -> Result<(), String
     let local_addr = socket.local_addr().map_err(|e| e.to_string())?;
     tracing::info!("new WebRTC session bound on UDP {local_addr}");
 
-    let mut rtc = RtcConfig::new().build(Instant::now());
+    let initial_bps = (config.bitrate_bps as u64).max(500_000);
+    let mut rtc = RtcConfig::new()
+        .enable_bwe(Some(Bitrate::bps(initial_bps)))
+        .set_mtu(1100..=1200)
+        .build(Instant::now());
+    rtc.bwe()
+        .set_bitrate(Bitrate::ZERO, Bitrate::bps(initial_bps));
     let candidate = Candidate::host(local_addr, "udp").map_err(|e| e.to_string())?;
     rtc.add_local_candidate(candidate);
 
