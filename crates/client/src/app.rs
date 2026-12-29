@@ -11,7 +11,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
 
 use crate::keymap::winit_keycode_to_evdev;
@@ -56,6 +56,8 @@ struct SeamApp {
     ime_composing: bool,
     /// Physical keys suppressed on press by the OS IME so their matching release is also suppressed.
     suppressed_keys: HashSet<KeyCode>,
+    /// Current OS modifier state (so Ctrl/Alt/Super shortcuts are never suppressed as IME keys).
+    modifiers: ModifiersState,
 }
 
 impl SeamApp {
@@ -88,6 +90,7 @@ impl SeamApp {
             last_cursor: HashMap::new(),
             ime_composing: false,
             suppressed_keys: HashSet::new(),
+            modifiers: ModifiersState::empty(),
         }
     }
 
@@ -545,10 +548,20 @@ impl ApplicationHandler for SeamApp {
                     dy,
                 });
             }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.modifiers = mods.state();
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
-                    let is_ime_key =
-                        self.ime_composing || matches!(event.logical_key, Key::Named(NamedKey::Process));
+                    let has_shortcut_mod = self.modifiers.control_key()
+                        || self.modifiers.alt_key()
+                        || self.modifiers.super_key();
+                    let is_ime_key = !has_shortcut_mod
+                        && (self.ime_composing
+                            || matches!(
+                                event.logical_key,
+                                Key::Named(NamedKey::Process) | Key::Unidentified(_)
+                            ));
                     match event.state {
                         ElementState::Pressed if is_ime_key => {
                             self.suppressed_keys.insert(code);
@@ -572,6 +585,7 @@ impl ApplicationHandler for SeamApp {
                 if !focused {
                     self.ime_composing = false;
                     self.suppressed_keys.clear();
+                    self.modifiers = ModifiersState::empty();
                 }
                 self.conn.send(C2S::WindowFocus {
                     win_id: remote_id,
@@ -579,6 +593,9 @@ impl ApplicationHandler for SeamApp {
                 });
             }
             WindowEvent::Ime(ime) => match ime {
+                Ime::Enabled => {
+                    self.ime_composing = true;
+                }
                 Ime::Commit(text) => {
                     self.ime_composing = false;
                     if !text.is_empty() {
@@ -601,7 +618,6 @@ impl ApplicationHandler for SeamApp {
                     self.ime_composing = false;
                     self.suppressed_keys.clear();
                 }
-                _ => {}
             },
             WindowEvent::DroppedFile(path) => {
                 if let Ok(bytes) = std::fs::read(&path) {
