@@ -403,10 +403,13 @@ impl SeamApp {
             } => {
                 if let Some(win) = self.windows_by_remote.get(&win_id) {
                     win.set_ime_allowed(enabled);
-                    if let Some((x, y, w, h)) = cursor_rect {
+                    if cursor_rect.w > 0 || cursor_rect.h > 0 {
                         win.set_ime_cursor_area(
-                            LogicalPosition::new(x as f64, y as f64),
-                            LogicalSize::new(w.max(1) as f64, h.max(1) as f64),
+                            LogicalPosition::new(cursor_rect.x as f64, cursor_rect.y as f64),
+                            LogicalSize::new(
+                                cursor_rect.w.max(1) as f64,
+                                cursor_rect.h.max(1) as f64,
+                            ),
                         );
                     }
                 }
