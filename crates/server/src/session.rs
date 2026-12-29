@@ -17,6 +17,7 @@ use crate::audio::{spawn_pulse_pcmu_capture, spawn_pulse_pcmu_mic_sink};
 use crate::encoder::{create_encoder, EncodedFrame};
 use crate::scene::DemoScene;
 use crate::source::WindowSource;
+use crate::wayland_source::{WaylandCompositorHandle, WaylandWindowSource};
 use crate::x11_source::X11CompositeSource;
 use crate::{CaptureMode, ServerConfig};
 
@@ -112,7 +113,12 @@ impl Drop for AsyncEncoder {
     }
 }
 
-pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
+pub fn run_session(
+    mut rtc: Rtc,
+    socket: UdpSocket,
+    config: ServerConfig,
+    wayland: Option<WaylandCompositorHandle>,
+) {
     let encoder = match create_encoder(
         config.encoder,
         config.atlas_w as usize,
@@ -144,6 +150,19 @@ pub fn run_session(mut rtc: Rtc, socket: UdpSocket, config: ServerConfig) {
                 Ok(src) => Box::new(src),
                 Err(err) => {
                     tracing::error!("X11 capture backend init failed: {err}");
+                    return;
+                }
+            }
+        }
+        CaptureMode::Wayland { .. } => {
+            let Some(handle) = wayland else {
+                tracing::error!("Wayland capture backend missing compositor handle");
+                return;
+            };
+            match WaylandWindowSource::attach(handle, config.atlas_w, config.atlas_h) {
+                Ok(src) => Box::new(src),
+                Err(err) => {
+                    tracing::error!("Wayland capture backend init failed: {err}");
                     return;
                 }
             }

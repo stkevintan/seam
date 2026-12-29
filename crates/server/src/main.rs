@@ -21,6 +21,7 @@ fn main() {
     }
     let mut mode_str = String::from("demo");
     let mut display: Option<String> = None;
+    let mut wayland_socket: Option<String> = None;
     let mut atlas_override = false;
     let mut tls_cert: Option<PathBuf> = None;
     let mut tls_key: Option<PathBuf> = None;
@@ -63,6 +64,13 @@ fn main() {
             "--display" => {
                 if let Some(v) = args.next() {
                     display = Some(v);
+                }
+            }
+            "--wayland-socket" => {
+                if let Some(v) = args.next() {
+                    if !v.is_empty() {
+                        wayland_socket = Some(v);
+                    }
                 }
             }
             "--atlas" => {
@@ -145,8 +153,17 @@ fn main() {
             }
             CaptureMode::X11 { display }
         }
+        "wayland" => {
+            if !atlas_override {
+                config.atlas_w = 1920;
+                config.atlas_h = 1080;
+            }
+            CaptureMode::Wayland {
+                socket: wayland_socket,
+            }
+        }
         "demo" => CaptureMode::Demo,
-        other => panic!("unknown --mode {other:?} (expected 'demo' or 'x11')"),
+        other => panic!("unknown --mode {other:?} (expected 'demo', 'x11', or 'wayland')"),
     };
 
     tracing::info!(
