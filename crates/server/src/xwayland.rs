@@ -384,9 +384,6 @@ mod imp {
                 return;
             }
         };
-        if let Ok(mut g) = display_slot.lock() {
-            *g = Some(display_name.clone());
-        }
         tracing::info!(
             "seam-xwayland listening on DISPLAY={display_name} (rootless, bridged to WAYLAND_DISPLAY={wayland_socket_name})"
         );
@@ -499,6 +496,19 @@ mod imp {
             );
         }
         let _ = conn.flush();
+
+        struct DisplaySlotGuard(Arc<Mutex<Option<String>>>);
+        impl Drop for DisplaySlotGuard {
+            fn drop(&mut self) {
+                if let Ok(mut g) = self.0.lock() {
+                    *g = None;
+                }
+            }
+        }
+        if let Ok(mut g) = display_slot.lock() {
+            *g = Some(display_name.clone());
+        }
+        let _display_guard = DisplaySlotGuard(display_slot);
 
         let mut override_redirects: HashMap<u32, bool> = HashMap::new();
 
@@ -664,9 +674,6 @@ mod imp {
             thread::sleep(Duration::from_millis(8));
         }
 
-        if let Ok(mut g) = display_slot.lock() {
-            *g = None;
-        }
         let _ = event_tx.send(XWaylandEvent::Disconnected);
         let _ = child.kill();
         let _ = child.wait();

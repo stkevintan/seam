@@ -268,7 +268,7 @@ fn e2e_session_manager_launcher_url_routing_and_reconnect() {
     fs::write(
         &desktop_file,
         format!(
-            "[Desktop Entry]\nType=Application\nName=Seam E2E Test App\nGenericName=E2E Launcher\nCategories=Utility;\nExec=/bin/sh -c 'echo launched > \"{}\"'\n",
+            "[Desktop Entry]\nType=Application\nName=Seam E2E Test App\nGenericName=E2E Launcher\nCategories=Utility;\nExec=/bin/sh -c 'echo \"launched WAYLAND_DISPLAY=$WAYLAND_DISPLAY\" > \"{}\"'\n",
             launch_marker.display()
         ),
     )
@@ -321,13 +321,21 @@ fn e2e_session_manager_launcher_url_routing_and_reconnect() {
     assert!(connected1, "client 1 did not emit ClientEvent::Connected");
     assert!(saw_app, "S2C::AppList did not advertise seam-e2e-app.desktop");
 
-    // Launch remote .desktop app via C2S::LaunchApp and confirm it executed.
+    // Launch remote .desktop app via C2S::LaunchApp and confirm it executed with the auto-allocated WAYLAND_DISPLAY.
+    let expected_wayland = server
+        .wayland_socket
+        .clone()
+        .expect("server should expose auto-allocated wayland_socket");
     conn1.send(C2S::LaunchApp {
         id: "seam-e2e-app.desktop".into(),
     });
     assert!(
-        wait_for_file_contains(&launch_marker, "launched", Duration::from_secs(5)),
-        "C2S::LaunchApp did not execute seam-e2e-app.desktop"
+        wait_for_file_contains(
+            &launch_marker,
+            &format!("launched WAYLAND_DISPLAY={expected_wayland}"),
+            Duration::from_secs(5),
+        ),
+        "C2S::LaunchApp did not execute seam-e2e-app.desktop with WAYLAND_DISPLAY={expected_wayland}"
     );
 
     // 1) Public URL -> forwarded to Client 1 via S2C::OpenUrl.

@@ -124,7 +124,11 @@ impl ServerHandle {
     }
 }
 
-pub(crate) fn session_env_overrides(mode: &CaptureMode, socket_path: &std::path::Path) -> Vec<(String, String)> {
+pub(crate) fn session_env_overrides(
+    mode: &CaptureMode,
+    socket_path: &std::path::Path,
+    wayland_socket: Option<&str>,
+) -> Vec<(String, String)> {
     let mut env = vec![(
         "SEAM_OPEN_URL_SOCKET".to_string(),
         socket_path.to_string_lossy().to_string(),
@@ -133,10 +137,13 @@ pub(crate) fn session_env_overrides(mode: &CaptureMode, socket_path: &std::path:
         CaptureMode::X11 { display: Some(d) } => {
             env.push(("DISPLAY".to_string(), d.clone()));
         }
-        CaptureMode::Wayland {
-            socket: Some(s), ..
-        } => {
-            env.push(("WAYLAND_DISPLAY".to_string(), s.clone()));
+        CaptureMode::Wayland { socket, .. } => {
+            let resolved = wayland_socket
+                .filter(|s| !s.is_empty())
+                .or_else(|| socket.as_deref().filter(|s| !s.is_empty()));
+            if let Some(s) = resolved {
+                env.push(("WAYLAND_DISPLAY".to_string(), s.to_string()));
+            }
         }
         _ => {}
     }
@@ -166,12 +173,11 @@ pub fn spawn_server(config: ServerConfig) -> std::io::Result<ServerHandle> {
         .as_ref()
         .and_then(|h| h.socket_name().map(String::from));
     let url_hub = url_router::UrlForwardHub::new(config.url_routing.clone());
-    let mut env_overrides = session_env_overrides(&config.mode, url_hub.socket_path());
-    if let Some(ref sock) = wayland_socket {
-        if !env_overrides.iter().any(|(k, _)| k == "WAYLAND_DISPLAY") {
-            env_overrides.push(("WAYLAND_DISPLAY".to_string(), sock.clone()));
-        }
-    }
+    let env_overrides = session_env_overrides(
+        &config.mode,
+        url_hub.socket_path(),
+        wayland_socket.as_deref(),
+    );
     let url_join = if matches!(config.mode, CaptureMode::Demo) {
         None
     } else {
