@@ -47,6 +47,12 @@ struct Atoms {
     xembed_info: Atom,
     motif_wm_hints: Atom,
     net_wm_moveresize: Atom,
+    wm_change_state: Atom,
+    net_wm_state: Atom,
+    net_wm_state_maximized_horz: Atom,
+    net_wm_state_maximized_vert: Atom,
+    net_wm_state_fullscreen: Atom,
+    net_wm_state_hidden: Atom,
 }
 
 impl Atoms {
@@ -77,6 +83,12 @@ impl Atoms {
             xembed_info: intern(b"_XEMBED_INFO")?,
             motif_wm_hints: intern(b"_MOTIF_WM_HINTS")?,
             net_wm_moveresize: intern(b"_NET_WM_MOVERESIZE")?,
+            wm_change_state: intern(b"WM_CHANGE_STATE")?,
+            net_wm_state: intern(b"_NET_WM_STATE")?,
+            net_wm_state_maximized_horz: intern(b"_NET_WM_STATE_MAXIMIZED_HORZ")?,
+            net_wm_state_maximized_vert: intern(b"_NET_WM_STATE_MAXIMIZED_VERT")?,
+            net_wm_state_fullscreen: intern(b"_NET_WM_STATE_FULLSCREEN")?,
+            net_wm_state_hidden: intern(b"_NET_WM_STATE_HIDDEN")?,
         })
     }
 }
@@ -1430,43 +1442,96 @@ impl WindowSource for X11CompositeSource {
                     }
                 }
                 Event::ClientMessage(ev) => {
+                    let frame_win = self
+                        .client_to_frame
+                        .get(&ev.window)
+                        .copied()
+                        .unwrap_or(ev.window);
+                    if !self.windows.contains_key(&frame_win) {
+                        continue;
+                    }
                     if ev.type_ == self.atoms.net_wm_moveresize {
                         let data = ev.data.as_data32();
                         let direction = data[2];
-                        let frame_win = self
-                            .client_to_frame
-                            .get(&ev.window)
-                            .copied()
-                            .unwrap_or(ev.window);
-                        if self.windows.contains_key(&frame_win) {
-                            if direction == 8 {
-                                let _ = xtest::fake_input(
-                                    &self.conn,
-                                    xproto::BUTTON_RELEASE_EVENT,
-                                    1,
-                                    0,
-                                    self.root,
-                                    0,
-                                    0,
-                                    0,
-                                );
-                                let _ = self.conn.flush();
-                                events.push(S2C::WindowStartMove { win_id: frame_win });
-                            } else if direction <= 7 {
-                                let _ = xtest::fake_input(
-                                    &self.conn,
-                                    xproto::BUTTON_RELEASE_EVENT,
-                                    1,
-                                    0,
-                                    self.root,
-                                    0,
-                                    0,
-                                    0,
-                                );
-                                let _ = self.conn.flush();
-                                events.push(S2C::WindowStartResize {
+                        if direction == 8 {
+                            let _ = xtest::fake_input(
+                                &self.conn,
+                                xproto::BUTTON_RELEASE_EVENT,
+                                1,
+                                0,
+                                self.root,
+                                0,
+                                0,
+                                0,
+                            );
+                            let _ = self.conn.flush();
+                            events.push(S2C::WindowStartMove { win_id: frame_win });
+                        } else if direction <= 7 {
+                            let _ = xtest::fake_input(
+                                &self.conn,
+                                xproto::BUTTON_RELEASE_EVENT,
+                                1,
+                                0,
+                                self.root,
+                                0,
+                                0,
+                                0,
+                            );
+                            let _ = self.conn.flush();
+                            events.push(S2C::WindowStartResize {
+                                win_id: frame_win,
+                                direction: direction as u8,
+                            });
+                        }
+                    } else if ev.type_ == self.atoms.wm_change_state {
+                        let state = ev.data.as_data32()[0];
+                        if state == 3 {
+                            // ICCCM IconicState -> minimize native client window.
+                            events.push(S2C::WindowSetMinimized {
+                                win_id: frame_win,
+                                minimized: true,
+                            });
+                        } else if state == 1 {
+                            events.push(S2C::WindowSetMinimized {
+                                win_id: frame_win,
+                                minimized: false,
+                            });
+                        }
+                    } else if ev.type_ == self.atoms.net_wm_state {
+                        let data = ev.data.as_data32();
+                        let action = data[0];
+                        let p1 = data[1];
+                        let p2 = data[2];
+                        let is_max = |a: Atom| {
+                            a == self.atoms.net_wm_state_maximized_horz
+                                || a == self.atoms.net_wm_state_maximized_vert
+                                || a == self.atoms.net_wm_state_fullscreen
+                        };
+                        if is_max(p1) || is_max(p2) {
+                            let maximized = match action {
+                                0 => Some(Some(false)),
+                                1 => Some(Some(true)),
+                                2 => Some(None),
+                                _ => None,
+                            };
+                            if let Some(maximized) = maximized {
+                                events.push(S2C::WindowSetMaximized {
                                     win_id: frame_win,
-                                    direction: direction as u8,
+                                    maximized,
+                                });
+                            }
+                        } else if p1 == self.atoms.net_wm_state_hidden
+                            || p2 == self.atoms.net_wm_state_hidden
+                        {
+                            if action == 1 {
+                                events.push(S2C::WindowSetMinimized {
+                                    win_id: frame_win,
+                                    minimized: true,
+                                });
+                            } else if action == 0 {
+                                events.push(S2C::WindowSetMinimized {
+                                    win_id: frame_win,
+                                    minimized: false,
                                 });
                             }
                         }

@@ -191,6 +191,15 @@ pub enum S2C {
         /// EWMH `_NET_WM_MOVERESIZE` direction (0=NW, 1=N, 2=NE, 3=E, 4=SE, 5=S, 6=SW, 7=W).
         direction: u8,
     },
+    WindowSetMinimized {
+        win_id: u32,
+        minimized: bool,
+    },
+    WindowSetMaximized {
+        win_id: u32,
+        /// `Some(true)` = maximize, `Some(false)` = restore/unmaximize, `None` = toggle.
+        maximized: Option<bool>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

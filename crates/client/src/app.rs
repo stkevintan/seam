@@ -579,6 +579,19 @@ impl SeamApp {
                     }
                 }
             }
+            S2C::WindowSetMinimized { win_id, minimized } => {
+                if let Some(win) = self.windows_by_remote.get(&win_id) {
+                    win.set_minimized(minimized);
+                }
+            }
+            S2C::WindowSetMaximized { win_id, maximized } => {
+                self.pending_server_resize.remove(&win_id);
+                self.suppress_resize_until.remove(&win_id);
+                if let Some(win) = self.windows_by_remote.get(&win_id) {
+                    let target = maximized.unwrap_or_else(|| !win.is_maximized());
+                    win.set_maximized(target);
+                }
+            }
             _ => {}
         }
     }
