@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use seam_proto::{
-    fnv1a64, split_bulk_c2s, AtlasSlot, BulkAssembler, BulkKind, C2S, MAX_BULK_BYTES, Rect, S2C,
-    WindowKind, WindowMeta, WindowStateAction,
+    fnv1a64, split_bulk_c2s, AppEntry, AtlasSlot, BulkAssembler, BulkKind, C2S, MAX_BULK_BYTES,
+    Rect, S2C, WindowKind, WindowMeta, WindowStateAction,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Position, Size};
@@ -31,6 +31,49 @@ pub struct ConnectConfig {
 }
 
 #[derive(Debug, Clone)]
+pub struct ClientUiConfig {
+    /// Exit client automatically once all remote windows and remote tray icons close.
+    pub exit_when_empty: bool,
+    /// Open external `http://`/`https://` links from remote apps in the local OS browser by default.
+    pub local_url_open: bool,
+    /// Additional host/domain rules (`exact.host`, `*.suffix`, `.suffix`) that stay in the remote browser.
+    pub remote_url_domains: Vec<String>,
+}
+
+impl Default for ClientUiConfig {
+    fn default() -> Self {
+        Self {
+            exit_when_empty: false,
+            local_url_open: true,
+            remote_url_domains: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunningAppGroup {
+    label: String,
+    win_ids: Vec<u32>,
+    any_visible: bool,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+enum ManagerMenuAction {
+    ToggleAppVisible(Vec<u32>),
+    BringAppFront(Vec<u32>),
+    CloseApp(Vec<u32>),
+    ForceQuitApp(Vec<u32>),
+    LaunchApp(String),
+    RefreshApps,
+    ToggleLocalUrlOpen,
+    ShowAll,
+    HideAll,
+    Reconnect,
+    QuitClient,
+}
+
+#[derive(Debug, Clone)]
 struct LayoutSnapshot {
     epoch: u32,
     atlas_w: u16,
@@ -41,6 +84,7 @@ struct LayoutSnapshot {
 struct SeamApp {
     conn: ClientConnection,
     connect_cfg: ConnectConfig,
+    ui_cfg: ClientUiConfig,
     disconnected: bool,
     reconnect_at: Option<Instant>,
     reconnect_attempt: u32,
@@ -49,6 +93,14 @@ struct SeamApp {
     remote_by_winit: HashMap<WindowId, u32>,
     meta_by_remote: HashMap<u32, WindowMeta>,
     window_icons: HashMap<u32, (u16, u16, Vec<u8>)>,
+    /// Remote windows currently hidden via the Seam tray Session Manager.
+    hidden_windows: HashSet<u32>,
+    /// True while "Hide All" mode is active (suppresses automatic pop-up of hidden windows).
+    hide_all_active: bool,
+    /// Remote `.desktop` GUI applications advertised by the server for `Launch App >`.
+    remote_apps: Vec<AppEntry>,
+    /// Runtime toggle for opening external `http://`/`https://` links in the local OS browser.
+    local_url_open: bool,
     layouts: VecDeque<LayoutSnapshot>,
     active_layout: Option<LayoutSnapshot>,
     clipboard: Option<arboard::Clipboard>,
@@ -96,6 +148,12 @@ struct SeamApp {
     tray_icons: HashMap<String, tray_icon::TrayIcon>,
     #[cfg(windows)]
     tray_id_by_icon_id: HashMap<tray_icon::TrayIconId, String>,
+    #[cfg(windows)]
+    manager_tray: Option<tray_icon::TrayIcon>,
+    #[cfg(windows)]
+    manager_menu_actions: HashMap<tray_icon::menu::MenuId, ManagerMenuAction>,
+    #[cfg(windows)]
+    manager_menu_dirty: bool,
 }
 
 const EMPTY_EXIT_DEBOUNCE: Duration = Duration::from_millis(1500);
@@ -116,7 +174,12 @@ fn next_empty_exit_deadline(
 }
 
 impl SeamApp {
-    fn new(conn: ClientConnection, connect_cfg: ConnectConfig, force_software: bool) -> Self {
+    fn new(
+        conn: ClientConnection,
+        connect_cfg: ConnectConfig,
+        ui_cfg: ClientUiConfig,
+        force_software: bool,
+    ) -> Self {
         let clipboard = match arboard::Clipboard::new() {
             Ok(cb) => Some(cb),
             Err(e) => {
@@ -124,9 +187,11 @@ impl SeamApp {
                 None
             }
         };
+        let local_url_open = ui_cfg.local_url_open;
         Self {
             conn,
             connect_cfg,
+            ui_cfg,
             disconnected: false,
             reconnect_at: None,
             reconnect_attempt: 0,
@@ -135,6 +200,10 @@ impl SeamApp {
             remote_by_winit: HashMap::new(),
             meta_by_remote: HashMap::new(),
             window_icons: HashMap::new(),
+            hidden_windows: HashSet::new(),
+            hide_all_active: false,
+            remote_apps: Vec::new(),
+            local_url_open,
             layouts: VecDeque::with_capacity(64),
             active_layout: None,
             clipboard,
@@ -162,7 +231,120 @@ impl SeamApp {
             tray_icons: HashMap::new(),
             #[cfg(windows)]
             tray_id_by_icon_id: HashMap::new(),
+            #[cfg(windows)]
+            manager_tray: None,
+            #[cfg(windows)]
+            manager_menu_actions: HashMap::new(),
+            #[cfg(windows)]
+            manager_menu_dirty: true,
         }
+    }
+
+    fn mark_manager_menu_dirty(&mut self) {
+        #[cfg(windows)]
+        {
+            self.manager_menu_dirty = true;
+        }
+    }
+
+    fn has_manager_tray(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.manager_tray.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    fn should_auto_exit_when_empty(&self) -> bool {
+        self.ui_cfg.exit_when_empty || !self.has_manager_tray()
+    }
+
+    fn set_window_hidden(&mut self, win_id: u32, hidden: bool) {
+        let changed = if hidden {
+            self.hidden_windows.insert(win_id)
+        } else {
+            self.hidden_windows.remove(&win_id)
+        };
+        if !hidden {
+            self.hide_all_active = false;
+        }
+        if let Some(win) = self.windows_by_remote.get(&win_id) {
+            win.set_visible(!hidden);
+            if !hidden {
+                if win.is_minimized() == Some(true) {
+                    win.set_minimized(false);
+                }
+                win.focus_window();
+            }
+        }
+        // Keep transient popups/menus synchronized with their parent's visibility.
+        let child_ids: Vec<u32> = self
+            .meta_by_remote
+            .values()
+            .filter(|m| is_transient_kind(m.kind) && m.parent_id == Some(win_id))
+            .map(|m| m.win_id)
+            .collect();
+        for cid in child_ids {
+            if let Some(cwin) = self.windows_by_remote.get(&cid) {
+                cwin.set_visible(!hidden);
+            }
+        }
+        if changed {
+            self.conn.send_reliable(C2S::WindowSetVisible {
+                win_id,
+                visible: !hidden,
+            });
+            self.mark_manager_menu_dirty();
+        }
+    }
+
+    fn bring_window_to_front(&mut self, win_id: u32) {
+        if self.hidden_windows.contains(&win_id) {
+            self.set_window_hidden(win_id, false);
+        } else if let Some(win) = self.windows_by_remote.get(&win_id) {
+            if win.is_minimized() == Some(true) {
+                win.set_minimized(false);
+            }
+            win.focus_window();
+        }
+        self.conn.send_reliable(C2S::WindowFocus {
+            win_id,
+            focused: true,
+        });
+    }
+
+    fn hide_all_windows(&mut self) {
+        self.hide_all_active = true;
+        let toplevels: Vec<u32> = self
+            .meta_by_remote
+            .values()
+            .filter(|m| !is_transient_kind(m.kind))
+            .map(|m| m.win_id)
+            .collect();
+        for wid in toplevels {
+            self.set_window_hidden(wid, true);
+        }
+        self.mark_manager_menu_dirty();
+    }
+
+    fn show_all_windows(&mut self) {
+        self.hide_all_active = false;
+        let hidden: Vec<u32> = self.hidden_windows.iter().copied().collect();
+        for wid in hidden {
+            self.set_window_hidden(wid, false);
+        }
+        self.mark_manager_menu_dirty();
+    }
+
+    fn force_reconnect_now(&mut self) {
+        tracing::info!("user requested immediate reconnect from Seam tray");
+        self.handle_disconnect();
+        self.reconnect_attempt = 0;
+        self.reconnect_at = Some(Instant::now());
+        self.mark_manager_menu_dirty();
     }
 
     fn next_tid(&mut self) -> u32 {
@@ -293,6 +475,10 @@ impl SeamApp {
     }
 
     fn update_empty_exit_deadline(&mut self) {
+        if !self.should_auto_exit_when_empty() {
+            self.empty_exit_at = None;
+            return;
+        }
         self.empty_exit_at = next_empty_exit_deadline(
             self.empty_exit_at,
             Instant::now(),
@@ -306,10 +492,14 @@ impl SeamApp {
     fn handle_s2c(&mut self, event_loop: &ActiveEventLoop, msg: S2C) {
         match msg {
             S2C::WindowCreate(meta) => {
+                let is_toplevel = !is_transient_kind(meta.kind);
                 self.create_local_window(event_loop, meta);
                 if !self.windows_by_remote.is_empty() {
                     self.had_remote_surface = true;
                     self.empty_exit_at = None;
+                }
+                if is_toplevel {
+                    self.mark_manager_menu_dirty();
                 }
             }
             S2C::WindowUpdate(patch) => {
@@ -398,12 +588,19 @@ impl SeamApp {
                     }
                     if let Some(title) = patch.title {
                         win.set_title(&title);
+                        if is_toplevel {
+                            self.mark_manager_menu_dirty();
+                        }
                     }
                 }
             }
             S2C::WindowDestroy { win_id } => {
-                self.meta_by_remote.remove(&win_id);
+                let was_toplevel = self
+                    .meta_by_remote
+                    .remove(&win_id)
+                    .is_some_and(|m| !is_transient_kind(m.kind));
                 self.window_icons.remove(&win_id);
+                self.hidden_windows.remove(&win_id);
                 self.suppress_resize_until.remove(&win_id);
                 self.last_local_resize.remove(&win_id);
                 self.pending_resize.remove(&win_id);
@@ -416,6 +613,9 @@ impl SeamApp {
                 if let Some(win) = self.windows_by_remote.remove(&win_id) {
                     self.remote_by_winit.remove(&win.id());
                     self.renderer.remove_window(win_id);
+                }
+                if was_toplevel {
+                    self.mark_manager_menu_dirty();
                 }
                 self.update_empty_exit_deadline();
             }
@@ -586,7 +786,7 @@ impl SeamApp {
                 }
             }
             S2C::WindowState { win_id, action } => {
-                let Some(win) = self.windows_by_remote.get(&win_id) else {
+                let Some(win) = self.windows_by_remote.get(&win_id).cloned() else {
                     return;
                 };
                 match action {
@@ -624,10 +824,18 @@ impl SeamApp {
                         win.set_window_level(wl);
                     }
                     WindowStateAction::Activate => {
-                        if win.is_minimized() == Some(true) {
-                            win.set_minimized(false);
+                        let is_hidden = self.hidden_windows.contains(&win_id);
+                        if should_auto_unhide(self.hide_all_active, is_hidden) {
+                            tracing::info!(
+                                "remote window 0x{win_id:x} activated while hidden -> auto-unhiding"
+                            );
+                            self.set_window_hidden(win_id, false);
+                        } else if !is_hidden {
+                            if win.is_minimized() == Some(true) {
+                                win.set_minimized(false);
+                            }
+                            win.focus_window();
                         }
-                        win.focus_window();
                     }
                     WindowStateAction::RequestAttention(critical) => {
                         let kind = if critical {
@@ -636,6 +844,29 @@ impl SeamApp {
                             UserAttentionType::Informational
                         };
                         win.request_user_attention(Some(kind));
+                    }
+                }
+            }
+            S2C::AppList { apps } => {
+                tracing::info!("received {} launchable remote apps", apps.len());
+                self.remote_apps = apps;
+                self.mark_manager_menu_dirty();
+            }
+            S2C::OpenUrl { url } => {
+                if !is_valid_http_url(&url) {
+                    tracing::warn!("ignoring invalid S2C::OpenUrl payload: {url}");
+                } else if !self.local_url_open
+                    || should_open_remotely(&url, &self.ui_cfg.remote_url_domains)
+                {
+                    tracing::info!("routing URL back to remote browser: {url}");
+                    self.conn.send_reliable(C2S::OpenUrlRemote { url });
+                } else {
+                    tracing::info!("opening remote URL in local browser: {url}");
+                    if let Err(e) = open_url_locally(&url) {
+                        tracing::warn!(
+                            "failed to open URL locally ({e}); falling back to remote browser"
+                        );
+                        self.conn.send_reliable(C2S::OpenUrlRemote { url });
                     }
                 }
             }
@@ -665,10 +896,17 @@ impl SeamApp {
         } else {
             Position::Logical(LogicalPosition::new(meta.rel_x as f64, meta.rel_y as f64))
         };
+        let start_hidden = if is_transient_overlay {
+            meta.parent_id
+                .is_some_and(|pid| self.hidden_windows.contains(&pid))
+        } else {
+            self.hide_all_active
+        };
         let mut attrs = WindowAttributes::default()
             .with_title(meta.title.clone())
             .with_inner_size(initial_size)
-            .with_position(pos);
+            .with_position(pos)
+            .with_visible(!start_hidden);
         if !is_transient_overlay {
             if let Some((iw, ih, rgba)) = self.window_icons.get(&meta.win_id) {
                 if let Ok(icon) =
@@ -724,6 +962,13 @@ impl SeamApp {
                 self.suppress_resize_until
                     .insert(win_id, Instant::now() + Duration::from_millis(300));
                 self.meta_by_remote.insert(win_id, meta);
+                if start_hidden && !is_transient_overlay {
+                    self.hidden_windows.insert(win_id);
+                    self.conn.send_reliable(C2S::WindowSetVisible {
+                        win_id,
+                        visible: false,
+                    });
+                }
                 if !is_transient_overlay && (local_scale - remote_scale).abs() > 0.05 {
                     self.conn.send(C2S::WindowResize {
                         win_id,
@@ -757,6 +1002,7 @@ impl SeamApp {
                             self.disconnected = false;
                             self.reconnect_at = None;
                             self.reconnect_attempt = 0;
+                            self.mark_manager_menu_dirty();
                         }
                         Err(e) => {
                             self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
@@ -784,7 +1030,11 @@ impl SeamApp {
                     self.handle_disconnect();
                     return;
                 }
-                Ok(ClientEvent::Connected) => {}
+                Ok(ClientEvent::Connected) => {
+                    self.conn.send_reliable(C2S::SetUrlForwarding {
+                        enabled: self.local_url_open,
+                    });
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
             }
         }
@@ -894,6 +1144,8 @@ impl SeamApp {
         self.remote_by_winit.clear();
         self.meta_by_remote.clear();
         self.window_icons.clear();
+        self.hidden_windows.clear();
+        self.hide_all_active = false;
         self.layouts.clear();
         self.active_layout = None;
         self.suppressed_keys.clear();
@@ -913,6 +1165,7 @@ impl SeamApp {
         self.disconnected = true;
         self.reconnect_attempt = 1;
         self.reconnect_at = Some(Instant::now() + Duration::from_secs(1));
+        self.mark_manager_menu_dirty();
     }
 
     fn sync_ime_cursor_area(&self, remote_id: u32) {
@@ -1041,6 +1294,251 @@ impl SeamApp {
     #[cfg(not(windows))]
     fn poll_tray_events(&mut self) {}
 
+    #[cfg(windows)]
+    fn ensure_manager_tray(&mut self) {
+        if self.manager_tray.is_some() {
+            return;
+        }
+        let icon = match build_seam_manager_icon() {
+            Ok(i) => i,
+            Err(e) => {
+                tracing::warn!("failed building Seam manager tray icon: {e}");
+                return;
+            }
+        };
+        let (menu, actions) = self.build_manager_menu();
+        let tooltip = format!("Seam — {}", self.connect_cfg.server);
+        match tray_icon::TrayIconBuilder::new()
+            .with_icon(icon)
+            .with_tooltip(tooltip)
+            .with_menu(Box::new(menu))
+            .build()
+        {
+            Ok(tray) => {
+                self.manager_tray = Some(tray);
+                self.manager_menu_actions = actions;
+                self.manager_menu_dirty = false;
+                tracing::info!("initialized Seam Session Manager tray icon");
+            }
+            Err(e) => {
+                tracing::warn!("failed creating Seam manager tray icon: {e}");
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn ensure_manager_tray(&mut self) {}
+
+    #[cfg(windows)]
+    fn build_manager_menu(
+        &self,
+    ) -> (
+        tray_icon::menu::Menu,
+        HashMap<tray_icon::menu::MenuId, ManagerMenuAction>,
+    ) {
+        use tray_icon::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
+
+        let menu = Menu::new();
+        let mut actions = HashMap::new();
+
+        let status_label = if self.disconnected {
+            format!("Seam · Reconnecting ({})...", self.connect_cfg.server)
+        } else {
+            format!("Seam · Connected ({})", self.connect_cfg.server)
+        };
+        let status_item = MenuItem::new(status_label, false, None);
+        let _ = menu.append(&status_item);
+        let _ = menu.append(&PredefinedMenuItem::separator());
+
+        // Running remote applications (grouped by app_id / title).
+        let groups = group_running_apps(&self.meta_by_remote, &self.hidden_windows);
+        if groups.is_empty() {
+            let empty_item = MenuItem::new("No running remote apps", false, None);
+            let _ = menu.append(&empty_item);
+        } else {
+            for group in groups {
+                let sub_label = if group.win_ids.len() > 1 {
+                    format!(
+                        "{} ({}){}",
+                        group.label,
+                        group.win_ids.len(),
+                        if group.any_visible { "" } else { " [Hidden]" }
+                    )
+                } else if group.any_visible {
+                    group.label.clone()
+                } else {
+                    format!("{} [Hidden]", group.label)
+                };
+                let sub = Submenu::new(sub_label, true);
+
+                let vis_item = CheckMenuItem::new("Show Window", true, group.any_visible, None);
+                actions.insert(
+                    vis_item.id().clone(),
+                    ManagerMenuAction::ToggleAppVisible(group.win_ids.clone()),
+                );
+                let _ = sub.append(&vis_item);
+
+                let front_item = MenuItem::new("Bring to Front", true, None);
+                actions.insert(
+                    front_item.id().clone(),
+                    ManagerMenuAction::BringAppFront(group.win_ids.clone()),
+                );
+                let _ = sub.append(&front_item);
+
+                let _ = sub.append(&PredefinedMenuItem::separator());
+
+                let close_item = MenuItem::new("Close App", true, None);
+                actions.insert(
+                    close_item.id().clone(),
+                    ManagerMenuAction::CloseApp(group.win_ids.clone()),
+                );
+                let _ = sub.append(&close_item);
+
+                let force_item = MenuItem::new("Force Quit", true, None);
+                actions.insert(
+                    force_item.id().clone(),
+                    ManagerMenuAction::ForceQuitApp(group.win_ids),
+                );
+                let _ = sub.append(&force_item);
+
+                let _ = menu.append(&sub);
+            }
+        }
+
+        let _ = menu.append(&PredefinedMenuItem::separator());
+
+        // Remote `.desktop` application launcher submenu.
+        let launch_sub = Submenu::new("Launch Remote App", !self.disconnected);
+        if self.remote_apps.is_empty() {
+            let none_item = MenuItem::new("(No .desktop apps discovered)", false, None);
+            let _ = launch_sub.append(&none_item);
+        } else {
+            for app in &self.remote_apps {
+                let item = MenuItem::new(&app.name, !self.disconnected, None);
+                actions.insert(
+                    item.id().clone(),
+                    ManagerMenuAction::LaunchApp(app.id.clone()),
+                );
+                let _ = launch_sub.append(&item);
+            }
+        }
+        let _ = launch_sub.append(&PredefinedMenuItem::separator());
+        let refresh_item = MenuItem::new("Refresh App List", !self.disconnected, None);
+        actions.insert(refresh_item.id().clone(), ManagerMenuAction::RefreshApps);
+        let _ = launch_sub.append(&refresh_item);
+        let _ = menu.append(&launch_sub);
+
+        // Link routing preference.
+        let url_item = CheckMenuItem::new("Open Links Locally", true, self.local_url_open, None);
+        actions.insert(url_item.id().clone(), ManagerMenuAction::ToggleLocalUrlOpen);
+        let _ = menu.append(&url_item);
+
+        let _ = menu.append(&PredefinedMenuItem::separator());
+
+        // Global session controls.
+        let show_all = MenuItem::new("Show All Windows", !self.disconnected, None);
+        actions.insert(show_all.id().clone(), ManagerMenuAction::ShowAll);
+        let _ = menu.append(&show_all);
+
+        let hide_all = MenuItem::new("Hide All Windows", !self.disconnected, None);
+        actions.insert(hide_all.id().clone(), ManagerMenuAction::HideAll);
+        let _ = menu.append(&hide_all);
+
+        let reconnect = MenuItem::new("Reconnect", true, None);
+        actions.insert(reconnect.id().clone(), ManagerMenuAction::Reconnect);
+        let _ = menu.append(&reconnect);
+
+        let _ = menu.append(&PredefinedMenuItem::separator());
+
+        let quit = MenuItem::new("Quit Seam Client", true, None);
+        actions.insert(quit.id().clone(), ManagerMenuAction::QuitClient);
+        let _ = menu.append(&quit);
+
+        (menu, actions)
+    }
+
+    #[cfg(windows)]
+    fn refresh_manager_menu_if_dirty(&mut self) {
+        if !self.manager_menu_dirty {
+            return;
+        }
+        let Some(tray) = self.manager_tray.as_ref() else {
+            return;
+        };
+        let (menu, actions) = self.build_manager_menu();
+        tray.set_menu(Some(Box::new(menu)));
+        self.manager_menu_actions = actions;
+        self.manager_menu_dirty = false;
+    }
+
+    #[cfg(not(windows))]
+    fn refresh_manager_menu_if_dirty(&mut self) {}
+
+    #[cfg(windows)]
+    fn poll_manager_menu_events(&mut self, event_loop: &ActiveEventLoop) {
+        while let Ok(ev) = tray_icon::menu::MenuEvent::receiver().try_recv() {
+            let Some(action) = self.manager_menu_actions.get(&ev.id).cloned() else {
+                continue;
+            };
+            match action {
+                ManagerMenuAction::ToggleAppVisible(win_ids) => {
+                    let any_visible = win_ids.iter().any(|id| !self.hidden_windows.contains(id));
+                    for wid in win_ids {
+                        self.set_window_hidden(wid, any_visible);
+                    }
+                }
+                ManagerMenuAction::BringAppFront(win_ids) => {
+                    for wid in win_ids {
+                        self.bring_window_to_front(wid);
+                    }
+                }
+                ManagerMenuAction::CloseApp(win_ids) => {
+                    for wid in win_ids {
+                        self.conn.send_reliable(C2S::WindowClose { win_id: wid });
+                    }
+                }
+                ManagerMenuAction::ForceQuitApp(win_ids) => {
+                    for wid in win_ids {
+                        self.conn
+                            .send_reliable(C2S::WindowForceClose { win_id: wid });
+                    }
+                }
+                ManagerMenuAction::LaunchApp(app_id) => {
+                    tracing::info!("launching remote app via Seam tray: {app_id}");
+                    self.conn.send_reliable(C2S::LaunchApp { id: app_id });
+                }
+                ManagerMenuAction::RefreshApps => {
+                    self.conn.send_reliable(C2S::RequestAppList);
+                }
+                ManagerMenuAction::ToggleLocalUrlOpen => {
+                    self.local_url_open = !self.local_url_open;
+                    tracing::info!("local URL opening toggled -> {}", self.local_url_open);
+                    self.conn.send_reliable(C2S::SetUrlForwarding {
+                        enabled: self.local_url_open,
+                    });
+                    self.mark_manager_menu_dirty();
+                }
+                ManagerMenuAction::ShowAll => {
+                    self.show_all_windows();
+                }
+                ManagerMenuAction::HideAll => {
+                    self.hide_all_windows();
+                }
+                ManagerMenuAction::Reconnect => {
+                    self.force_reconnect_now();
+                }
+                ManagerMenuAction::QuitClient => {
+                    tracing::info!("Quit Seam Client selected from tray");
+                    event_loop.exit();
+                    return;
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn poll_manager_menu_events(&mut self, _event_loop: &ActiveEventLoop) {}
+
     fn window_needs_resize(win: &Window, target: Size) -> bool {
         let scale = win.scale_factor();
         match target {
@@ -1115,7 +1613,10 @@ impl ApplicationHandler for SeamApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.ensure_manager_tray();
         self.drain_network(event_loop);
+        self.poll_manager_menu_events(event_loop);
+        self.refresh_manager_menu_if_dirty();
         if let Some(deadline) = self.empty_exit_at {
             if Instant::now() >= deadline {
                 tracing::info!(
@@ -1146,11 +1647,22 @@ impl ApplicationHandler for SeamApp {
         match event {
             WindowEvent::CloseRequested => {
                 self.conn.send(C2S::WindowClose { win_id: remote_id });
+                self.hidden_windows.remove(&remote_id);
+                let was_toplevel = self
+                    .meta_by_remote
+                    .remove(&remote_id)
+                    .is_some_and(|m| !is_transient_kind(m.kind));
                 if let Some(win) = self.windows_by_remote.remove(&remote_id) {
                     self.remote_by_winit.remove(&win.id());
                     self.renderer.remove_window(remote_id);
                 }
-                if self.windows_by_remote.is_empty() && !self.has_local_tray_icons() {
+                if was_toplevel {
+                    self.mark_manager_menu_dirty();
+                }
+                if self.should_auto_exit_when_empty()
+                    && self.windows_by_remote.is_empty()
+                    && !self.has_local_tray_icons()
+                {
                     event_loop.exit();
                 } else {
                     self.update_empty_exit_deadline();
@@ -1547,10 +2059,11 @@ impl ApplicationHandler for SeamApp {
 pub fn run_gui(
     conn: ClientConnection,
     connect_cfg: ConnectConfig,
+    ui_cfg: ClientUiConfig,
     force_software: bool,
 ) -> Result<(), String> {
     let event_loop = EventLoop::new().map_err(|e| format!("event loop init failed: {e}"))?;
-    let mut app = SeamApp::new(conn, connect_cfg, force_software);
+    let mut app = SeamApp::new(conn, connect_cfg, ui_cfg, force_software);
     event_loop
         .run_app(&mut app)
         .map_err(|e| format!("event loop failed: {e}"))
@@ -1714,6 +2227,244 @@ fn ewmh_resize_direction(direction: u8) -> Option<ResizeDirection> {
     }
 }
 
+/// Returns true when a hidden window should automatically pop back into view on activation.
+/// When "Hide All" mode is active, automatic unhide is suppressed until the user explicitly shows windows.
+#[inline]
+fn should_auto_unhide(hide_all_active: bool, is_hidden: bool) -> bool {
+    is_hidden && !hide_all_active
+}
+
+/// Group running toplevel remote windows by `app_id` (or fallback window title) for the tray menu.
+#[allow(dead_code)]
+fn group_running_apps(
+    meta_by_remote: &HashMap<u32, WindowMeta>,
+    hidden_windows: &HashSet<u32>,
+) -> Vec<RunningAppGroup> {
+    let mut by_key: std::collections::BTreeMap<String, (String, Vec<u32>)> =
+        std::collections::BTreeMap::new();
+    for meta in meta_by_remote.values() {
+        if is_transient_kind(meta.kind) {
+            continue;
+        }
+        let raw_label = if !meta.app_id.trim().is_empty() {
+            meta.app_id.trim().to_string()
+        } else if !meta.title.trim().is_empty() {
+            meta.title.trim().to_string()
+        } else {
+            format!("Window 0x{:x}", meta.win_id)
+        };
+        let key = raw_label.to_ascii_lowercase();
+        let entry = by_key.entry(key).or_insert_with(|| (raw_label, Vec::new()));
+        entry.1.push(meta.win_id);
+    }
+    by_key
+        .into_values()
+        .map(|(label, mut win_ids)| {
+            win_ids.sort_unstable();
+            let any_visible = win_ids.iter().any(|id| !hidden_windows.contains(id));
+            RunningAppGroup {
+                label,
+                win_ids,
+                any_visible,
+            }
+        })
+        .collect()
+}
+
+/// Validate that a URL uses `http://` or `https://` and contains no control characters.
+fn is_valid_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.len() > 8192 {
+        return false;
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://"))
+        && extract_url_host(trimmed).is_some()
+}
+
+/// Extract lowercase hostname (without port or IPv6 brackets) from an `http://` or `https://` URL.
+fn extract_url_host(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let rest = if let Some(r) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    {
+        r
+    } else {
+        let idx = trimmed.find("://")?;
+        let scheme = &trimmed[..idx];
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return None;
+        }
+        &trimmed[idx + 3..]
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(stripped) = host_port.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+/// Returns true when a URL should be opened inside the remote host instead of the local browser.
+fn should_open_remotely(url: &str, remote_domains: &[String]) -> bool {
+    let Some(host) = extract_url_host(url) else {
+        return true;
+    };
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "127.0.0.1"
+        || host.starts_with("127.")
+        || host == "::1"
+        || host == "0.0.0.0"
+    {
+        return true;
+    }
+    for raw_rule in remote_domains {
+        let rule = raw_rule.trim().trim_end_matches('.').to_ascii_lowercase();
+        if rule.is_empty() {
+            continue;
+        }
+        if let Some(suffix) = rule.strip_prefix("*.") {
+            if !suffix.is_empty()
+                && (host == suffix || host.ends_with(&format!(".{suffix}")))
+            {
+                return true;
+            }
+        } else if let Some(suffix) = rule.strip_prefix('.') {
+            if !suffix.is_empty() && host.ends_with(&format!(".{suffix}")) {
+                return true;
+            }
+        } else if host == rule {
+            return true;
+        }
+    }
+    false
+}
+
+/// Open an `http://` or `https://` URL in the local operating system's default browser.
+fn open_url_locally(url: &str) -> Result<(), String> {
+    if !is_valid_http_url(url) {
+        return Err("invalid http/https url".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        let res = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res.0 as isize) <= 32 {
+            return Err(format!("ShellExecuteW failed with code {}", res.0 as isize));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("open failed: {e}"))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("xdg-open failed: {e}"))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = url;
+        Err("unsupported platform".into())
+    }
+}
+
+/// Programmatic 32x32 Seam badge icon (teal rounded square with a crisp white 'S' seam curve).
+#[cfg(windows)]
+fn build_seam_manager_icon() -> Result<tray_icon::Icon, String> {
+    const W: usize = 32;
+    const H: usize = 32;
+    let mut rgba = vec![0u8; W * H * 4];
+    for y in 0..H {
+        for x in 0..W {
+            let idx = (y * W + x) * 4;
+            // Rounded square mask (radius 6px).
+            let dx = if x < 6 {
+                6 - x
+            } else if x >= W - 6 {
+                x - (W - 7)
+            } else {
+                0
+            };
+            let dy = if y < 6 {
+                6 - y
+            } else if y >= H - 6 {
+                y - (H - 7)
+            } else {
+                0
+            };
+            if dx * dx + dy * dy > 36 {
+                continue;
+            }
+            // Subtle teal-to-indigo gradient background.
+            let t = (x + y) as f32 / (W + H - 2) as f32;
+            let mut r = (24.0 + 30.0 * t) as u8;
+            let mut g = (148.0 - 38.0 * t) as u8;
+            let mut b = (196.0 + 28.0 * t) as u8;
+
+            // Crisp white horizontal bars forming a stylized 'S' glyph.
+            let in_s = ((7..=10).contains(&y) && (9..=22).contains(&x))
+                || ((14..=17).contains(&y) && (9..=22).contains(&x))
+                || ((21..=24).contains(&y) && (9..=22).contains(&x))
+                || ((9..=16).contains(&y) && (9..=12).contains(&x))
+                || ((16..=23).contains(&y) && (19..=22).contains(&x));
+            if in_s {
+                r = 255;
+                g = 255;
+                b = 255;
+            }
+            rgba[idx] = r;
+            rgba[idx + 1] = g;
+            rgba[idx + 2] = b;
+            rgba[idx + 3] = 255;
+        }
+    }
+    tray_icon::Icon::from_rgba(rgba, W as u32, H as u32)
+        .map_err(|e| format!("tray_icon::Icon::from_rgba failed: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1805,6 +2556,116 @@ mod tests {
             next_empty_exit_deadline(Some(deadline), now, false, true, false, true),
             None
         );
+    }
+
+    #[test]
+    fn auto_unhide_triggers_when_hidden_unless_hide_all_active() {
+        assert!(should_auto_unhide(false, true));
+        assert!(!should_auto_unhide(false, false));
+        assert!(!should_auto_unhide(true, true));
+        assert!(!should_auto_unhide(true, false));
+    }
+
+    #[test]
+    fn group_running_apps_groups_toplevels_and_ignores_transients() {
+        let mut metas = HashMap::new();
+        metas.insert(
+            10,
+            WindowMeta {
+                win_id: 10,
+                parent_id: None,
+                kind: WindowKind::Toplevel,
+                title: "WeChat".into(),
+                app_id: "wechat".into(),
+                w: 900,
+                h: 600,
+                rel_x: 0,
+                rel_y: 0,
+                scale: 1.0,
+                decorated: true,
+                accept_focus: true,
+                input_region: None,
+            },
+        );
+        metas.insert(
+            11,
+            WindowMeta {
+                win_id: 11,
+                parent_id: Some(10),
+                kind: WindowKind::Popup,
+                title: "Menu".into(),
+                app_id: "wechat".into(),
+                w: 150,
+                h: 200,
+                rel_x: 10,
+                rel_y: 10,
+                scale: 1.0,
+                decorated: false,
+                accept_focus: false,
+                input_region: None,
+            },
+        );
+        metas.insert(
+            12,
+            WindowMeta {
+                win_id: 12,
+                parent_id: None,
+                kind: WindowKind::Toplevel,
+                title: "Photo Viewer".into(),
+                app_id: "WeChat".into(),
+                w: 800,
+                h: 600,
+                rel_x: 0,
+                rel_y: 0,
+                scale: 1.0,
+                decorated: true,
+                accept_focus: true,
+                input_region: None,
+            },
+        );
+        metas.insert(
+            20,
+            WindowMeta {
+                win_id: 20,
+                parent_id: None,
+                kind: WindowKind::Toplevel,
+                title: "Chromium".into(),
+                app_id: "chromium".into(),
+                w: 1200,
+                h: 800,
+                rel_x: 0,
+                rel_y: 0,
+                scale: 1.0,
+                decorated: true,
+                accept_focus: true,
+                input_region: None,
+            },
+        );
+
+        let mut hidden = HashSet::new();
+        hidden.insert(20);
+
+        let groups = group_running_apps(&metas, &hidden);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].label.to_ascii_lowercase(), "chromium");
+        assert_eq!(groups[0].win_ids, vec![20]);
+        assert!(!groups[0].any_visible);
+        assert_eq!(groups[1].label.to_ascii_lowercase(), "wechat");
+        assert_eq!(groups[1].win_ids, vec![10, 12]);
+        assert!(groups[1].any_visible);
+    }
+
+    #[test]
+    fn client_url_routing_matches_loopback_and_domains() {
+        let rules = vec!["*.corp.internal".to_string(), "sso.example.org".to_string()];
+        assert!(is_valid_http_url("https://github.com/stkevintan/seam"));
+        assert!(!is_valid_http_url("file:///etc/passwd"));
+        assert!(!is_valid_http_url("https://evil.com/\nfoo"));
+        assert!(should_open_remotely("http://127.0.0.1:8080/cb", &rules));
+        assert!(should_open_remotely("http://localhost:3000", &rules));
+        assert!(should_open_remotely("https://git.corp.internal/pr", &rules));
+        assert!(should_open_remotely("https://sso.example.org/login", &rules));
+        assert!(!should_open_remotely("https://github.com/stkevintan/seam", &rules));
     }
 }
 

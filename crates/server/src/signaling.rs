@@ -12,6 +12,7 @@ use str0m::change::SdpOffer;
 use str0m::{Candidate, RtcConfig};
 
 use crate::session::run_session;
+use crate::url_router::UrlForwardHub;
 use crate::wayland_source::WaylandCompositorHandle;
 use crate::{ServerConfig, TlsServerConfig};
 
@@ -109,6 +110,7 @@ pub fn serve_loop(
     config: ServerConfig,
     tls: Option<Arc<RustlsServerConfig>>,
     wayland: Option<WaylandCompositorHandle>,
+    url_hub: Arc<UrlForwardHub>,
     stop: Arc<AtomicBool>,
 ) {
     for stream in listener.incoming() {
@@ -124,13 +126,20 @@ pub fn serve_loop(
                 let cfg = config.clone();
                 let tls_cfg = tls.clone();
                 let wl = wayland.clone();
+                let hub = url_hub.clone();
                 std::thread::spawn(move || {
                     let res = match tls_cfg {
                         Some(arc) => match ServerConnection::new(arc) {
                             Ok(conn) => {
                                 let mut tls_stream = StreamOwned::new(conn, s);
-                                let res =
-                                    handle_http(&mut tls_stream, peer_addr, local_addr, cfg, wl);
+                                let res = handle_http(
+                                    &mut tls_stream,
+                                    peer_addr,
+                                    local_addr,
+                                    cfg,
+                                    wl,
+                                    hub,
+                                );
                                 tls_stream.conn.send_close_notify();
                                 let _ = tls_stream.flush();
                                 res
@@ -139,7 +148,7 @@ pub fn serve_loop(
                         },
                         None => {
                             let mut plain = s;
-                            handle_http(&mut plain, peer_addr, local_addr, cfg, wl)
+                            handle_http(&mut plain, peer_addr, local_addr, cfg, wl, hub)
                         }
                     };
                     if let Err(e) = res {
@@ -160,6 +169,7 @@ fn handle_http<S: Read + Write>(
     local_addr: Option<SocketAddr>,
     config: ServerConfig,
     wayland: Option<WaylandCompositorHandle>,
+    url_hub: Arc<UrlForwardHub>,
 ) -> Result<(), String> {
     let raw_offer_sdp = {
         let mut reader = BufReader::new(&mut *stream);
@@ -264,7 +274,7 @@ fn handle_http<S: Read + Write>(
 
     std::thread::Builder::new()
         .name("seam-session".into())
-        .spawn(move || run_session(rtc, socket, config, wayland))
+        .spawn(move || run_session(rtc, socket, config, wayland, url_hub))
         .map_err(|e| e.to_string())?;
 
     let header = format!(

@@ -93,6 +93,7 @@ mod imp {
         Resize { xid: u32, w: u16, h: u16 },
         Focus { xid: u32 },
         Close { xid: u32 },
+        ForceClose { xid: u32 },
     }
 
     pub struct XWaylandBridge {
@@ -218,6 +219,7 @@ mod imp {
         net_supporting_wm_check: Atom,
         net_supported: Atom,
         net_active_window: Atom,
+        net_wm_pid: Atom,
     }
 
     impl WmAtoms {
@@ -244,6 +246,7 @@ mod imp {
                 net_supporting_wm_check: get(b"_NET_SUPPORTING_WM_CHECK")?,
                 net_supported: get(b"_NET_SUPPORTED")?,
                 net_active_window: get(b"_NET_ACTIVE_WINDOW")?,
+                net_wm_pid: get(b"_NET_WM_PID")?,
             })
         }
 
@@ -313,6 +316,27 @@ mod imp {
             .value32()
             .map(|mut it| it.any(|a| atoms.is_popup_type(a)))
             .unwrap_or(false)
+    }
+
+    fn force_close_xwayland_window(conn: &RustConnection, atoms: &WmAtoms, win: Window) {
+        let pid = conn
+            .get_property(false, win, atoms.net_wm_pid, AtomEnum::CARDINAL, 0, 1)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().and_then(|mut it| it.next()));
+        if let Some(pid) = pid {
+            if pid > 1 && pid <= i32::MAX as u32 && pid != std::process::id() {
+                tracing::info!("XWayland ForceClose xid=0x{win:x} -> SIGTERM pid={pid}");
+                unsafe {
+                    if libc::kill(pid as libc::pid_t, libc::SIGTERM) == 0 {
+                        return;
+                    }
+                }
+            }
+        }
+        tracing::info!("XWayland ForceClose xid=0x{win:x} -> X11 kill_client");
+        let _ = conn.kill_client(win);
+        let _ = conn.flush();
     }
 
     fn send_wm_delete_or_kill(conn: &RustConnection, atoms: &WmAtoms, win: Window) {
@@ -515,6 +539,9 @@ mod imp {
                     }
                     XWaylandCmd::Close { xid } => {
                         send_wm_delete_or_kill(&conn, &atoms, xid);
+                    }
+                    XWaylandCmd::ForceClose { xid } => {
+                        force_close_xwayland_window(&conn, &atoms, xid);
                     }
                 }
             }

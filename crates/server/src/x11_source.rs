@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Read, Write};
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
@@ -148,6 +148,7 @@ pub struct X11CompositeSource {
     client_focus_until: HashMap<u32, Instant>,
     client_state_sync_until: HashMap<u32, Instant>,
     focused_window: Option<u32>,
+    hidden_windows: HashSet<u32>,
     clip_rx: Receiver<ClipboardEvent>,
     clip_set_tx: Sender<ClipboardCmd>,
     ime_restore_gen: Arc<AtomicU64>,
@@ -285,6 +286,7 @@ impl X11CompositeSource {
             client_focus_until: HashMap::new(),
             client_state_sync_until: HashMap::new(),
             focused_window: None,
+            hidden_windows: HashSet::new(),
             clip_rx,
             clip_set_tx,
             ime_restore_gen: Arc::new(AtomicU64::new(0)),
@@ -667,6 +669,7 @@ impl X11CompositeSource {
         self.client_resize_until.remove(&xwin);
         self.client_focus_until.remove(&xwin);
         self.client_state_sync_until.remove(&xwin);
+        self.hidden_windows.remove(&xwin);
         tracing::info!("X11 window removed: id=0x{xwin:x} title={:?}", tw.meta.title);
         events.push(S2C::WindowDestroy { win_id: xwin });
         self.atlas.hide_window(xwin, now)
@@ -1099,6 +1102,14 @@ impl X11CompositeSource {
         let Some(tw) = self.windows.get(&xwin) else {
             return;
         };
+        if self.hidden_windows.contains(&xwin)
+            || tw
+                .meta
+                .parent_id
+                .is_some_and(|pid| self.hidden_windows.contains(&pid))
+        {
+            return;
+        }
         // Capture if dirty or periodically (every 500ms) as a safety net for apps that don't emit damage.
         let stale = now.saturating_duration_since(tw.last_capture) >= Duration::from_millis(500);
         if !tw.dirty && !stale {
@@ -2007,6 +2018,46 @@ impl WindowSource for X11CompositeSource {
             }
             C2S::WindowClose { win_id } => {
                 self.send_wm_delete(win_id);
+            }
+            C2S::WindowForceClose { win_id } => {
+                let client_win = self
+                    .windows
+                    .get(&win_id)
+                    .map(|tw| tw.client_win)
+                    .unwrap_or(win_id);
+                let mut signaled = false;
+                #[cfg(target_os = "linux")]
+                if let Some(pid) = self.read_window_pid(client_win) {
+                    if pid > 1 && pid <= i32::MAX as u32 && pid != std::process::id() {
+                        tracing::info!(
+                            "C2S::WindowForceClose win=0x{win_id:x} -> SIGTERM pid={pid}"
+                        );
+                        unsafe {
+                            if libc::kill(pid as libc::pid_t, libc::SIGTERM) == 0 {
+                                signaled = true;
+                            }
+                        }
+                    }
+                }
+                if !signaled {
+                    tracing::info!(
+                        "C2S::WindowForceClose win=0x{win_id:x} -> X11 kill_client(0x{client_win:x})"
+                    );
+                    let _ = self.conn.kill_client(client_win);
+                    let _ = self.conn.flush();
+                }
+            }
+            C2S::WindowSetVisible { win_id, visible } => {
+                if visible {
+                    if self.hidden_windows.remove(&win_id) {
+                        if let Some(tw) = self.windows.get_mut(&win_id) {
+                            tw.dirty = true;
+                        }
+                        self.frame_dirty = true;
+                    }
+                } else {
+                    self.hidden_windows.insert(win_id);
+                }
             }
             C2S::WindowStateSync {
                 win_id,

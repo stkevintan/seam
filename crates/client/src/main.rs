@@ -1,7 +1,7 @@
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 
-use seam_client::app::{run_gui, ConnectConfig};
+use seam_client::app::{run_gui, ClientUiConfig, ConnectConfig};
 use seam_client::decoder::DecoderKind;
 use seam_client::webrtc::{ClientConnection, ConnectOptions, TlsClientConfig};
 
@@ -24,6 +24,17 @@ fn main() {
     let mut tls_insecure = false;
     let mut mic_enabled = false;
     let mut decoder = DecoderKind::Auto;
+    let mut exit_when_empty = false;
+    let mut local_url_open = true;
+    let mut remote_url_domains: Vec<String> = Vec::new();
+    if let Ok(domains) = std::env::var("SEAM_REMOTE_URL_DOMAINS") {
+        for d in domains.split(',') {
+            let d = d.trim();
+            if !d.is_empty() {
+                remote_url_domains.push(d.to_string());
+            }
+        }
+    }
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -63,6 +74,18 @@ fn main() {
                     decoder = v.parse().expect("invalid --decoder");
                 }
             }
+            "--exit-when-empty" => exit_when_empty = true,
+            "--no-local-url-open" => local_url_open = false,
+            "--remote-url-domain" => {
+                if let Some(v) = args.next() {
+                    for part in v.split(',') {
+                        let p = part.trim();
+                        if !p.is_empty() {
+                            remote_url_domains.push(p.to_string());
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -100,7 +123,12 @@ fn main() {
         local_ip,
         options,
     };
-    run_gui(conn, connect_cfg, force_software).expect("GUI exited with error");
+    let ui_cfg = ClientUiConfig {
+        exit_when_empty,
+        local_url_open,
+        remote_url_domains,
+    };
+    run_gui(conn, connect_cfg, ui_cfg, force_software).expect("GUI exited with error");
 }
 
 fn parse_server_arg(raw: &str) -> (SocketAddr, String, bool) {

@@ -108,6 +108,18 @@ pub struct DisplayInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppEntry {
+    /// Desktop entry identifier (e.g. `firefox.desktop`), used by `C2S::LaunchApp`.
+    pub id: String,
+    /// Human-readable application name from `[Desktop Entry] Name=`.
+    pub name: String,
+    /// Optional short subtitle/generic name from `GenericName=`.
+    pub generic_name: String,
+    /// Semicolon-separated XDG categories (e.g. `Network;WebBrowser;`).
+    pub categories: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WindowStateAction {
     /// Minimize (`true`) or restore/unminimize (`false`) the local OS window.
     SetMinimized(bool),
@@ -211,6 +223,14 @@ pub enum S2C {
         win_id: u32,
         action: WindowStateAction,
     },
+    /// Server-discovered GUI `.desktop` applications available to launch remotely.
+    AppList {
+        apps: Vec<AppEntry>,
+    },
+    /// Server requests the client to open an `http://` or `https://` URL in the local OS browser.
+    OpenUrl {
+        url: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -294,6 +314,30 @@ pub enum C2S {
         win_id: u32,
         maximized: bool,
         fullscreen: bool,
+    },
+    /// Force-terminate the process owning `win_id` (`SIGTERM` via `_NET_WM_PID` / Wayland PID).
+    WindowForceClose {
+        win_id: u32,
+    },
+    /// Client notifies server whether a window is currently visible or hidden in the Session Manager.
+    /// Hidden windows pause frame capture/streaming to save CPU and bandwidth until unhidden.
+    WindowSetVisible {
+        win_id: u32,
+        visible: bool,
+    },
+    /// Request a fresh scan of remote `.desktop` GUI applications.
+    RequestAppList,
+    /// Launch a previously advertised `.desktop` application by its `AppEntry::id`.
+    LaunchApp {
+        id: String,
+    },
+    /// Toggle whether the server should forward external URLs to this client (`true`) or open them remotely (`false`).
+    SetUrlForwarding {
+        enabled: bool,
+    },
+    /// Bounce a URL back to the server to open in the remote browser (e.g. client-side override or rule match).
+    OpenUrlRemote {
+        url: String,
     },
 }
 
