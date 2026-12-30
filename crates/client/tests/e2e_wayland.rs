@@ -753,8 +753,8 @@ fn e2e_wayland_native_window_pixels_state_visibility_and_close() {
         assert!(got_tray_update, "client did not receive S2C::TrayUpdate");
         assert!(got_notif, "client did not receive S2C::DesktopNotification");
 
-        // Send TrayClick and verify mock tray bridge receives `activate\tsni-demo\t12\t34`.
-        client.send(C2S::TrayClick {
+        // Send TrayActivate and verify mock tray bridge receives `activate\tsni-demo\t12\t34`.
+        client.send(C2S::TrayActivate {
             id: "sni-demo".into(),
             x: 12,
             y: 34,

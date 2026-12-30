@@ -4412,7 +4412,7 @@ xkb_symbols "(unnamed)" {
                     }
                     return Vec::new();
                 }
-                C2S::TrayClick { id, x, y } => {
+                C2S::TrayActivate { id, x, y } => {
                     if let Some(ref sock) = self.tray_sock {
                         let payload = format!("activate\t{id}\t{x}\t{y}");
                         let _ = sock.send_to(payload.as_bytes(), &self.tray_bridge_addr);

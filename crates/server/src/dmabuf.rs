@@ -1314,17 +1314,18 @@ mod tests {
         assert_eq!(read_back, encode_format_table(&pairs));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn drm_device_uevent_rejects_vgem_and_empty_and_accepts_pci_gpu() {
-        assert!(!is_usable_drm_device_uevent(""));
-        assert!(!is_usable_drm_device_uevent("   \n\t\n"));
-        assert!(!is_usable_drm_device_uevent(
+        assert!(!linux::is_usable_drm_device_uevent(""));
+        assert!(!linux::is_usable_drm_device_uevent("   \n\t\n"));
+        assert!(!linux::is_usable_drm_device_uevent(
             "DRIVER=vgem\nMODALIAS=platform:vgem\n"
         ));
-        assert!(is_usable_drm_device_uevent(
+        assert!(linux::is_usable_drm_device_uevent(
             "DRIVER=amdgpu\nPCI_CLASS=30000\nPCI_ID=1002:73DF\n"
         ));
-        assert!(is_usable_drm_device_uevent(
+        assert!(linux::is_usable_drm_device_uevent(
             "DRIVER=nvidia\nPCI_ID=10DE:2860\n"
         ));
     }
