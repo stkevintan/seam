@@ -788,11 +788,21 @@ impl X11CompositeSource {
             return;
         };
         for child in tree.children {
+            // Tracked application windows (toplevels, dialogs, tooltips) are never XEmbed tray
+            // icons even when toolkits such as Qt 6 set `_XEMBED_INFO` on normal windows.
+            if self.windows.contains_key(&child) {
+                continue;
+            }
             if self.has_xembed_info(child) {
-                if let Ok(attr_cookie) = self.conn.get_window_attributes(child) {
-                    if let Ok(attr) = attr_cookie.reply() {
+                if let (Ok(attr_cookie), Ok(geom_cookie)) = (
+                    self.conn.get_window_attributes(child),
+                    self.conn.get_geometry(child),
+                ) {
+                    if let (Ok(attr), Ok(geom)) = (attr_cookie.reply(), geom_cookie.reply()) {
                         if attr.class != WindowClass::INPUT_ONLY
+                            && !attr.override_redirect
                             && attr.map_state == MapState::VIEWABLE
+                            && is_xembed_tray_dimensions(geom.width, geom.height)
                         {
                             out.push(child);
                             continue;
@@ -800,10 +810,7 @@ impl X11CompositeSource {
                     }
                 }
             }
-            // Only recurse into non-tracked windows (docks, panels, WM frames for panels).
-            if !self.windows.contains_key(&child) {
-                self.collect_xembed_windows(child, depth + 1, out);
-            }
+            self.collect_xembed_windows(child, depth + 1, out);
         }
     }
 
@@ -2489,8 +2496,9 @@ fn lookup_desktop_icon(wm_class: &str) -> Option<(u16, u16, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        downscale_rgba, parse_desktop_icon_entry, parse_motif_wm_hints_decorated,
-        parse_net_wm_icon, percent_encode_file_uri, scale_x11_offset,
+        downscale_rgba, is_xembed_tray_dimensions, parse_desktop_icon_entry,
+        parse_motif_wm_hints_decorated, parse_net_wm_icon, percent_encode_file_uri,
+        scale_x11_offset,
     };
     use std::path::Path;
 
@@ -2569,6 +2577,21 @@ mod tests {
         assert!(parse_motif_wm_hints_decorated(&[0x1, 0x1, 0x0, 0x0, 0x0]));
         assert!(parse_motif_wm_hints_decorated(&[]));
     }
+    #[test]
+    fn is_xembed_tray_dimensions_filters_non_tray_windows() {
+        assert!(is_xembed_tray_dimensions(24, 24));
+        assert!(is_xembed_tray_dimensions(64, 64));
+        assert!(!is_xembed_tray_dimensions(1, 1));
+        assert!(!is_xembed_tray_dimensions(75, 36));
+        assert!(!is_xembed_tray_dimensions(1376, 1000));
+    }
+}
+
+/// Real XEmbed system tray icons are small (typically 16..64px); filter out 1x1 helpers
+/// and full application windows that happen to carry `_XEMBED_INFO` (e.g. Qt 6 toplevels).
+#[inline]
+fn is_xembed_tray_dimensions(w: u16, h: u16) -> bool {
+    (8..=64).contains(&w) && (8..=64).contains(&h)
 }
 
 /// Parse `_MOTIF_WM_HINTS` (5 x u32: flags, functions, decorations, input_mode, status).
