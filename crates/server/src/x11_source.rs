@@ -1573,7 +1573,7 @@ impl WindowSource for X11CompositeSource {
                                 .client_focus_until
                                 .get(&frame_win)
                                 .is_some_and(|&until| now < until);
-                        if !from_our_client && source_indication != 2 {
+                        if !from_our_client {
                             events.push(S2C::WindowState {
                                 win_id: frame_win,
                                 action: WindowStateAction::Activate,
