@@ -96,6 +96,16 @@ fn main() {
                     config.bitrate_bps = v.parse::<u32>().expect("invalid --bitrate");
                 }
             }
+            "--scale" => {
+                if let Some(v) = args.next() {
+                    let s = v.parse::<f32>().expect("invalid --scale");
+                    assert!(
+                        s.is_finite() && (0.25..=4.0).contains(&s),
+                        "invalid --scale {s} (expected 0.25..=4.0)"
+                    );
+                    config.x11_scale = s;
+                }
+            }
             "--token" => {
                 if let Some(v) = args.next() {
                     if !v.is_empty() {

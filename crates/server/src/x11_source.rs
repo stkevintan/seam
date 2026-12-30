@@ -111,6 +111,7 @@ pub struct X11CompositeSource {
     root: Window,
     screen_w: u16,
     screen_h: u16,
+    scale: f32,
     atoms: Atoms,
     atlas: SlackShelfAtlas,
     atlas_rgba: Vec<u8>,
@@ -151,7 +152,17 @@ enum ClipboardCmd {
 }
 
 impl X11CompositeSource {
-    pub fn connect(display: Option<&str>, atlas_w: u16, atlas_h: u16) -> Result<Self, String> {
+    pub fn connect(
+        display: Option<&str>,
+        atlas_w: u16,
+        atlas_h: u16,
+        scale: f32,
+    ) -> Result<Self, String> {
+        let scale = if scale.is_finite() {
+            scale.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
         let (conn, screen_num) = RustConnection::connect(display)
             .map_err(|e| format!("X11 connect({display:?}) failed: {e}"))?;
         let screen = &conn.setup().roots[screen_num];
@@ -236,6 +247,7 @@ impl X11CompositeSource {
             root,
             screen_w,
             screen_h,
+            scale,
             atoms,
             atlas,
             atlas_rgba,
@@ -393,7 +405,7 @@ impl X11CompositeSource {
             rel_y,
             w,
             h,
-            scale: 1.0,
+            scale: self.scale,
             title: if title.is_empty() {
                 if app_id.is_empty() {
                     format!("X11 Window 0x{xwin:x}")
@@ -1093,8 +1105,10 @@ impl X11CompositeSource {
 
     fn warp_pointer_to_window(&self, xwin: Window, x: f32, y: f32) {
         if let Some(tw) = self.windows.get(&xwin) {
-            let rx = (tw.root_x as i32 + x.round() as i32).clamp(0, i16::MAX as i32) as i16;
-            let ry = (tw.root_y as i32 + y.round() as i32).clamp(0, i16::MAX as i32) as i16;
+            let rx = (tw.root_x as i32 + (x * self.scale).round() as i32)
+                .clamp(0, i16::MAX as i32) as i16;
+            let ry = (tw.root_y as i32 + (y * self.scale).round() as i32)
+                .clamp(0, i16::MAX as i32) as i16;
             let _ = xtest::fake_input(
                 &self.conn,
                 xproto::MOTION_NOTIFY_EVENT,
@@ -1591,8 +1605,10 @@ impl WindowSource for X11CompositeSource {
                 let (aw, ah) = self.atlas.dimensions();
                 let max_w = aw.min(self.screen_w).max(64);
                 let max_h = ah.min(self.screen_h).max(48);
-                let w = req_w.clamp(64, max_w) as u32;
-                let h = req_h.clamp(48, max_h) as u32;
+                let scaled_w = (req_w as f32 * self.scale).round().clamp(1.0, u16::MAX as f32) as u16;
+                let scaled_h = (req_h as f32 * self.scale).round().clamp(1.0, u16::MAX as f32) as u16;
+                let w = scaled_w.clamp(64, max_w) as u32;
+                let h = scaled_h.clamp(48, max_h) as u32;
                 tracing::info!(
                     "C2S::WindowResize win=0x{:x} req={}x{} -> clamp={}x{}",
                     win_id,

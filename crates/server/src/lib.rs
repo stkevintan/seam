@@ -61,6 +61,9 @@ pub struct ServerConfig {
     pub atlas_h: u16,
     pub fps: u32,
     pub bitrate_bps: u32,
+    /// Fixed DPI scale factor reported for X11 windows (default `1.0`; e.g. `1.5` when apps run
+    /// under `QT_SCALE_FACTOR=1.5` / `GDK_SCALE=2`).
+    pub x11_scale: f32,
 }
 
 impl Default for ServerConfig {
@@ -77,6 +80,7 @@ impl Default for ServerConfig {
             atlas_h: 720,
             fps: 30,
             bitrate_bps: 3_500_000,
+            x11_scale: 1.0,
         }
     }
 }
