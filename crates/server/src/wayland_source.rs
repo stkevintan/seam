@@ -707,6 +707,7 @@ mod imp {
         pointer_win: Option<u32>,
         last_pointer_pos: (f64, f64),
         modifiers: ModifierTracker,
+        icon_cache: HashMap<String, Option<(u16, u16, Vec<u8>)>>,
     }
 
     impl CompositorState {
@@ -744,7 +745,21 @@ mod imp {
                 pointer_win: None,
                 last_pointer_pos: (0.0, 0.0),
                 modifiers: ModifierTracker::default(),
+                icon_cache: HashMap::new(),
             }
+        }
+
+        fn resolve_cached_app_icon(&mut self, app_id: &str) -> Option<(u16, u16, Vec<u8>)> {
+            let key = app_id.trim();
+            if key.is_empty() {
+                return None;
+            }
+            if let Some(cached) = self.icon_cache.get(key) {
+                return cached.clone();
+            }
+            let resolved = crate::apps::resolve_app_icon_rgba(key);
+            self.icon_cache.insert(key.to_string(), resolved.clone());
+            resolved
         }
 
         fn update_output_scale(&mut self, scale: f32) {
@@ -1487,7 +1502,8 @@ mod imp {
                     app_id,
                     is_popup,
                 } => {
-                    if let Some(existing) = self.xwayland_windows.get_mut(&xid) {
+                    let app_id_for_icon = app_id.clone();
+                    let win_id = if let Some(existing) = self.xwayland_windows.get_mut(&xid) {
                         existing.override_redirect = override_redirect;
                         existing.is_popup = is_popup;
                         existing.parent_xid = parent_xid;
@@ -1516,6 +1532,7 @@ mod imp {
                                 }
                             }
                         }
+                        win_id
                     } else {
                         let win_id = self.alloc_win_id();
                         self.win_to_xid.insert(win_id, xid);
@@ -1535,6 +1552,25 @@ mod imp {
                                 app_id,
                             },
                         );
+                        win_id
+                    };
+                    if !is_popup && !app_id_for_icon.is_empty() {
+                        let has_icon = self
+                            .shared
+                            .lock()
+                            .map(|g| g.icons.contains_key(&win_id))
+                            .unwrap_or(false);
+                        if !has_icon {
+                            if let Some((iw, ih, rgba)) =
+                                self.resolve_cached_app_icon(&app_id_for_icon)
+                            {
+                                if let Ok(mut shared) = self.shared.lock() {
+                                    if !shared.icons.contains_key(&win_id) {
+                                        shared.set_window_icon(win_id, iw, ih, rgba);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 XWaylandEvent::PairSurface {
@@ -3611,9 +3647,19 @@ xkb_symbols "(unnamed)" {
                     }
                 }
                 xdg_toplevel::Request::SetAppId { app_id } => {
-                    if let Some(xs) = state.xdg_surfaces.get_mut(&xid) {
+                    let wid = if let Some(xs) = state.xdg_surfaces.get_mut(&xid) {
                         if let XdgRole::Toplevel { app_id: a, .. } = &mut xs.role {
-                            *a = app_id;
+                            *a = app_id.clone();
+                        }
+                        Some(xs.win_id)
+                    } else {
+                        None
+                    };
+                    if let Some(wid) = wid {
+                        if let Some((iw, ih, rgba)) = state.resolve_cached_app_icon(&app_id) {
+                            if let Ok(mut shared) = state.shared.lock() {
+                                shared.set_window_icon(wid, iw, ih, rgba);
+                            }
                         }
                     }
                 }
@@ -4006,6 +4052,15 @@ xkb_symbols "(unnamed)" {
         ))
     }
 
+    #[derive(Clone)]
+    struct TrayItem {
+        title: String,
+        tooltip: String,
+        icon_w: u16,
+        icon_h: u16,
+        icon_rgba: Vec<u8>,
+    }
+
     /// Per-WebRTC-session `WindowSource` adapter backed by the persistent `WaylandCompositorHandle`.
     pub struct WaylandWindowSource {
         handle: WaylandCompositorHandle,
@@ -4015,6 +4070,10 @@ xkb_symbols "(unnamed)" {
         tracked_icons: HashMap<u32, u64>,  // win_id -> icon_seq
         hidden_windows: HashSet<u32>,
         force_blit: HashSet<u32>,
+        notify_sock: Option<std::net::UdpSocket>,
+        tray_sock: Option<std::net::UdpSocket>,
+        tray_bridge_addr: String,
+        tray_items: HashMap<String, TrayItem>,
         initial_events: Vec<S2C>,
         dirty: bool,
     }
@@ -4025,6 +4084,28 @@ xkb_symbols "(unnamed)" {
             atlas_w: u16,
             atlas_h: u16,
         ) -> Result<Self, String> {
+            let notify_addr = std::env::var("SEAM_NOTIFY_BIND_ADDR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "127.0.0.1:58189".to_string());
+            let notify_sock = std::net::UdpSocket::bind(&notify_addr)
+                .and_then(|s| {
+                    s.set_nonblocking(true)?;
+                    Ok(s)
+                })
+                .ok();
+            let tray_bridge_addr = std::env::var("SEAM_TRAY_BRIDGE_ADDR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "127.0.0.1:58191".to_string());
+            let tray_sock = std::net::UdpSocket::bind("127.0.0.1:0")
+                .and_then(|s| {
+                    s.set_nonblocking(true)?;
+                    let _ = s.send_to(b"sync", &tray_bridge_addr);
+                    Ok(s)
+                })
+                .ok();
+
             let mut src = Self {
                 handle,
                 atlas: SlackShelfAtlas::new(atlas_w, atlas_h, Duration::from_secs(5)),
@@ -4033,12 +4114,70 @@ xkb_symbols "(unnamed)" {
                 tracked_icons: HashMap::new(),
                 hidden_windows: HashSet::new(),
                 force_blit: HashSet::new(),
+                notify_sock,
+                tray_sock,
+                tray_bridge_addr,
+                tray_items: HashMap::new(),
                 initial_events: Vec::new(),
                 dirty: true,
             };
             let (evs, _) = src.sync_from_compositor();
             src.initial_events = evs;
             Ok(src)
+        }
+
+        fn poll_bridge_sockets(&mut self, events: &mut Vec<S2C>) {
+            if let Some(ref sock) = self.notify_sock {
+                let mut buf = [0u8; 4096];
+                while let Ok((n, _)) = sock.recv_from(&mut buf) {
+                    if let Ok(text) = std::str::from_utf8(&buf[..n]) {
+                        let mut parts = text.splitn(3, '\t');
+                        let app_name = parts.next().unwrap_or("").to_string();
+                        let summary = parts.next().unwrap_or("").to_string();
+                        let body = parts.next().unwrap_or("").to_string();
+                        if !summary.is_empty() || !body.is_empty() {
+                            events.push(S2C::DesktopNotification {
+                                app_name,
+                                summary,
+                                body,
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(ref sock) = self.tray_sock {
+                let mut buf = [0u8; 32768];
+                while let Ok((n, _)) = sock.recv_from(&mut buf) {
+                    if let Some(ev) = crate::x11_source::parse_tray_datagram(&buf[..n]) {
+                        match &ev {
+                            S2C::TrayUpdate {
+                                id,
+                                title,
+                                tooltip,
+                                icon_w,
+                                icon_h,
+                                icon_rgba,
+                            } => {
+                                self.tray_items.insert(
+                                    id.clone(),
+                                    TrayItem {
+                                        title: title.clone(),
+                                        tooltip: tooltip.clone(),
+                                        icon_w: *icon_w,
+                                        icon_h: *icon_h,
+                                        icon_rgba: icon_rgba.clone(),
+                                    },
+                                );
+                            }
+                            S2C::TrayRemove { id } => {
+                                self.tray_items.remove(id);
+                            }
+                            _ => {}
+                        }
+                        events.push(ev);
+                    }
+                }
+            }
         }
 
         fn blit_to_atlas(&mut self, slot: seam_proto::AtlasSlot, src_rgba: &[u8]) {
@@ -4217,13 +4356,33 @@ xkb_symbols "(unnamed)" {
                 }
             }
             events.extend(outbound);
+            self.poll_bridge_sockets(&mut events);
             (events, atlas_snap)
         }
     }
 
     impl WindowSource for WaylandWindowSource {
         fn initial_messages(&self) -> Vec<S2C> {
-            self.initial_events.clone()
+            let mut out = self.initial_events.clone();
+            let mut seen_tray: HashSet<String> = HashSet::new();
+            for ev in &out {
+                if let S2C::TrayUpdate { id, .. } = ev {
+                    seen_tray.insert(id.clone());
+                }
+            }
+            for (id, item) in &self.tray_items {
+                if !seen_tray.contains(id) {
+                    out.push(S2C::TrayUpdate {
+                        id: id.clone(),
+                        title: item.title.clone(),
+                        tooltip: item.tooltip.clone(),
+                        icon_w: item.icon_w,
+                        icon_h: item.icon_h,
+                        icon_rgba: item.icon_rgba.clone(),
+                    });
+                }
+            }
+            out
         }
 
         fn step_frame(&mut self) -> (Vec<S2C>, AtlasSnapshot) {
@@ -4240,20 +4399,31 @@ xkb_symbols "(unnamed)" {
         }
 
         fn handle_input(&mut self, msg: C2S) -> Vec<S2C> {
-            if let C2S::WindowSetVisible { win_id, visible } = msg {
-                if visible {
-                    if self.hidden_windows.remove(&win_id) {
-                        self.force_blit.insert(win_id);
-                        self.dirty = true;
+            match msg {
+                C2S::WindowSetVisible { win_id, visible } => {
+                    if visible {
+                        if self.hidden_windows.remove(&win_id) {
+                            self.force_blit.insert(win_id);
+                            self.dirty = true;
+                        }
+                    } else {
+                        self.hidden_windows.insert(win_id);
+                        self.force_blit.remove(&win_id);
                     }
-                } else {
-                    self.hidden_windows.insert(win_id);
-                    self.force_blit.remove(&win_id);
+                    return Vec::new();
                 }
-                return Vec::new();
+                C2S::TrayClick { id, x, y } => {
+                    if let Some(ref sock) = self.tray_sock {
+                        let payload = format!("activate\t{id}\t{x}\t{y}");
+                        let _ = sock.send_to(payload.as_bytes(), &self.tray_bridge_addr);
+                    }
+                    return Vec::new();
+                }
+                other => {
+                    let _ = self.handle.input_tx.send(other);
+                    Vec::new()
+                }
             }
-            let _ = self.handle.input_tx.send(msg);
-            Vec::new()
         }
 
         fn take_dirty(&mut self) -> bool {

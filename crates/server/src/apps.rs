@@ -276,6 +276,264 @@ pub fn parse_desktop_exec(exec: &str, app_name: &str) -> Vec<String> {
     out
 }
 
+/// Standard XDG icon search directories in priority order.
+fn icon_search_dirs() -> Vec<PathBuf> {
+    let mut base_dirs = Vec::new();
+    if let Ok(xdg_home) = std::env::var("XDG_DATA_HOME") {
+        if !xdg_home.is_empty() {
+            base_dirs.push(PathBuf::from(xdg_home));
+        }
+    } else if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            base_dirs.push(PathBuf::from(home).join(".local/share"));
+        }
+    }
+    let xdg_dirs = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
+    for part in xdg_dirs.split(':') {
+        if !part.is_empty() {
+            base_dirs.push(PathBuf::from(part));
+        }
+    }
+
+    let mut dirs = Vec::new();
+    for base in &base_dirs {
+        for size in ["64x64", "48x48", "128x128", "32x32", "256x256"] {
+            dirs.push(base.join("icons/hicolor").join(size).join("apps"));
+        }
+        dirs.push(base.join("pixmaps"));
+    }
+    for extra in [
+        "/var/lib/flatpak/exports/share/icons/hicolor/64x64/apps",
+        "/var/lib/flatpak/exports/share/icons/hicolor/128x128/apps",
+        "/usr/share/pixmaps",
+    ] {
+        let p = PathBuf::from(extra);
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    dirs
+}
+
+fn find_icon_name_in_desktop_dirs(app_id: &str, desktop_dirs: &[PathBuf]) -> Option<String> {
+    let needle = app_id.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let needle_lower = needle.to_lowercase();
+    let candidate_file = if needle.ends_with(".desktop") {
+        needle.to_string()
+    } else {
+        format!("{needle}.desktop")
+    };
+    let candidate_lower = candidate_file.to_lowercase();
+
+    let extract_icon = |content: &str| -> Option<String> {
+        let mut in_entry = false;
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                in_entry = line == "[Desktop Entry]";
+                continue;
+            }
+            if !in_entry {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim() == "Icon" {
+                    let val = v.trim();
+                    if !val.is_empty() {
+                        return Some(val.to_string());
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    // Fast path: exact `<app_id>.desktop` file match.
+    for dir in desktop_dirs {
+        let exact = dir.join(&candidate_file);
+        if let Ok(content) = std::fs::read_to_string(&exact) {
+            if let Some(icon) = extract_icon(&content) {
+                return Some(icon);
+            }
+        }
+    }
+
+    // Fallback: case-insensitive filename or StartupWMClass match.
+    for dir in desktop_dirs {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                continue;
+            }
+            let fname_match = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_lowercase() == candidate_lower);
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if fname_match {
+                if let Some(icon) = extract_icon(&content) {
+                    return Some(icon);
+                }
+            }
+            let mut in_entry = false;
+            let mut wm_class_match = false;
+            let mut icon_val = None;
+            for raw_line in content.lines() {
+                let line = raw_line.trim();
+                if line.starts_with('[') && line.ends_with(']') {
+                    in_entry = line == "[Desktop Entry]";
+                    continue;
+                }
+                if !in_entry {
+                    continue;
+                }
+                if let Some((k, v)) = line.split_once('=') {
+                    let k = k.trim();
+                    let v = v.trim();
+                    if k == "StartupWMClass" && v.to_lowercase() == needle_lower {
+                        wm_class_match = true;
+                    } else if k == "Icon" && !v.is_empty() && icon_val.is_none() {
+                        icon_val = Some(v.to_string());
+                    }
+                }
+            }
+            if wm_class_match {
+                if let Some(icon) = icon_val {
+                    return Some(icon);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Decode a PNG icon file into tightly packed RGBA8888, downscaling to at most 64x64.
+pub fn decode_png_icon_rgba(path: &Path) -> Option<(u16, u16, Vec<u8>)> {
+    const MAX_OUT: usize = 64;
+    const MAX_IN: usize = 1024;
+
+    let file = std::fs::File::open(path).ok()?;
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let buf_size = reader.output_buffer_size();
+    if buf_size > MAX_IN * MAX_IN * 4 {
+        return None;
+    }
+    let mut buf = vec![0u8; buf_size];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let w = info.width as usize;
+    let h = info.height as usize;
+    if w == 0 || h == 0 || w > MAX_IN || h > MAX_IN {
+        return None;
+    }
+    let raw = &buf[..info.buffer_size()];
+    let rgba: Vec<u8> = match info.color_type {
+        png::ColorType::Rgba => raw.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity(w * h * 4);
+            for px in raw.chunks_exact(3) {
+                out.extend_from_slice(&[px[0], px[1], px[2], 0xFF]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity(w * h * 4);
+            for px in raw.chunks_exact(2) {
+                out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity(w * h * 4);
+            for &g in raw {
+                out.extend_from_slice(&[g, g, g, 0xFF]);
+            }
+            out
+        }
+        _ => return None,
+    };
+    if rgba.len() < w * h * 4 {
+        return None;
+    }
+
+    if w <= MAX_OUT && h <= MAX_OUT {
+        return Some((w as u16, h as u16, rgba));
+    }
+    let (out_w, out_h) = if w >= h {
+        (MAX_OUT, (h * MAX_OUT / w).max(1))
+    } else {
+        ((w * MAX_OUT / h).max(1), MAX_OUT)
+    };
+    let mut scaled = Vec::with_capacity(out_w * out_h * 4);
+    for dy in 0..out_h {
+        let sy = (dy * h / out_h).min(h - 1);
+        for dx in 0..out_w {
+            let sx = (dx * w / out_w).min(w - 1);
+            let off = (sy * w + sx) * 4;
+            scaled.extend_from_slice(&rgba[off..off + 4]);
+        }
+    }
+    Some((out_w as u16, out_h as u16, scaled))
+}
+
+/// Resolve an XDG `app_id` (from `xdg_toplevel.set_app_id` or `WM_CLASS`) to an RGBA8888 icon
+/// (<= 64x64) by consulting `.desktop` `Icon=` entries and standard XDG icon theme PNGs.
+pub fn resolve_app_icon_rgba(app_id: &str) -> Option<(u16, u16, Vec<u8>)> {
+    resolve_app_icon_rgba_in_dirs(app_id, &desktop_search_dirs(), &icon_search_dirs())
+}
+
+pub fn resolve_app_icon_rgba_in_dirs(
+    app_id: &str,
+    desktop_dirs: &[PathBuf],
+    icon_dirs: &[PathBuf],
+) -> Option<(u16, u16, Vec<u8>)> {
+    let icon_key = find_icon_name_in_desktop_dirs(app_id, desktop_dirs)
+        .unwrap_or_else(|| app_id.trim().to_string());
+    if icon_key.is_empty() {
+        return None;
+    }
+
+    let p = Path::new(&icon_key);
+    if p.is_absolute() {
+        if p.is_file() {
+            return decode_png_icon_rgba(p);
+        }
+        return None;
+    }
+
+    let base_name = icon_key.strip_suffix(".png").unwrap_or(&icon_key);
+    let candidates = [
+        format!("{base_name}.png"),
+        format!("{}.png", base_name.to_lowercase()),
+    ];
+    for dir in icon_dirs {
+        for cand in &candidates {
+            let path = dir.join(cand);
+            if path.is_file() {
+                if let Some(decoded) = decode_png_icon_rgba(&path) {
+                    return Some(decoded);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Spawn a discovered `DesktopApp` detached with the session's display/URL-forwarding environment.
 pub fn launch_desktop_app(app: &DesktopApp, env_overrides: &[(&str, String)]) -> Result<(), String> {
     let (program, args) = app
@@ -336,5 +594,51 @@ Exec=firefox %u
 
         let term = "[Desktop Entry]\nType=Application\nName=htop\nExec=htop\nTerminal=true\n";
         assert!(parse_desktop_entry("htop.desktop", term).is_none());
+    }
+
+    #[test]
+    fn resolve_app_icon_rgba_finds_desktop_icon_and_downscales_png() {
+        let base = std::env::temp_dir().join(format!("seam-apps-icon-test-{}", std::process::id()));
+        let apps_dir = base.join("applications");
+        let icons_dir = base.join("icons");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&apps_dir).unwrap();
+        std::fs::create_dir_all(&icons_dir).unwrap();
+
+        // Write a 128x64 red PNG icon (should downscale to 64x32 preserving aspect ratio).
+        let png_path = icons_dir.join("demo-icon.png");
+        {
+            let file = std::fs::File::create(&png_path).unwrap();
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(file), 128, 64);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            let mut pixels = Vec::with_capacity(128 * 64 * 4);
+            for _ in 0..(128 * 64) {
+                pixels.extend_from_slice(&[0xEE, 0x22, 0x11, 0xFF]);
+            }
+            writer.write_image_data(&pixels).unwrap();
+        }
+
+        std::fs::write(
+            apps_dir.join("org.example.Demo.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Demo\nStartupWMClass=DemoClass\nIcon=demo-icon\nExec=/bin/true\n",
+        )
+        .unwrap();
+
+        let (w, h, rgba) =
+            resolve_app_icon_rgba_in_dirs("org.example.Demo", &[apps_dir.clone()], &[icons_dir.clone()])
+                .expect("exact desktop app_id should resolve icon");
+        assert_eq!((w, h), (64, 32));
+        assert_eq!(rgba.len(), 64 * 32 * 4);
+        assert_eq!(&rgba[..4], &[0xEE, 0x22, 0x11, 0xFF]);
+
+        // Also match via StartupWMClass (case-insensitive).
+        let (w2, h2, _) =
+            resolve_app_icon_rgba_in_dirs("democlass", &[apps_dir], &[icons_dir])
+                .expect("StartupWMClass fallback should resolve icon");
+        assert_eq!((w2, h2), (64, 32));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

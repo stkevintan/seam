@@ -470,6 +470,48 @@ fn e2e_wayland_native_window_pixels_state_visibility_and_close() {
     init_crypto();
 
     let tmp = TempDirGuard(make_temp_dir("e2e-wl"));
+    let apps_dir = tmp.0.join("applications");
+    fs::create_dir_all(&apps_dir).unwrap();
+    let icon_path = tmp.0.join("seam-e2e-icon.png");
+    const BLUE_1X1_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x50,
+        0x4a, 0x7b, 0xf7, 0x1f, 0x00, 0x04, 0x9a, 0x02, 0x76, 0xa6, 0x9e, 0xf4, 0x43, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    fs::write(&icon_path, BLUE_1X1_PNG).unwrap();
+    fs::write(
+        apps_dir.join("seam.e2e.wl.desktop"),
+        format!(
+            "[Desktop Entry]\nType=Application\nName=Seam Wayland E2E\nIcon={}\nExec=/bin/true\n",
+            icon_path.display()
+        ),
+    )
+    .unwrap();
+
+    // Ephemeral UDP sockets for SNI tray bridge & desktop notifications.
+    let tray_bridge_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind mock tray bridge");
+    tray_bridge_sock
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let tray_bridge_addr = tray_bridge_sock.local_addr().unwrap();
+
+    let notify_addr = {
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").expect("probe notify port");
+        probe.local_addr().unwrap()
+    };
+
+    let prev_xdg_data_dirs = std::env::var_os("XDG_DATA_DIRS");
+    let prev_tray_addr = std::env::var_os("SEAM_TRAY_BRIDGE_ADDR");
+    let prev_notify_addr = std::env::var_os("SEAM_NOTIFY_BIND_ADDR");
+    // SAFETY: serialized by TEST_LOCK before spawning server threads.
+    unsafe {
+        std::env::set_var("XDG_DATA_DIRS", &tmp.0);
+        std::env::set_var("SEAM_TRAY_BRIDGE_ADDR", tray_bridge_addr.to_string());
+        std::env::set_var("SEAM_NOTIFY_BIND_ADDR", notify_addr.to_string());
+    }
+
     let server = spawn_server(ServerConfig {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
         mode: CaptureMode::Wayland {
@@ -592,14 +634,30 @@ fn e2e_wayland_native_window_pixels_state_visibility_and_close() {
     let mut layouts: HashMap<u32, Vec<AtlasSlot>> = HashMap::new();
     let mut target_win_id: Option<u32> = None;
     let mut verified_red = false;
+    let mut verified_icon = false;
 
-    // Phase 1: Wait for WindowCreate + decoded bright-red H.264 pixels.
+    // Phase 1: Wait for WindowCreate + native .desktop WindowIcon + decoded bright-red H.264 pixels.
     let p1_deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < p1_deadline && !(target_win_id.is_some() && verified_red) {
+    while Instant::now() < p1_deadline && !(target_win_id.is_some() && verified_red && verified_icon)
+    {
         match client.events.recv_timeout(Duration::from_millis(150)) {
             Ok(ClientEvent::Control(S2C::WindowCreate(meta))) => {
                 if meta.title == "Seam Wayland E2E" && meta.app_id == "seam.e2e.wl" {
                     target_win_id = Some(meta.win_id);
+                }
+            }
+            Ok(ClientEvent::Control(S2C::WindowIcon {
+                win_id,
+                width,
+                height,
+                rgba,
+            })) => {
+                if target_win_id.is_none_or(|tid| tid == win_id)
+                    && width == 1
+                    && height == 1
+                    && rgba == vec![0x22, 0x66, 0xee, 0xff]
+                {
+                    verified_icon = true;
                 }
             }
             Ok(ClientEvent::Control(S2C::AtlasLayout { epoch, slots, .. })) => {
@@ -621,6 +679,114 @@ fn e2e_wayland_native_window_pixels_state_visibility_and_close() {
     }
     let win_id = target_win_id.expect("did not receive WindowCreate for Seam Wayland E2E");
     assert!(verified_red, "decoded H.264 pixels for Wayland window were not red");
+    assert!(
+        verified_icon,
+        "client did not receive S2C::WindowIcon resolved from native Wayland .desktop Icon="
+    );
+
+    // Phase 1b: SNI tray bridge (sync -> TrayUpdate -> TrayClick -> TrayRemove) + DesktopNotification.
+    {
+        let mut sync_buf = [0u8; 64];
+        let (n, server_tray_peer) = tray_bridge_sock
+            .recv_from(&mut sync_buf)
+            .expect("mock tray bridge should receive initial 'sync' from WaylandWindowSource");
+        assert_eq!(&sync_buf[..n], b"sync");
+
+        let id = b"sni-demo";
+        let title = b"Demo Tray";
+        let tooltip = b"Demo Tooltip";
+        let mut upsert = Vec::new();
+        upsert.push(1u8);
+        upsert.extend_from_slice(&(id.len() as u16).to_be_bytes());
+        upsert.extend_from_slice(&(title.len() as u16).to_be_bytes());
+        upsert.extend_from_slice(&(tooltip.len() as u16).to_be_bytes());
+        upsert.extend_from_slice(&1u16.to_be_bytes());
+        upsert.extend_from_slice(&1u16.to_be_bytes());
+        upsert.extend_from_slice(id);
+        upsert.extend_from_slice(title);
+        upsert.extend_from_slice(tooltip);
+        upsert.extend_from_slice(&[0x11, 0x22, 0x33, 0xff]);
+        tray_bridge_sock
+            .send_to(&upsert, server_tray_peer)
+            .expect("send tray upsert");
+
+        let notif_sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        notif_sender
+            .send_to(b"WeChat\tHi\tWorld", notify_addr)
+            .expect("send desktop notification");
+
+        let mut got_tray_update = false;
+        let mut got_notif = false;
+        let bridge_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < bridge_deadline && !(got_tray_update && got_notif) {
+            match client.events.recv_timeout(Duration::from_millis(100)) {
+                Ok(ClientEvent::Control(S2C::TrayUpdate {
+                    id,
+                    title,
+                    tooltip,
+                    icon_w,
+                    icon_h,
+                    icon_rgba,
+                })) => {
+                    if id == "sni-demo"
+                        && title == "Demo Tray"
+                        && tooltip == "Demo Tooltip"
+                        && icon_w == 1
+                        && icon_h == 1
+                        && icon_rgba == vec![0x11, 0x22, 0x33, 0xff]
+                    {
+                        got_tray_update = true;
+                    }
+                }
+                Ok(ClientEvent::Control(S2C::DesktopNotification {
+                    app_name,
+                    summary,
+                    body,
+                })) => {
+                    if app_name == "WeChat" && summary == "Hi" && body == "World" {
+                        got_notif = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(got_tray_update, "client did not receive S2C::TrayUpdate");
+        assert!(got_notif, "client did not receive S2C::DesktopNotification");
+
+        // Send TrayClick and verify mock tray bridge receives `activate\tsni-demo\t12\t34`.
+        client.send(C2S::TrayClick {
+            id: "sni-demo".into(),
+            x: 12,
+            y: 34,
+        });
+        let mut click_buf = [0u8; 128];
+        let (cn, _) = tray_bridge_sock
+            .recv_from(&mut click_buf)
+            .expect("mock tray bridge should receive TrayClick activate");
+        assert_eq!(&click_buf[..cn], b"activate\tsni-demo\t12\t34");
+
+        // Send TrayRemove and verify client receives S2C::TrayRemove.
+        let mut remove = Vec::new();
+        remove.push(2u8);
+        remove.extend_from_slice(&(id.len() as u16).to_be_bytes());
+        remove.extend_from_slice(id);
+        tray_bridge_sock
+            .send_to(&remove, server_tray_peer)
+            .expect("send tray remove");
+
+        let mut got_tray_remove = false;
+        let rm_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < rm_deadline && !got_tray_remove {
+            if let Ok(ClientEvent::Control(S2C::TrayRemove { id })) =
+                client.events.recv_timeout(Duration::from_millis(100))
+            {
+                if id == "sni-demo" {
+                    got_tray_remove = true;
+                }
+            }
+        }
+        assert!(got_tray_remove, "client did not receive S2C::TrayRemove");
+    }
 
     // Phase 2: Bidirectional WindowStateSync -> Wayland client receives xdg_toplevel Maximized.
     client.send(C2S::WindowStateSync {
@@ -719,6 +885,21 @@ fn e2e_wayland_native_window_pixels_state_visibility_and_close() {
     let _ = wl_thread.join();
     client.shutdown();
     server.stop();
+
+    unsafe {
+        match prev_xdg_data_dirs {
+            Some(v) => std::env::set_var("XDG_DATA_DIRS", v),
+            None => std::env::remove_var("XDG_DATA_DIRS"),
+        }
+        match prev_tray_addr {
+            Some(v) => std::env::set_var("SEAM_TRAY_BRIDGE_ADDR", v),
+            None => std::env::remove_var("SEAM_TRAY_BRIDGE_ADDR"),
+        }
+        match prev_notify_addr {
+            Some(v) => std::env::set_var("SEAM_NOTIFY_BIND_ADDR", v),
+            None => std::env::remove_var("SEAM_NOTIFY_BIND_ADDR"),
+        }
+    }
 }
 
 /// 3. XWayland E2E: real `Xwayland -rootless` + two separate X11 client processes ->
