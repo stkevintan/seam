@@ -175,8 +175,12 @@ fn main() {
                 }
             }
             "--open-url" => {
-                if let Some(v) = args.next() {
-                    open_url_arg = Some(v);
+                match args.next() {
+                    Some(v) if !v.is_empty() => open_url_arg = Some(v),
+                    _ => {
+                        eprintln!("usage: seam-server --open-url <http(s)://...>");
+                        std::process::exit(2);
+                    }
                 }
             }
             _ => {}

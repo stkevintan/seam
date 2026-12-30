@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 /// Configuration for URL routing on `seam-server`.
@@ -139,6 +139,7 @@ pub fn open_url_in_remote_browser(
             candidates.push(b.to_string());
         }
     }
+    let bypass_active = std::env::var("SEAM_URL_FORWARD_BYPASS").as_deref() == Ok("1");
     for fallback in [
         "google-chrome",
         "chromium",
@@ -146,6 +147,9 @@ pub fn open_url_in_remote_browser(
         "firefox",
         "xdg-open",
     ] {
+        if fallback == "xdg-open" && bypass_active {
+            continue;
+        }
         if !candidates.iter().any(|c| c == fallback) {
             candidates.push(fallback.to_string());
         }
@@ -156,6 +160,7 @@ pub fn open_url_in_remote_browser(
         let mut cmd = Command::new(&bin);
         cmd.arg(url)
             .env("SEAM_URL_FORWARD_BYPASS", "1")
+            .env_remove("BROWSER")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -180,7 +185,8 @@ pub struct UrlForwardHub {
     config: UrlRoutingConfig,
     socket_path: PathBuf,
     client_enabled: AtomicBool,
-    active_tx: Mutex<Option<mpsc::Sender<String>>>,
+    next_session_id: AtomicU64,
+    active_tx: Mutex<Option<(u64, mpsc::Sender<String>)>>,
 }
 
 impl UrlForwardHub {
@@ -193,6 +199,7 @@ impl UrlForwardHub {
             config,
             socket_path,
             client_enabled: AtomicBool::new(true),
+            next_session_id: AtomicU64::new(1),
             active_tx: Mutex::new(None),
         })
     }
@@ -205,17 +212,21 @@ impl UrlForwardHub {
         &self.config
     }
 
-    pub fn register_session(&self) -> mpsc::Receiver<String> {
+    pub fn register_session(&self) -> (u64, mpsc::Receiver<String>) {
+        let id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
+        self.client_enabled.store(true, Ordering::Relaxed);
         if let Ok(mut guard) = self.active_tx.lock() {
-            *guard = Some(tx);
+            *guard = Some((id, tx));
         }
-        rx
+        (id, rx)
     }
 
-    pub fn unregister_session(&self) {
+    pub fn unregister_session(&self, session_id: u64) {
         if let Ok(mut guard) = self.active_tx.lock() {
-            *guard = None;
+            if guard.as_ref().is_some_and(|(id, _)| *id == session_id) {
+                *guard = None;
+            }
         }
     }
 
@@ -238,7 +249,7 @@ impl UrlForwardHub {
         let Ok(mut guard) = self.active_tx.lock() else {
             return false;
         };
-        if let Some(ref tx) = *guard {
+        if let Some((_, ref tx)) = *guard {
             if tx.send(url.to_string()).is_ok() {
                 return true;
             }
@@ -421,5 +432,25 @@ mod tests {
         // Regular public URLs forward to the local browser.
         assert!(!should_open_remotely("https://github.com/stkevintan/seam", &rules));
         assert!(!should_open_remotely("https://notintranet.corp/", &rules));
+    }
+
+    #[test]
+    fn reconnect_unregister_old_session_does_not_clear_new_session_and_resets_enabled() {
+        let hub = UrlForwardHub::new(UrlRoutingConfig::default());
+        let (old_id, _old_rx) = hub.register_session();
+        hub.set_client_enabled(false);
+        assert!(!hub.try_forward_to_client("https://example.com"));
+
+        // New session registers before old session drops: client_enabled resets to true.
+        let (new_id, new_rx) = hub.register_session();
+        assert_ne!(old_id, new_id);
+        hub.unregister_session(old_id);
+
+        assert!(hub.try_forward_to_client("https://example.com/new"));
+        assert_eq!(new_rx.try_recv().ok().as_deref(), Some("https://example.com/new"));
+
+        // Unregistering the active session clears forwarding.
+        hub.unregister_session(new_id);
+        assert!(!hub.try_forward_to_client("https://example.com/after"));
     }
 }

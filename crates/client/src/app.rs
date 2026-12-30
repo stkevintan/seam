@@ -188,9 +188,6 @@ impl SeamApp {
             }
         };
         let local_url_open = ui_cfg.local_url_open;
-        if !local_url_open {
-            conn.send(C2S::SetUrlForwarding { enabled: false });
-        }
         Self {
             conn,
             connect_cfg,
@@ -827,15 +824,13 @@ impl SeamApp {
                         win.set_window_level(wl);
                     }
                     WindowStateAction::Activate => {
-                        if should_auto_unhide(
-                            self.hide_all_active,
-                            self.hidden_windows.contains(&win_id),
-                        ) {
+                        let is_hidden = self.hidden_windows.contains(&win_id);
+                        if should_auto_unhide(self.hide_all_active, is_hidden) {
                             tracing::info!(
                                 "remote window 0x{win_id:x} activated while hidden -> auto-unhiding"
                             );
                             self.set_window_hidden(win_id, false);
-                        } else if let Some(win) = self.windows_by_remote.get(&win_id) {
+                        } else if !is_hidden {
                             if win.is_minimized() == Some(true) {
                                 win.set_minimized(false);
                             }
@@ -1007,10 +1002,6 @@ impl SeamApp {
                             self.disconnected = false;
                             self.reconnect_at = None;
                             self.reconnect_attempt = 0;
-                            if !self.local_url_open {
-                                self.conn
-                                    .send_reliable(C2S::SetUrlForwarding { enabled: false });
-                            }
                             self.mark_manager_menu_dirty();
                         }
                         Err(e) => {
@@ -1039,7 +1030,11 @@ impl SeamApp {
                     self.handle_disconnect();
                     return;
                 }
-                Ok(ClientEvent::Connected) => {}
+                Ok(ClientEvent::Connected) => {
+                    self.conn.send_reliable(C2S::SetUrlForwarding {
+                        enabled: self.local_url_open,
+                    });
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
             }
         }

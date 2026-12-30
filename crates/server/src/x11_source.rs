@@ -2028,7 +2028,7 @@ impl WindowSource for X11CompositeSource {
                 let mut signaled = false;
                 #[cfg(target_os = "linux")]
                 if let Some(pid) = self.read_window_pid(client_win) {
-                    if pid > 1 {
+                    if pid > 1 && pid <= i32::MAX as u32 && pid != std::process::id() {
                         tracing::info!(
                             "C2S::WindowForceClose win=0x{win_id:x} -> SIGTERM pid={pid}"
                         );

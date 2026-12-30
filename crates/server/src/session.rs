@@ -25,11 +25,12 @@ use crate::{session_env_overrides, CaptureMode, ServerConfig};
 
 struct SessionUrlGuard {
     hub: Arc<UrlForwardHub>,
+    session_id: u64,
 }
 
 impl Drop for SessionUrlGuard {
     fn drop(&mut self) {
-        self.hub.unregister_session();
+        self.hub.unregister_session(self.session_id);
     }
 }
 
@@ -132,9 +133,10 @@ pub fn run_session(
     wayland: Option<WaylandCompositorHandle>,
     url_hub: Arc<UrlForwardHub>,
 ) {
-    let url_rx = url_hub.register_session();
+    let (url_session_id, url_rx) = url_hub.register_session();
     let _url_guard = SessionUrlGuard {
         hub: url_hub.clone(),
+        session_id: url_session_id,
     };
     let env_overrides = session_env_overrides(&config.mode, url_hub.socket_path());
     let mut cached_apps: Vec<DesktopApp> = if matches!(config.mode, CaptureMode::Demo) {

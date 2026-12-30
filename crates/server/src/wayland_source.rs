@@ -1906,10 +1906,20 @@ mod imp {
                     }
                 }
                 C2S::WindowForceClose { win_id } => {
+                    if let Some(&xid) = self.win_to_xid.get(&win_id) {
+                        if let Some(ref tx) = self.xwl_cmd_tx {
+                            let _ = tx.send(XWaylandCmd::ForceClose { xid });
+                        }
+                        return;
+                    }
+                    if !self.win_to_xdg.contains_key(&win_id) {
+                        return;
+                    }
                     if let Some(surf) = self.surface_for_win(win_id) {
                         if let Some(client) = surf.client() {
                             if let Ok(creds) = client.get_credentials(dh) {
-                                if creds.pid > 1 {
+                                let self_pid = std::process::id() as libc::pid_t;
+                                if creds.pid > 1 && creds.pid != self_pid {
                                     tracing::info!(
                                         "Wayland C2S::WindowForceClose win={win_id} -> SIGTERM pid={}",
                                         creds.pid
@@ -1917,14 +1927,8 @@ mod imp {
                                     unsafe {
                                         libc::kill(creds.pid, libc::SIGTERM);
                                     }
-                                    return;
                                 }
                             }
-                        }
-                    }
-                    if let Some(&xid) = self.win_to_xid.get(&win_id) {
-                        if let Some(ref tx) = self.xwl_cmd_tx {
-                            let _ = tx.send(XWaylandCmd::Close { xid });
                         }
                     }
                 }

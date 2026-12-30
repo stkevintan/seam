@@ -251,7 +251,6 @@ fn run_client_loop(
     let mut mic_pts: u64 = 0;
     let local_addr = socket.local_addr().unwrap();
     let mut buf = vec![0u8; 65536];
-    let mut open_channels = 0u8;
     let mut last_pli = Instant::now() - Duration::from_secs(10);
 
     while !stop.load(Ordering::SeqCst) {
@@ -308,10 +307,9 @@ fn run_client_loop(
                         let _ = ev_tx.send(ClientEvent::Disconnected);
                         return;
                     }
-                    Event::ChannelOpen(_, label) => {
+                    Event::ChannelOpen(id, label) => {
                         tracing::info!("client datachannel open: {label}");
-                        open_channels += 1;
-                        if open_channels == 1 {
+                        if id == input_id {
                             let _ = ev_tx.send(ClientEvent::Connected);
                         }
                     }
