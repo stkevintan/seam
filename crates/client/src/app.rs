@@ -15,7 +15,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 #[cfg(target_os = "windows")]
 use winit::platform::windows::{WindowAttributesExtWindows, WindowExtWindows};
-use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
+use winit::window::{ResizeDirection, Window, WindowAttributes, WindowId, WindowLevel};
 
 use crate::keymap::winit_keycode_to_evdev;
 use crate::renderer::{create_renderer, Renderer};
@@ -489,6 +489,23 @@ impl SeamApp {
                     self.sync_ime_cursor_area(win_id);
                 }
             }
+            S2C::WindowStartMove { win_id } => {
+                if let Some(win) = self.windows_by_remote.get(&win_id) {
+                    if let Err(e) = win.drag_window() {
+                        tracing::debug!("drag_window(0x{win_id:x}) failed: {e}");
+                    }
+                }
+            }
+            S2C::WindowStartResize { win_id, direction } => {
+                if let (Some(win), Some(dir)) = (
+                    self.windows_by_remote.get(&win_id),
+                    ewmh_resize_direction(direction),
+                ) {
+                    if let Err(e) = win.drag_resize_window(dir) {
+                        tracing::debug!("drag_resize_window(0x{win_id:x}, {dir:?}) failed: {e}");
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -541,6 +558,8 @@ impl SeamApp {
             {
                 attrs = attrs.with_skip_taskbar(true);
             }
+        } else if !meta.decorated {
+            attrs = attrs.with_decorations(false);
         }
         match event_loop.create_window(attrs) {
             Ok(win) => {
@@ -1434,9 +1453,33 @@ fn atlas_max_logical_size(atlas_w: u16, atlas_h: u16, remote_scale: f32) -> (f64
     )
 }
 
+/// Map EWMH `_NET_WM_MOVERESIZE` direction (0..=7) to winit `ResizeDirection`.
+fn ewmh_resize_direction(direction: u8) -> Option<ResizeDirection> {
+    match direction {
+        0 => Some(ResizeDirection::NorthWest),
+        1 => Some(ResizeDirection::North),
+        2 => Some(ResizeDirection::NorthEast),
+        3 => Some(ResizeDirection::East),
+        4 => Some(ResizeDirection::SouthEast),
+        5 => Some(ResizeDirection::South),
+        6 => Some(ResizeDirection::SouthWest),
+        7 => Some(ResizeDirection::West),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ewmh_resize_direction_maps_all_eight_edges() {
+        assert_eq!(ewmh_resize_direction(0), Some(ResizeDirection::NorthWest));
+        assert_eq!(ewmh_resize_direction(3), Some(ResizeDirection::East));
+        assert_eq!(ewmh_resize_direction(4), Some(ResizeDirection::SouthEast));
+        assert_eq!(ewmh_resize_direction(7), Some(ResizeDirection::West));
+        assert_eq!(ewmh_resize_direction(8), None);
+    }
 
     #[test]
     fn meta_logical_size_divides_hidpi_buffer_dimensions() {

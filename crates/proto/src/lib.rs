@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 
 pub const DC_CTRL: &str = "dc-ctrl";
 pub const DC_INPUT: &str = "dc-input";
@@ -77,6 +77,7 @@ pub struct WindowMeta {
     pub app_id: String,
     pub accept_focus: bool,
     pub input_region: Option<Vec<Rect>>,
+    pub decorated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -181,6 +182,14 @@ pub enum S2C {
         width: u16,
         height: u16,
         rgba: Vec<u8>,
+    },
+    WindowStartMove {
+        win_id: u32,
+    },
+    WindowStartResize {
+        win_id: u32,
+        /// EWMH `_NET_WM_MOVERESIZE` direction (0=NW, 1=N, 2=NE, 3=E, 4=SE, 5=S, 6=SW, 7=W).
+        direction: u8,
     },
 }
 
