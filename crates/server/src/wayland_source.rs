@@ -19,6 +19,16 @@ mod imp {
     #[derive(Clone)]
     pub struct WaylandCompositorHandle;
 
+    impl WaylandCompositorHandle {
+        pub fn socket_name(&self) -> Option<&str> {
+            None
+        }
+
+        pub fn xwayland_display(&self) -> Option<String> {
+            None
+        }
+    }
+
     pub fn spawn_wayland_compositor(
         _socket: Option<String>,
         _xwayland: bool,
@@ -370,8 +380,19 @@ mod imp {
     #[derive(Clone)]
     pub struct WaylandCompositorHandle {
         pub socket_name: String,
+        xwayland_display: Arc<Mutex<Option<String>>>,
         shared: Arc<Mutex<SharedState>>,
         input_tx: mpsc::Sender<C2S>,
+    }
+
+    impl WaylandCompositorHandle {
+        pub fn socket_name(&self) -> Option<&str> {
+            Some(&self.socket_name)
+        }
+
+        pub fn xwayland_display(&self) -> Option<String> {
+            self.xwayland_display.lock().ok().and_then(|g| g.clone())
+        }
     }
 
     struct SeamClientData {
@@ -3813,6 +3834,10 @@ xkb_symbols "(unnamed)" {
         } else {
             None
         };
+        let xwayland_display = xwl_bridge
+            .as_ref()
+            .map(|b| b.display_name.clone())
+            .unwrap_or_else(|| Arc::new(Mutex::new(None)));
 
         tracing::info!(
             "seam-wayland rootless compositor listening on WAYLAND_DISPLAY={socket_name} xwayland={xwayland} (XDG_RUNTIME_DIR={runtime_dir})"
@@ -3903,6 +3928,7 @@ xkb_symbols "(unnamed)" {
         Ok((
             WaylandCompositorHandle {
                 socket_name,
+                xwayland_display,
                 shared,
                 input_tx,
             },
