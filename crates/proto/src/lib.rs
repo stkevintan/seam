@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 
 pub const DC_CTRL: &str = "dc-ctrl";
 pub const DC_INPUT: &str = "dc-input";
@@ -63,10 +63,6 @@ pub struct Rect {
     pub h: u16,
 }
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WindowMeta {
     pub win_id: u32,
@@ -81,7 +77,6 @@ pub struct WindowMeta {
     pub app_id: String,
     pub accept_focus: bool,
     pub input_region: Option<Vec<Rect>>,
-    #[serde(default = "default_true")]
     pub decorated: bool,
 }
 
