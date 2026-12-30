@@ -1079,8 +1079,17 @@ mod imp {
                         last_h,
                         ..
                     } => {
-                        *last_w = w;
-                        *last_h = h;
+                        let logical_scale = if scale.is_finite() && scale > 0.0 {
+                            scale
+                        } else {
+                            1.0
+                        };
+                        *last_w = ((w as f32) / logical_scale)
+                            .round()
+                            .clamp(1.0, u16::MAX as f32) as u16;
+                        *last_h = ((h as f32) / logical_scale)
+                            .round()
+                            .clamp(1.0, u16::MAX as f32) as u16;
                         WindowMeta {
                             win_id,
                             kind: WindowKind::Toplevel,
@@ -1860,16 +1869,20 @@ mod imp {
                         return;
                     };
                     let serial = self.next_serial();
-                    if let Some(xs) = self.xdg_surfaces.get(&xdg_id) {
+                    if let Some(xs) = self.xdg_surfaces.get_mut(&xdg_id) {
                         if let XdgRole::Toplevel {
                             resource,
+                            last_w,
+                            last_h,
                             maximized,
                             fullscreen,
                             ..
-                        } = &xs.role
+                        } = &mut xs.role
                         {
+                            *last_w = w.max(1);
+                            *last_h = h.max(1);
                             let states = build_toplevel_states(*maximized, *fullscreen);
-                            resource.configure(w.max(1) as i32, h.max(1) as i32, states);
+                            resource.configure(*last_w as i32, *last_h as i32, states);
                             xs.resource.configure(serial);
                         }
                     }
