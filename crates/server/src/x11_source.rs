@@ -681,7 +681,7 @@ impl X11CompositeSource {
     }
 
     fn read_window_icon(&self, xwin: Window) -> Option<(u16, u16, Vec<u8>)> {
-        // Cap read at 512 KiB (131072 u32 words) so pathological multi-size icons cannot OOM.
+        // Cap read at 2 MiB (524288 u32 words) so 512x512 + multi-size icon pyramids fit without OOM.
         let reply = self
             .conn
             .get_property(
@@ -690,7 +690,7 @@ impl X11CompositeSource {
                 self.atoms.net_wm_icon,
                 AtomEnum::CARDINAL,
                 0,
-                131_072,
+                524_288,
             )
             .ok()?
             .reply()
