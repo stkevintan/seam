@@ -292,8 +292,9 @@ impl RootlessWm {
                                 .override_redirect(1)
                                 .event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
                         )
-                        .and_then(|c| c.check())
-                        .is_ok()
+                        .ok()
+                        .and_then(|c| c.check().ok())
+                        .is_some()
                 } else {
                     false
                 }
