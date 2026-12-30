@@ -384,7 +384,7 @@ impl X11CompositeSource {
                 })
         });
 
-        let (rel_x, rel_y) = if let Some(pid) = parent_id {
+        let (raw_rel_x, raw_rel_y) = if let Some(pid) = parent_id {
             if let Some(parent) = self.windows.get(&pid) {
                 (
                     geom.x as i32 - parent.root_x as i32,
@@ -396,6 +396,10 @@ impl X11CompositeSource {
         } else {
             ((geom.x as i32).max(40), (geom.y as i32).max(40))
         };
+        let (rel_x, rel_y) = (
+            scale_x11_offset(raw_rel_x, self.scale),
+            scale_x11_offset(raw_rel_y, self.scale),
+        );
 
         let meta = WindowMeta {
             win_id: xwin,
@@ -2467,5 +2471,23 @@ mod tests {
             parse_desktop_icon_entry(sample).as_deref(),
             Some("/usr/share/icons/hicolor/512x512/apps/wechat.png")
         );
+    }
+
+    #[test]
+    fn scale_x11_offset_converts_physical_pixels_to_logical_when_scaled() {
+        assert_eq!(scale_x11_offset(600, 1.0), 600);
+        assert_eq!(scale_x11_offset(600, 1.5), 400);
+        assert_eq!(scale_x11_offset(-450, 1.5), -300);
+        assert_eq!(scale_x11_offset(300, 0.5), 600);
+        assert_eq!(scale_x11_offset(120, f32::NAN), 120);
+    }
+}
+
+#[inline]
+fn scale_x11_offset(px: i32, scale: f32) -> i32 {
+    if scale.is_finite() && scale > 0.0 {
+        (px as f32 / scale).round() as i32
+    } else {
+        px
     }
 }

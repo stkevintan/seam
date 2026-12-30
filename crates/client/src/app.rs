@@ -1025,12 +1025,7 @@ impl ApplicationHandler for SeamApp {
                     .meta_by_remote
                     .get(&remote_id)
                     .is_some_and(|m| is_transient_kind(m.kind));
-                let native_px = self
-                    .meta_by_remote
-                    .get(&remote_id)
-                    .map(|m| is_native_pixel_mode(m.scale))
-                    .unwrap_or(true);
-                if !is_overlay && !native_px {
+                if !is_overlay {
                     let logical_dims = self
                         .meta_by_remote
                         .get(&remote_id)
@@ -1409,7 +1404,7 @@ fn remote_scale_of(scale: f32) -> f32 {
 /// mapped 1:1 to local physical pixels rather than DPI-upscaled on HiDPI displays.
 #[inline]
 fn is_native_pixel_mode(remote_scale: f32) -> bool {
-    remote_scale_of(remote_scale) <= 1.05
+    (remote_scale_of(remote_scale) - 1.0).abs() <= 0.05
 }
 
 /// Effective remote scale passed to the renderer so 1x windows draw 1:1 to local physical pixels.
@@ -1462,10 +1457,13 @@ mod tests {
     fn native_pixel_mode_maps_1x_windows_one_to_one_on_hidpi_monitors() {
         assert!(is_native_pixel_mode(1.0));
         assert!(is_native_pixel_mode(f32::NAN));
+        assert!(!is_native_pixel_mode(0.5));
+        assert!(!is_native_pixel_mode(0.75));
         assert!(!is_native_pixel_mode(1.5));
         assert!(!is_native_pixel_mode(2.0));
         assert_eq!(effective_remote_scale(1.0, 1.5), 1.5);
         assert_eq!(effective_remote_scale(1.0, 2.0), 2.0);
+        assert_eq!(effective_remote_scale(0.5, 1.5), 0.5);
         assert_eq!(effective_remote_scale(1.5, 1.5), 1.5);
         assert_eq!(effective_remote_scale(2.0, 1.5), 2.0);
     }
