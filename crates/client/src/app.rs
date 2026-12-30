@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use seam_proto::{
     fnv1a64, split_bulk_c2s, AtlasSlot, BulkAssembler, BulkKind, C2S, MAX_BULK_BYTES, Rect, S2C,
-    WindowKind, WindowMeta,
+    WindowKind, WindowMeta, WindowStateAction,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Position, Size};
@@ -15,7 +15,9 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 #[cfg(target_os = "windows")]
 use winit::platform::windows::{WindowAttributesExtWindows, WindowExtWindows};
-use winit::window::{ResizeDirection, Window, WindowAttributes, WindowId, WindowLevel};
+use winit::window::{
+    Fullscreen, ResizeDirection, UserAttentionType, Window, WindowAttributes, WindowId, WindowLevel,
+};
 
 use crate::keymap::winit_keycode_to_evdev;
 use crate::renderer::{create_renderer, Renderer};
@@ -67,6 +69,8 @@ struct SeamApp {
     /// Server-authoritative target sizes deferred while a window is minimized or mid-drag.
     /// `(target_size, from_minimized)`: `from_minimized == true` takes precedence on restore.
     pending_server_resize: HashMap<u32, (Size, bool)>,
+    /// Last synced `(maximized, fullscreen)` state per remote window, for bidirectional OS sync.
+    last_window_state: HashMap<u32, (bool, bool)>,
     last_resize_flush: Instant,
     /// Latest local logical cursor position per window, re-sent reliably before clicks/scrolls.
     last_cursor: HashMap<u32, (f32, f32)>,
@@ -143,6 +147,7 @@ impl SeamApp {
             last_local_resize: HashMap::new(),
             pending_resize: HashMap::new(),
             pending_server_resize: HashMap::new(),
+            last_window_state: HashMap::new(),
             last_resize_flush: Instant::now() - Duration::from_secs(1),
             last_cursor: HashMap::new(),
             last_click_pos: HashMap::new(),
@@ -403,6 +408,7 @@ impl SeamApp {
                 self.last_local_resize.remove(&win_id);
                 self.pending_resize.remove(&win_id);
                 self.pending_server_resize.remove(&win_id);
+                self.last_window_state.remove(&win_id);
                 self.last_cursor.remove(&win_id);
                 self.last_click_pos.remove(&win_id);
                 self.left_button_down.remove(&win_id);
@@ -579,17 +585,58 @@ impl SeamApp {
                     }
                 }
             }
-            S2C::WindowSetMinimized { win_id, minimized } => {
-                if let Some(win) = self.windows_by_remote.get(&win_id) {
-                    win.set_minimized(minimized);
-                }
-            }
-            S2C::WindowSetMaximized { win_id, maximized } => {
-                self.pending_server_resize.remove(&win_id);
-                self.suppress_resize_until.remove(&win_id);
-                if let Some(win) = self.windows_by_remote.get(&win_id) {
-                    let target = maximized.unwrap_or_else(|| !win.is_maximized());
-                    win.set_maximized(target);
+            S2C::WindowState { win_id, action } => {
+                let Some(win) = self.windows_by_remote.get(&win_id) else {
+                    return;
+                };
+                match action {
+                    WindowStateAction::SetMinimized(minimized) => {
+                        win.set_minimized(minimized);
+                    }
+                    WindowStateAction::SetMaximized(maximized) => {
+                        self.pending_server_resize.remove(&win_id);
+                        self.suppress_resize_until.remove(&win_id);
+                        let target = maximized.unwrap_or_else(|| !win.is_maximized());
+                        let cur_fs = win.fullscreen().is_some();
+                        self.last_window_state.insert(win_id, (target, cur_fs));
+                        win.set_maximized(target);
+                    }
+                    WindowStateAction::SetFullscreen(fullscreen) => {
+                        self.pending_server_resize.remove(&win_id);
+                        self.suppress_resize_until.remove(&win_id);
+                        let target = fullscreen.unwrap_or_else(|| win.fullscreen().is_none());
+                        let cur_max = win.is_maximized();
+                        self.last_window_state.insert(win_id, (cur_max, target));
+                        win.set_fullscreen(if target {
+                            Some(Fullscreen::Borderless(None))
+                        } else {
+                            None
+                        });
+                    }
+                    WindowStateAction::SetLevel(level) => {
+                        let wl = if level > 0 {
+                            WindowLevel::AlwaysOnTop
+                        } else if level < 0 {
+                            WindowLevel::AlwaysOnBottom
+                        } else {
+                            WindowLevel::Normal
+                        };
+                        win.set_window_level(wl);
+                    }
+                    WindowStateAction::Activate => {
+                        if win.is_minimized() == Some(true) {
+                            win.set_minimized(false);
+                        }
+                        win.focus_window();
+                    }
+                    WindowStateAction::RequestAttention(critical) => {
+                        let kind = if critical {
+                            UserAttentionType::Critical
+                        } else {
+                            UserAttentionType::Informational
+                        };
+                        win.request_user_attention(Some(kind));
+                    }
                 }
             }
             _ => {}
@@ -855,6 +902,7 @@ impl SeamApp {
         self.last_click_pos.clear();
         self.left_button_down.clear();
         self.pending_server_resize.clear();
+        self.last_window_state.clear();
         self.had_remote_surface = false;
         self.empty_exit_at = None;
         #[cfg(windows)]
@@ -1131,6 +1179,22 @@ impl ApplicationHandler for SeamApp {
                     // window; never forward minimized sizes to the remote X11/Wayland server.
                     if win.is_minimized() == Some(true) {
                         return;
+                    }
+                    // Keep remote _NET_WM_STATE in sync when the user maximizes/restores or
+                    // toggles fullscreen via local OS shortcuts (Win+Up/Down, Aero Snap, etc.).
+                    let cur_state = (win.is_maximized(), win.fullscreen().is_some());
+                    let prev_state = self
+                        .last_window_state
+                        .get(&remote_id)
+                        .copied()
+                        .unwrap_or((false, false));
+                    if cur_state != prev_state {
+                        self.last_window_state.insert(remote_id, cur_state);
+                        self.conn.send_c2s(C2S::WindowStateSync {
+                            win_id: remote_id,
+                            maximized: cur_state.0,
+                            fullscreen: cur_state.1,
+                        });
                     }
                     // If the remote app resized while we were minimized, apply that authoritative
                     // size on restore instead of forwarding the stale pre-minimize dimensions back.

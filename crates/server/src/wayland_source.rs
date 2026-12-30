@@ -74,7 +74,7 @@ mod imp {
     use seam_atlas::{AtlasSnapshot, SlackShelfAtlas};
     use seam_proto::{
         BulkAssembler, BulkKind, C2S, MAX_BULK_BYTES, Rect, S2C, WindowKind, WindowMeta,
-        WindowMetaPatch, split_bulk_s2c,
+        WindowMetaPatch, WindowStateAction, split_bulk_s2c,
     };
     use wayland_protocols::wp::linux_dmabuf::zv1::server::{
         zwp_linux_buffer_params_v1::{self, Error as DmabufParamsError, Flags as DmabufFlags, ZwpLinuxBufferParamsV1},
@@ -1872,6 +1872,34 @@ mod imp {
                         }
                     }
                 }
+                C2S::WindowStateSync {
+                    win_id,
+                    maximized,
+                    fullscreen,
+                } => {
+                    let Some(xdg_id) = self.win_to_xdg.get(&win_id).cloned() else {
+                        return;
+                    };
+                    let serial = self.next_serial();
+                    if let Some(xs) = self.xdg_surfaces.get(&xdg_id) {
+                        if let XdgRole::Toplevel { resource, .. } = &xs.role {
+                            let mut states = Vec::with_capacity(12);
+                            states.extend_from_slice(&(ToplevelState::Activated as u32).to_ne_bytes());
+                            if maximized {
+                                states.extend_from_slice(
+                                    &(ToplevelState::Maximized as u32).to_ne_bytes(),
+                                );
+                            }
+                            if fullscreen {
+                                states.extend_from_slice(
+                                    &(ToplevelState::Fullscreen as u32).to_ne_bytes(),
+                                );
+                            }
+                            resource.configure(0, 0, states);
+                            xs.resource.configure(serial);
+                        }
+                    }
+                }
                 C2S::ImePreedit {
                     win_id,
                     text,
@@ -3430,6 +3458,56 @@ xkb_symbols "(unnamed)" {
                     if let Some(xs) = state.xdg_surfaces.get_mut(&xid) {
                         if let XdgRole::Toplevel { app_id: a, .. } = &mut xs.role {
                             *a = app_id;
+                        }
+                    }
+                }
+                xdg_toplevel::Request::SetMinimized => {
+                    if let Some(wid) = state.xdg_surfaces.get(&xid).map(|xs| xs.win_id) {
+                        if let Ok(mut shared) = state.shared.lock() {
+                            shared.outbound_events.push(S2C::WindowState {
+                                win_id: wid,
+                                action: WindowStateAction::SetMinimized(true),
+                            });
+                        }
+                    }
+                }
+                xdg_toplevel::Request::SetMaximized => {
+                    if let Some(wid) = state.xdg_surfaces.get(&xid).map(|xs| xs.win_id) {
+                        if let Ok(mut shared) = state.shared.lock() {
+                            shared.outbound_events.push(S2C::WindowState {
+                                win_id: wid,
+                                action: WindowStateAction::SetMaximized(Some(true)),
+                            });
+                        }
+                    }
+                }
+                xdg_toplevel::Request::UnsetMaximized => {
+                    if let Some(wid) = state.xdg_surfaces.get(&xid).map(|xs| xs.win_id) {
+                        if let Ok(mut shared) = state.shared.lock() {
+                            shared.outbound_events.push(S2C::WindowState {
+                                win_id: wid,
+                                action: WindowStateAction::SetMaximized(Some(false)),
+                            });
+                        }
+                    }
+                }
+                xdg_toplevel::Request::SetFullscreen { .. } => {
+                    if let Some(wid) = state.xdg_surfaces.get(&xid).map(|xs| xs.win_id) {
+                        if let Ok(mut shared) = state.shared.lock() {
+                            shared.outbound_events.push(S2C::WindowState {
+                                win_id: wid,
+                                action: WindowStateAction::SetFullscreen(Some(true)),
+                            });
+                        }
+                    }
+                }
+                xdg_toplevel::Request::UnsetFullscreen => {
+                    if let Some(wid) = state.xdg_surfaces.get(&xid).map(|xs| xs.win_id) {
+                        if let Ok(mut shared) = state.shared.lock() {
+                            shared.outbound_events.push(S2C::WindowState {
+                                win_id: wid,
+                                action: WindowStateAction::SetFullscreen(Some(false)),
+                            });
                         }
                     }
                 }
