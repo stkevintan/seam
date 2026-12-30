@@ -883,21 +883,27 @@ mod imp {
                                 }
                             } else if e.type_ == atoms.wm_change_state && e.format == 32 {
                                 let state_val = e.data.as_data32()[0];
-                                if state_val == 3 {
-                                    // ICCCM IconicState
-                                    let entry = tracked_states.entry(e.window).or_default();
-                                    entry.hidden = true;
+                                if state_val == 3 || state_val == 1 {
+                                    let minimize = state_val == 3;
+                                    let mut list = read_net_wm_state_atoms(&conn, &atoms, e.window);
+                                    apply_ewmh_state_change(
+                                        &mut list,
+                                        if minimize { 1 } else { 0 },
+                                        atoms.net_wm_state_hidden,
+                                    );
+                                    write_net_wm_state_atoms(&conn, &atoms, e.window, &list);
+                                    let _ = conn.flush();
+                                    let prev_urgent = tracked_states
+                                        .get(&e.window)
+                                        .map(|s| s.urgent)
+                                        .unwrap_or(false);
+                                    tracked_states.insert(
+                                        e.window,
+                                        summarize_net_wm_state(&list, &atoms, prev_urgent),
+                                    );
                                     let _ = event_tx.send(XWaylandEvent::WindowState {
                                         xid: e.window,
-                                        action: WindowStateAction::SetMinimized(true),
-                                    });
-                                } else if state_val == 1 {
-                                    // ICCCM NormalState
-                                    let entry = tracked_states.entry(e.window).or_default();
-                                    entry.hidden = false;
-                                    let _ = event_tx.send(XWaylandEvent::WindowState {
-                                        xid: e.window,
-                                        action: WindowStateAction::SetMinimized(false),
+                                        action: WindowStateAction::SetMinimized(minimize),
                                     });
                                 }
                             } else if e.type_ == atoms.net_active_window && e.format == 32 {
@@ -1126,7 +1132,6 @@ mod imp {
                 net_wm_window_type_dropdown_menu: 10,
                 net_wm_window_type_tooltip: 11,
                 net_wm_window_type_combo: 12,
-                net_wm_window_type_notification: 13,
                 net_supporting_wm_check: 14,
                 net_supported: 15,
                 net_active_window: 16,
@@ -1183,16 +1188,15 @@ mod imp {
                 maximized: true,
                 fullscreen: true,
                 hidden: false,
-                above: true,
-                below: false,
+                level: 1,
                 demands_attention: false,
                 urgent: true,
             };
             let actions = diff_net_state(prev, next);
-            assert!(actions.contains(&WindowStateAction::SetMaximized(true)));
-            assert!(actions.contains(&WindowStateAction::SetFullscreen(true)));
-            assert!(actions.contains(&WindowStateAction::SetAlwaysOnTop(true)));
-            assert!(actions.contains(&WindowStateAction::RequestAttention(true)));
+            assert!(actions.contains(&WindowStateAction::SetMaximized(Some(true))));
+            assert!(actions.contains(&WindowStateAction::SetFullscreen(Some(true))));
+            assert!(actions.contains(&WindowStateAction::SetLevel(1)));
+            assert!(actions.contains(&WindowStateAction::RequestAttention(false)));
             assert_eq!(actions.len(), 4);
             assert!(diff_net_state(next, next).is_empty());
         }

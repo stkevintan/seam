@@ -818,8 +818,13 @@ fn e2e_xwayland_window_pixels_and_force_close_preserves_xwayland() {
                     kill_win_id = Some(patch.win_id);
                 }
             }
-            Ok(ClientEvent::Control(S2C::WindowIcon { win_id, w, h, rgba })) => {
-                icons.insert(win_id, (w, h, rgba));
+            Ok(ClientEvent::Control(S2C::WindowIcon {
+                win_id,
+                width,
+                height,
+                rgba,
+            })) => {
+                icons.insert(win_id, (width, height, rgba));
             }
             Ok(ClientEvent::Control(S2C::AtlasLayout { epoch, slots, .. })) => {
                 layouts.insert(epoch, slots);
@@ -865,7 +870,7 @@ fn e2e_xwayland_window_pixels_and_force_close_preserves_xwayland() {
     // Bidirectional EWMH state sync:
     // 1. Client -> Server -> XWayland _NET_WM_STATE (Maximized)
     // 2. X11 app observes _NET_WM_STATE, writes marker, and sends _NET_WM_STATE(ADD FULLSCREEN)
-    //    + _NET_ACTIVE_WINDOW ClientMessages back to WM -> Client receives S2C::WindowStateEvent.
+    //    + _NET_ACTIVE_WINDOW ClientMessages back to WM -> Client receives S2C::WindowState.
     client.send(C2S::WindowStateSync {
         win_id: keep_id,
         maximized: true,
@@ -877,12 +882,12 @@ fn e2e_xwayland_window_pixels_and_force_close_preserves_xwayland() {
     while Instant::now() < state_deadline
         && !(saw_fullscreen_ev && saw_activate_ev && state_marker.exists())
     {
-        if let Ok(ClientEvent::Control(S2C::WindowStateEvent { win_id, action })) =
+        if let Ok(ClientEvent::Control(S2C::WindowState { win_id, action })) =
             client.events.recv_timeout(Duration::from_millis(100))
         {
             if win_id == keep_id {
                 match action {
-                    WindowStateAction::SetFullscreen(true) => saw_fullscreen_ev = true,
+                    WindowStateAction::SetFullscreen(Some(true)) => saw_fullscreen_ev = true,
                     WindowStateAction::Activate => saw_activate_ev = true,
                     _ => {}
                 }
@@ -897,11 +902,11 @@ fn e2e_xwayland_window_pixels_and_force_close_preserves_xwayland() {
     );
     assert!(
         saw_fullscreen_ev,
-        "client did not receive S2C::WindowStateEvent(SetFullscreen(true)) from XWayland app"
+        "client did not receive S2C::WindowState(SetFullscreen(Some(true))) from XWayland app"
     );
     assert!(
         saw_activate_ev,
-        "client did not receive S2C::WindowStateEvent(Activate) from XWayland app"
+        "client did not receive S2C::WindowState(Activate) from XWayland app"
     );
 
     // Force-close XWL-Kill: must kill ONLY child_kill, NOT Xwayland and NOT child_keep.

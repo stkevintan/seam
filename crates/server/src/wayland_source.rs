@@ -218,6 +218,9 @@ mod imp {
         windows: HashMap<u32, WindowSnapshot>,
         icons: HashMap<u32, WindowIconSnapshot>,
         icon_seq: u64,
+        /// Per-window `WindowStateAction`s deferred until `S2C::WindowCreate` has been
+        /// emitted for `win_id`, preventing initial `MapNotify` states from being dropped.
+        pending_window_states: HashMap<u32, Vec<seam_proto::WindowStateAction>>,
         outbound_events: Vec<S2C>,
         /// Latest clipboard bulk transfer chunks (stored separately so a >8 MiB PNG
         /// split into up to 2048 chunks is never partially evicted by control events).
@@ -245,6 +248,14 @@ mod imp {
                     rgba: Arc::new(rgba),
                 },
             );
+        }
+
+        fn push_window_state(&mut self, win_id: u32, action: seam_proto::WindowStateAction) {
+            let entry = self.pending_window_states.entry(win_id).or_default();
+            if entry.len() >= 64 {
+                entry.remove(0);
+            }
+            entry.push(action);
         }
 
         fn push_outbound_event(&mut self, ev: S2C) {
@@ -974,6 +985,7 @@ mod imp {
         fn remove_window(&mut self, win_id: u32) {
             if let Ok(mut shared) = self.shared.lock() {
                 shared.icons.remove(&win_id);
+                shared.pending_window_states.remove(&win_id);
                 if shared.windows.remove(&win_id).is_some() {
                     tracing::info!("wayland window unmapped: win={win_id}");
                 }
@@ -1608,7 +1620,7 @@ mod imp {
                     };
                     let win_id = xw.win_id;
                     if let Ok(mut shared) = self.shared.lock() {
-                        shared.push_outbound_event(S2C::WindowStateEvent { win_id, action });
+                        shared.push_window_state(win_id, action);
                     }
                 }
                 XWaylandEvent::WindowUnmapped { xid } => {
@@ -2006,7 +2018,7 @@ mod imp {
                     fullscreen,
                 } => {
                     if let Some(&xid) = self.win_to_xid.get(&win_id) {
-                        if let Some(ref tx) = self.xwayland_cmd_tx {
+                        if let Some(ref tx) = self.xwl_cmd_tx {
                             let _ = tx.send(XWaylandCmd::StateSync {
                                 xid,
                                 maximized,
@@ -4052,19 +4064,27 @@ xkb_symbols "(unnamed)" {
 
         fn sync_from_compositor(&mut self) -> (Vec<S2C>, AtlasSnapshot) {
             let now = Instant::now();
-            let (snapshots, icons, outbound): (
+            let (snapshots, icons, pending_states, outbound): (
                 Vec<WindowSnapshot>,
                 HashMap<u32, WindowIconSnapshot>,
+                HashMap<u32, Vec<seam_proto::WindowStateAction>>,
                 Vec<S2C>,
             ) = self
                 .handle
                 .shared
                 .lock()
                 .map(|mut g| {
-                    let snaps = g.windows.values().cloned().collect();
+                    let snaps: Vec<WindowSnapshot> = g.windows.values().cloned().collect();
                     let icons = g.icons.clone();
+                    let mut states = HashMap::new();
+                    for snap in &snaps {
+                        let wid = snap.meta.win_id;
+                        if let Some(actions) = g.pending_window_states.remove(&wid) {
+                            states.insert(wid, actions);
+                        }
+                    }
                     let evs = g.drain_outbound();
-                    (snaps, icons, evs)
+                    (snaps, icons, states, evs)
                 })
                 .unwrap_or_default();
 
@@ -4136,9 +4156,17 @@ xkb_symbols "(unnamed)" {
                             self.tracked_icons.insert(wid, icon.seq);
                             events.push(S2C::WindowIcon {
                                 win_id: wid,
-                                w: icon.w,
-                                h: icon.h,
+                                width: icon.w,
+                                height: icon.h,
                                 rgba: icon.rgba.as_ref().clone(),
+                            });
+                        }
+                    }
+                    if let Some(actions) = pending_states.get(&wid) {
+                        for action in actions {
+                            events.push(S2C::WindowState {
+                                win_id: wid,
+                                action: action.clone(),
                             });
                         }
                     }
