@@ -64,6 +64,9 @@ struct SeamApp {
     last_local_resize: HashMap<u32, Instant>,
     /// Coalesced outbound resize requests flushed at most once every 50ms.
     pending_resize: HashMap<u32, (u16, u16, f32)>,
+    /// Server-authoritative target sizes deferred while a window is minimized or mid-drag.
+    /// `(target_size, from_minimized)`: `from_minimized == true` takes precedence on restore.
+    pending_server_resize: HashMap<u32, (Size, bool)>,
     last_resize_flush: Instant,
     /// Latest local logical cursor position per window, re-sent reliably before clicks/scrolls.
     last_cursor: HashMap<u32, (f32, f32)>,
@@ -118,6 +121,7 @@ impl SeamApp {
             suppress_resize_until: HashMap::new(),
             last_local_resize: HashMap::new(),
             pending_resize: HashMap::new(),
+            pending_server_resize: HashMap::new(),
             last_resize_flush: Instant::now() - Duration::from_secs(1),
             last_cursor: HashMap::new(),
             last_click_pos: HashMap::new(),
@@ -309,29 +313,29 @@ impl SeamApp {
                 if let Some(win) = self.windows_by_remote.get(&patch.win_id) {
                     if size_or_scale_changed {
                         if let Some(target) = target_size {
-                            let recently_dragged = self
-                                .last_local_resize
-                                .get(&patch.win_id)
-                                .is_some_and(|t| t.elapsed() < Duration::from_millis(800));
-                            if !recently_dragged {
-                                let scale = win.scale_factor();
-                                let needs_resize = match target {
-                                    Size::Physical(ps) => {
-                                        let cur = win.inner_size();
-                                        cur.width != ps.width || cur.height != ps.height
+                            if win.is_minimized() == Some(true) {
+                                // Defer server resize until the window is unminimized so restore
+                                // does not overwrite the remote size with stale pre-minimize dims.
+                                self.pending_server_resize
+                                    .insert(patch.win_id, (target, true));
+                            } else {
+                                let recently_dragged = self
+                                    .last_local_resize
+                                    .get(&patch.win_id)
+                                    .is_some_and(|t| t.elapsed() < Duration::from_millis(800));
+                                if recently_dragged {
+                                    // Defer clamped/authoritative server size until drag settles.
+                                    self.pending_server_resize
+                                        .insert(patch.win_id, (target, false));
+                                } else {
+                                    self.pending_server_resize.remove(&patch.win_id);
+                                    if Self::window_needs_resize(win, target) {
+                                        self.suppress_resize_until.insert(
+                                            patch.win_id,
+                                            Instant::now() + Duration::from_millis(200),
+                                        );
+                                        let _ = win.request_inner_size(target);
                                     }
-                                    Size::Logical(ls) => {
-                                        let cur = win.inner_size().to_logical::<u32>(scale);
-                                        cur.width != ls.width as u32
-                                            || cur.height != ls.height as u32
-                                    }
-                                };
-                                if needs_resize {
-                                    self.suppress_resize_until.insert(
-                                        patch.win_id,
-                                        Instant::now() + Duration::from_millis(200),
-                                    );
-                                    let _ = win.request_inner_size(target);
                                 }
                             }
                         }
@@ -347,6 +351,7 @@ impl SeamApp {
                 self.suppress_resize_until.remove(&win_id);
                 self.last_local_resize.remove(&win_id);
                 self.pending_resize.remove(&win_id);
+                self.pending_server_resize.remove(&win_id);
                 self.last_cursor.remove(&win_id);
                 self.last_click_pos.remove(&win_id);
                 self.left_button_down.remove(&win_id);
@@ -915,6 +920,54 @@ impl SeamApp {
     #[cfg(not(windows))]
     fn poll_tray_events(&mut self) {}
 
+    fn window_needs_resize(win: &Window, target: Size) -> bool {
+        let scale = win.scale_factor();
+        match target {
+            Size::Physical(ps) => {
+                let cur = win.inner_size();
+                cur.width != ps.width || cur.height != ps.height
+            }
+            Size::Logical(ls) => {
+                let cur = win.inner_size().to_logical::<u32>(scale);
+                cur.width != ls.width as u32 || cur.height != ls.height as u32
+            }
+        }
+    }
+
+    fn apply_pending_server_resizes(&mut self) {
+        if self.pending_server_resize.is_empty() {
+            return;
+        }
+        let mut ready = Vec::new();
+        for (&win_id, &(target, from_minimized)) in &self.pending_server_resize {
+            let Some(win) = self.windows_by_remote.get(&win_id) else {
+                ready.push((win_id, None));
+                continue;
+            };
+            if win.is_minimized() == Some(true) {
+                continue;
+            }
+            let drag_settled = from_minimized
+                || self
+                    .last_local_resize
+                    .get(&win_id)
+                    .map_or(true, |t| t.elapsed() >= Duration::from_millis(800));
+            if drag_settled {
+                ready.push((win_id, Some(target)));
+            }
+        }
+        for (win_id, target) in ready {
+            self.pending_server_resize.remove(&win_id);
+            if let (Some(target), Some(win)) = (target, self.windows_by_remote.get(&win_id)) {
+                if Self::window_needs_resize(win, target) {
+                    self.suppress_resize_until
+                        .insert(win_id, Instant::now() + Duration::from_millis(200));
+                    let _ = win.request_inner_size(target);
+                }
+            }
+        }
+    }
+
     fn flush_pending_resizes(&mut self) {
         if self.pending_resize.is_empty()
             || self.last_resize_flush.elapsed() < Duration::from_millis(50)
@@ -942,6 +995,7 @@ impl ApplicationHandler for SeamApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.drain_network(event_loop);
+        self.apply_pending_server_resizes();
         self.flush_pending_resizes();
         self.poll_local_clipboard();
         event_loop.set_control_flow(ControlFlow::WaitUntil(
@@ -988,6 +1042,25 @@ impl ApplicationHandler for SeamApp {
                     }
                 }
                 if let Some(win) = self.windows_by_remote.get(&remote_id) {
+                    // Windows emits a small transient WM_SIZE (e.g. 160x28) when minimizing a
+                    // window; never forward minimized sizes to the remote X11/Wayland server.
+                    if win.is_minimized() == Some(true) {
+                        return;
+                    }
+                    // If the remote app resized while we were minimized, apply that authoritative
+                    // size on restore instead of forwarding the stale pre-minimize dimensions back.
+                    if matches!(self.pending_server_resize.get(&remote_id), Some(&(_, true))) {
+                        if let Some((target, _)) = self.pending_server_resize.remove(&remote_id) {
+                            if Self::window_needs_resize(win, target) {
+                                self.suppress_resize_until.insert(
+                                    remote_id,
+                                    Instant::now() + Duration::from_millis(200),
+                                );
+                                let _ = win.request_inner_size(target);
+                            }
+                            return;
+                        }
+                    }
                     let scale = win.scale_factor();
                     let native_px = self
                         .meta_by_remote
@@ -1036,6 +1109,7 @@ impl ApplicationHandler for SeamApp {
                                         as u16;
                                 }
                             }
+                            self.pending_server_resize.remove(&remote_id);
                             self.last_local_resize.insert(remote_id, Instant::now());
                             self.pending_resize
                                 .insert(remote_id, (req_w, req_h, scale as f32));
