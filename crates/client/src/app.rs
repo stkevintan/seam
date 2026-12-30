@@ -84,11 +84,9 @@ struct SeamApp {
     suppressed_keys: HashSet<KeyCode>,
     /// Current OS modifier state (so Ctrl/Alt/Super shortcuts are never suppressed as IME keys).
     modifiers: ModifiersState,
-    /// Platform-independent set of active remote tray icon IDs (tracks systray presence on all OSes).
-    remote_tray_ids: HashSet<String>,
-    /// True once this connection has observed at least one remote window or tray icon.
+    /// True once this connection has observed at least one local window or tray icon.
     had_remote_surface: bool,
-    /// Debounced auto-exit deadline when both remote windows and tray icons reach zero.
+    /// Debounced auto-exit deadline when both local windows and local tray icons reach zero.
     empty_exit_at: Option<Instant>,
     #[cfg(windows)]
     tray_icons: HashMap<String, tray_icon::TrayIcon>,
@@ -153,7 +151,6 @@ impl SeamApp {
             ime_composing: false,
             suppressed_keys: HashSet::new(),
             modifiers: ModifiersState::empty(),
-            remote_tray_ids: HashSet::new(),
             had_remote_surface: false,
             empty_exit_at: None,
             #[cfg(windows)]
@@ -279,6 +276,17 @@ impl SeamApp {
         self.layouts.back()
     }
 
+    fn has_local_tray_icons(&self) -> bool {
+        #[cfg(windows)]
+        {
+            !self.tray_icons.is_empty()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
     fn update_empty_exit_deadline(&mut self) {
         self.empty_exit_at = next_empty_exit_deadline(
             self.empty_exit_at,
@@ -286,7 +294,7 @@ impl SeamApp {
             self.disconnected,
             self.had_remote_surface,
             !self.windows_by_remote.is_empty(),
-            !self.remote_tray_ids.is_empty(),
+            self.has_local_tray_icons(),
         );
     }
 
@@ -494,10 +502,11 @@ impl SeamApp {
                 icon_h,
                 icon_rgba,
             } => {
-                self.remote_tray_ids.insert(id.clone());
-                self.had_remote_surface = true;
-                self.empty_exit_at = None;
                 self.upsert_tray_icon(id, title, tooltip, icon_w, icon_h, icon_rgba);
+                if self.has_local_tray_icons() {
+                    self.had_remote_surface = true;
+                    self.empty_exit_at = None;
+                }
             }
             S2C::WindowIcon {
                 win_id,
@@ -528,7 +537,6 @@ impl SeamApp {
                 }
             }
             S2C::TrayRemove { id } => {
-                self.remote_tray_ids.remove(&id);
                 self.remove_tray_icon(&id);
                 self.update_empty_exit_deadline();
             }
@@ -834,7 +842,6 @@ impl SeamApp {
         self.last_click_pos.clear();
         self.left_button_down.clear();
         self.pending_server_resize.clear();
-        self.remote_tray_ids.clear();
         self.had_remote_surface = false;
         self.empty_exit_at = None;
         #[cfg(windows)]
@@ -1082,7 +1089,7 @@ impl ApplicationHandler for SeamApp {
                     self.remote_by_winit.remove(&win.id());
                     self.renderer.remove_window(remote_id);
                 }
-                if self.windows_by_remote.is_empty() && self.remote_tray_ids.is_empty() {
+                if self.windows_by_remote.is_empty() && !self.has_local_tray_icons() {
                     event_loop.exit();
                 } else {
                     self.update_empty_exit_deadline();
