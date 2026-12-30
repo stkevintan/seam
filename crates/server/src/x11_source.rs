@@ -29,6 +29,8 @@ use crate::source::WindowSource;
 #[derive(Debug, Clone, Copy)]
 struct Atoms {
     net_wm_name: Atom,
+    net_wm_icon: Atom,
+    net_wm_pid: Atom,
     net_active_window: Atom,
     utf8_string: Atom,
     wm_state: Atom,
@@ -41,6 +43,7 @@ struct Atoms {
     type_dropdown_menu: Atom,
     type_popup_menu: Atom,
     type_tooltip: Atom,
+    xembed_info: Atom,
 }
 
 impl Atoms {
@@ -54,6 +57,8 @@ impl Atoms {
         };
         Ok(Self {
             net_wm_name: intern(b"_NET_WM_NAME")?,
+            net_wm_icon: intern(b"_NET_WM_ICON")?,
+            net_wm_pid: intern(b"_NET_WM_PID")?,
             net_active_window: intern(b"_NET_ACTIVE_WINDOW")?,
             utf8_string: intern(b"UTF8_STRING")?,
             wm_state: intern(b"WM_STATE")?,
@@ -66,6 +71,7 @@ impl Atoms {
             type_dropdown_menu: intern(b"_NET_WM_WINDOW_TYPE_DROPDOWN_MENU")?,
             type_popup_menu: intern(b"_NET_WM_WINDOW_TYPE_POPUP_MENU")?,
             type_tooltip: intern(b"_NET_WM_WINDOW_TYPE_TOOLTIP")?,
+            xembed_info: intern(b"_XEMBED_INFO")?,
         })
     }
 }
@@ -80,6 +86,7 @@ struct TrackedWindow {
     root_y: i16,
     damage: Option<damage::Damage>,
     pixmap: Option<(Pixmap, u16, u16)>,
+    icon: Option<(u16, u16, Vec<u8>)>,
     dirty: bool,
     last_capture: Instant,
 }
@@ -119,6 +126,8 @@ pub struct X11CompositeSource {
     notify_sock: Option<UdpSocket>,
     tray_sock: Option<UdpSocket>,
     tray_items: HashMap<String, TrayItem>,
+    xembed_tray_wins: HashMap<String, Window>,
+    last_xembed_scan: Instant,
     bulk_rx: BulkAssembler,
     next_transfer_id: u32,
     last_epoch: u32,
@@ -175,7 +184,10 @@ impl X11CompositeSource {
         );
 
         // Redirect all child windows (normal toplevels + override-redirect popups/menus) to offscreen pixmaps.
-        composite::redirect_subwindows(&conn, root, Redirect::MANUAL)
+        // Use Redirect::AUTOMATIC (not MANUAL) so Xorg continues compositing windows onto root:
+        // restarting seam-server never initializes backing pixmaps from a blank root background,
+        // and coexisting screen-capture tools (e.g. Selkies / x11vnc) continue to see real frames.
+        composite::redirect_subwindows(&conn, root, Redirect::AUTOMATIC)
             .map_err(|e| format!("composite redirect_subwindows failed: {e}"))?;
 
         // Subscribe to window lifecycle events on root.
@@ -237,6 +249,8 @@ impl X11CompositeSource {
             notify_sock,
             tray_sock,
             tray_items: HashMap::new(),
+            xembed_tray_wins: HashMap::new(),
+            last_xembed_scan: Instant::now() - Duration::from_secs(10),
             bulk_rx: BulkAssembler::default(),
             next_transfer_id: 1,
             last_epoch: 0,
@@ -244,6 +258,8 @@ impl X11CompositeSource {
         };
 
         src.scan_existing_windows();
+        let mut init_tray_events = Vec::new();
+        src.scan_xembed_tray(&mut init_tray_events);
         Ok(src)
     }
 
@@ -410,7 +426,22 @@ impl X11CompositeSource {
             attr.override_redirect
         );
 
+        let icon = if !attr.override_redirect {
+            self.read_window_icon(client_win)
+                .or_else(|| (client_win != xwin).then(|| self.read_window_icon(xwin)).flatten())
+        } else {
+            None
+        };
+
         events.push(S2C::WindowCreate(meta.clone()));
+        if let Some((iw, ih, ref rgba)) = icon {
+            events.push(S2C::WindowIcon {
+                win_id: xwin,
+                width: iw,
+                height: ih,
+                rgba: rgba.clone(),
+            });
+        }
         if !attr.override_redirect {
             // A newly mapped toplevel/dialog may be stacked above the previously focused window
             // by the X11 server or WM; invalidate cached focus so the next click raises if needed.
@@ -426,6 +457,7 @@ impl X11CompositeSource {
                 root_y: geom.y,
                 damage,
                 pixmap: None,
+                icon,
                 dirty: true,
                 last_capture: now - Duration::from_secs(1),
             },
@@ -636,6 +668,211 @@ impl X11CompositeSource {
             return None;
         }
         Some(String::from_utf8_lossy(&reply.value).into_owned())
+    }
+
+    fn read_window_pid(&self, xwin: Window) -> Option<u32> {
+        let reply = self
+            .conn
+            .get_property(false, xwin, self.atoms.net_wm_pid, AtomEnum::CARDINAL, 0, 1)
+            .ok()?
+            .reply()
+            .ok()?;
+        reply.value32()?.next().filter(|&pid| pid > 0)
+    }
+
+    fn read_window_icon(&self, xwin: Window) -> Option<(u16, u16, Vec<u8>)> {
+        // Cap read at 2 MiB (524288 u32 words) so 512x512 + multi-size icon pyramids fit without OOM.
+        let reply = self
+            .conn
+            .get_property(
+                false,
+                xwin,
+                self.atoms.net_wm_icon,
+                AtomEnum::CARDINAL,
+                0,
+                524_288,
+            )
+            .ok()?
+            .reply()
+            .ok()?;
+        if reply.format != 32 || reply.value.is_empty() {
+            return None;
+        }
+        let words: Vec<u32> = reply.value32()?.collect();
+        parse_net_wm_icon(&words)
+    }
+
+    fn has_xembed_info(&self, xwin: Window) -> bool {
+        let Ok(cookie) = self.conn.get_property(
+            false,
+            xwin,
+            self.atoms.xembed_info,
+            AtomEnum::ANY,
+            0,
+            2,
+        ) else {
+            return false;
+        };
+        matches!(cookie.reply(), Ok(r) if r.format == 32 && r.value_len >= 2)
+    }
+
+    fn collect_xembed_windows(&self, parent: Window, depth: u8, out: &mut Vec<Window>) {
+        if depth > 8 || out.len() >= 16 {
+            return;
+        }
+        let Ok(cookie) = self.conn.query_tree(parent) else {
+            return;
+        };
+        let Ok(tree) = cookie.reply() else {
+            return;
+        };
+        for child in tree.children {
+            if self.has_xembed_info(child) {
+                if let Ok(attr_cookie) = self.conn.get_window_attributes(child) {
+                    if let Ok(attr) = attr_cookie.reply() {
+                        if attr.class != WindowClass::INPUT_ONLY
+                            && attr.map_state == MapState::VIEWABLE
+                        {
+                            out.push(child);
+                            continue;
+                        }
+                    }
+                }
+            }
+            // Only recurse into non-tracked windows (docks, panels, WM frames for panels).
+            if !self.windows.contains_key(&child) {
+                self.collect_xembed_windows(child, depth + 1, out);
+            }
+        }
+    }
+
+    fn capture_tray_window_rgba(&self, xwin: Window) -> Option<(u16, u16, Vec<u8>)> {
+        let geom = self.conn.get_geometry(xwin).ok()?.reply().ok()?;
+        let w = geom.width.min(64);
+        let h = geom.height.min(64);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let img = self
+            .conn
+            .get_image(ImageFormat::Z_PIXMAP, xwin, 0, 0, w, h, u32::MAX)
+            .ok()?
+            .reply()
+            .ok()?;
+        let expected = w as usize * h as usize * 4;
+        if img.data.len() < expected {
+            return None;
+        }
+        let has_alpha = img.depth == 32;
+        let mut rgba = Vec::with_capacity(expected);
+        for chunk in img.data[..expected].chunks_exact(4) {
+            let b = chunk[0];
+            let g = chunk[1];
+            let r = chunk[2];
+            let a = if has_alpha { chunk[3] } else { 255 };
+            rgba.extend_from_slice(&[r, g, b, a]);
+        }
+        Some((w, h, rgba))
+    }
+
+    fn scan_xembed_tray(&mut self, events: &mut Vec<S2C>) {
+        // If an external SNI tray bridge is supplying tray icons, let SNI own the tray to avoid duplicates.
+        let has_sni = self.tray_items.keys().any(|k| !k.starts_with("xembed:"));
+        if has_sni {
+            let stale: Vec<String> = self.xembed_tray_wins.keys().cloned().collect();
+            for id in stale {
+                self.xembed_tray_wins.remove(&id);
+                self.tray_items.remove(&id);
+                events.push(S2C::TrayRemove { id });
+            }
+            return;
+        }
+
+        let mut found_wins = Vec::new();
+        self.collect_xembed_windows(self.root, 0, &mut found_wins);
+
+        let mut active_ids = std::collections::HashSet::with_capacity(found_wins.len());
+        for tray_win in found_wins {
+            let id = format!("xembed:0x{tray_win:x}");
+            active_ids.insert(id.clone());
+
+            let tray_pid = self.read_window_pid(tray_win);
+            let matching_tw = tray_pid.and_then(|pid| {
+                self.windows
+                    .values()
+                    .find(|tw| !tw.override_redirect && self.read_window_pid(tw.client_win) == Some(pid))
+            });
+
+            let icon = self
+                .read_window_icon(tray_win)
+                .or_else(|| matching_tw.and_then(|tw| tw.icon.clone()))
+                .or_else(|| self.capture_tray_window_rgba(tray_win));
+            let Some((icon_w, icon_h, icon_rgba)) = icon else {
+                continue;
+            };
+
+            let title = matching_tw
+                .map(|tw| tw.meta.title.clone())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| {
+                    let t = self.read_window_title(tray_win);
+                    if !t.is_empty() {
+                        t
+                    } else {
+                        let c = self.read_wm_class(tray_win);
+                        if !c.is_empty() { c } else { "Tray".to_string() }
+                    }
+                });
+            let tooltip = title.clone();
+
+            self.xembed_tray_wins.insert(id.clone(), tray_win);
+            let changed = match self.tray_items.get(&id) {
+                Some(prev) => {
+                    prev.title != title
+                        || prev.tooltip != tooltip
+                        || prev.icon_w != icon_w
+                        || prev.icon_h != icon_h
+                        || prev.icon_rgba != icon_rgba
+                }
+                None => true,
+            };
+            if changed {
+                tracing::info!(
+                    "XEmbed tray icon discovered/updated: id={id} title={title:?} ({icon_w}x{icon_h})"
+                );
+                self.tray_items.insert(
+                    id.clone(),
+                    TrayItem {
+                        id: id.clone(),
+                        title: title.clone(),
+                        tooltip: tooltip.clone(),
+                        icon_w,
+                        icon_h,
+                        icon_rgba: icon_rgba.clone(),
+                    },
+                );
+                events.push(S2C::TrayUpdate {
+                    id,
+                    title,
+                    tooltip,
+                    icon_w,
+                    icon_h,
+                    icon_rgba,
+                });
+            }
+        }
+
+        let removed: Vec<String> = self
+            .xembed_tray_wins
+            .keys()
+            .filter(|id| !active_ids.contains(*id))
+            .cloned()
+            .collect();
+        for id in removed {
+            self.xembed_tray_wins.remove(&id);
+            self.tray_items.remove(&id);
+            events.push(S2C::TrayRemove { id });
+        }
     }
 
     fn ensure_pixmap(&mut self, xwin: Window, w: u16, h: u16) -> Option<Pixmap> {
@@ -876,6 +1113,14 @@ impl WindowSource for X11CompositeSource {
         for id in ids {
             if let Some(tw) = self.windows.get(&id) {
                 msgs.push(S2C::WindowCreate(tw.meta.clone()));
+                if let Some((iw, ih, ref rgba)) = tw.icon {
+                    msgs.push(S2C::WindowIcon {
+                        win_id: id,
+                        width: iw,
+                        height: ih,
+                        rgba: rgba.clone(),
+                    });
+                }
             }
         }
         let snap = self.atlas.snapshot();
@@ -1020,6 +1265,37 @@ impl WindowSource for X11CompositeSource {
                                 }
                             }
                         }
+                    } else if e.atom == self.atoms.net_wm_icon {
+                        let frame_win = self
+                            .client_to_frame
+                            .get(&e.window)
+                            .copied()
+                            .unwrap_or(e.window);
+                        if let Some((client_win, is_or)) = self
+                            .windows
+                            .get(&frame_win)
+                            .map(|tw| (tw.client_win, tw.override_redirect))
+                        {
+                            if !is_or {
+                                if let Some((iw, ih, rgba)) = self.read_window_icon(client_win) {
+                                    if let Some(tw) = self.windows.get_mut(&frame_win) {
+                                        let changed = tw.icon.as_ref().map_or(
+                                            true,
+                                            |(ow, oh, ob)| *ow != iw || *oh != ih || *ob != rgba,
+                                        );
+                                        if changed {
+                                            tw.icon = Some((iw, ih, rgba.clone()));
+                                            events.push(S2C::WindowIcon {
+                                                win_id: frame_win,
+                                                width: iw,
+                                                height: ih,
+                                                rgba,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Event::DamageNotify(e) => {
@@ -1128,6 +1404,10 @@ impl WindowSource for X11CompositeSource {
                     events.push(ev);
                 }
             }
+        }
+        if now.saturating_duration_since(self.last_xembed_scan) >= Duration::from_secs(2) {
+            self.last_xembed_scan = now;
+            self.scan_xembed_tray(&mut events);
         }
         let _ = self.conn.flush();
 
@@ -1411,16 +1691,58 @@ impl WindowSource for X11CompositeSource {
             }
             C2S::TrayActivate { id, x, y } => {
                 tracing::info!("C2S::TrayActivate id={id} ({x},{y})");
-                if let Some(ref sock) = self.tray_sock {
-                    let msg = format!("activate\t{id}\t{x}\t{y}");
-                    let _ = sock.send_to(msg.as_bytes(), "127.0.0.1:58191");
-                }
-                if let Some((&win_id, _)) = self
-                    .windows
-                    .iter()
-                    .find(|(_, tw)| !tw.override_redirect && tw.meta.kind == WindowKind::Toplevel)
-                {
-                    self.raise_and_focus(win_id);
+                if let Some(&tray_win) = self.xembed_tray_wins.get(&id) {
+                    if let (Ok(geom_c), Ok(tr_c)) = (
+                        self.conn.get_geometry(tray_win),
+                        self.conn.translate_coordinates(tray_win, self.root, 0, 0),
+                    ) {
+                        if let (Ok(geom), Ok(tr)) = (geom_c.reply(), tr_c.reply()) {
+                            let cx = tr.dst_x.saturating_add((geom.width / 2) as i16).max(0);
+                            let cy = tr.dst_y.saturating_add((geom.height / 2) as i16).max(0);
+                            let _ = xtest::fake_input(
+                                &self.conn,
+                                x11rb::protocol::xproto::MOTION_NOTIFY_EVENT,
+                                0,
+                                x11rb::CURRENT_TIME,
+                                self.root,
+                                cx,
+                                cy,
+                                0,
+                            );
+                            let _ = xtest::fake_input(
+                                &self.conn,
+                                x11rb::protocol::xproto::BUTTON_PRESS_EVENT,
+                                1,
+                                x11rb::CURRENT_TIME,
+                                self.root,
+                                0,
+                                0,
+                                0,
+                            );
+                            let _ = xtest::fake_input(
+                                &self.conn,
+                                x11rb::protocol::xproto::BUTTON_RELEASE_EVENT,
+                                1,
+                                x11rb::CURRENT_TIME,
+                                self.root,
+                                0,
+                                0,
+                                0,
+                            );
+                        }
+                    }
+                } else {
+                    if let Some(ref sock) = self.tray_sock {
+                        let msg = format!("activate\t{id}\t{x}\t{y}");
+                        let _ = sock.send_to(msg.as_bytes(), "127.0.0.1:58191");
+                    }
+                    if let Some((&win_id, _)) = self
+                        .windows
+                        .iter()
+                        .find(|(_, tw)| !tw.override_redirect && tw.meta.kind == WindowKind::Toplevel)
+                    {
+                        self.raise_and_focus(win_id);
+                    }
                 }
             }
             C2S::ClipboardUpdate { text } => {
@@ -1750,9 +2072,89 @@ fn percent_encode_file_uri(path: &std::path::Path) -> String {
     out
 }
 
+/// Parse an EWMH `_NET_WM_ICON` CARDINAL array (`[w, h, ARGB...]...`) into `(width, height, RGBA)`.
+/// Prefers the largest icon within `64x64` (keeps control-channel messages well under the 64 KiB
+/// SCTP limit); if all candidates exceed `64x64`, downscales the smallest candidate `<= 512x512`.
+fn parse_net_wm_icon(words: &[u32]) -> Option<(u16, u16, Vec<u8>)> {
+    const MAX_OUT: usize = 64;
+    const MAX_IN: usize = 512;
+
+    let mut best_small: Option<(usize, usize, &[u32])> = None;
+    let mut best_large: Option<(usize, usize, &[u32])> = None;
+
+    let mut i = 0usize;
+    while i + 2 <= words.len() {
+        let w = words[i] as usize;
+        let h = words[i + 1] as usize;
+        let Some(pixels) = w.checked_mul(h) else {
+            break;
+        };
+        let Some(end) = i.checked_add(2).and_then(|s| s.checked_add(pixels)) else {
+            break;
+        };
+        if end > words.len() {
+            break;
+        }
+        if w > 0 && h > 0 && w <= MAX_IN && h <= MAX_IN {
+            let slice = &words[i + 2..end];
+            if w <= MAX_OUT && h <= MAX_OUT {
+                let better = match best_small {
+                    None => true,
+                    Some((bw, bh, _)) => w * h > bw * bh,
+                };
+                if better {
+                    best_small = Some((w, h, slice));
+                }
+            } else {
+                let better = match best_large {
+                    None => true,
+                    Some((bw, bh, _)) => w * h < bw * bh,
+                };
+                if better {
+                    best_large = Some((w, h, slice));
+                }
+            }
+        }
+        i = end;
+    }
+
+    if let Some((w, h, slice)) = best_small {
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for &argb in slice {
+            rgba.push(((argb >> 16) & 0xFF) as u8);
+            rgba.push(((argb >> 8) & 0xFF) as u8);
+            rgba.push((argb & 0xFF) as u8);
+            rgba.push(((argb >> 24) & 0xFF) as u8);
+        }
+        return Some((w as u16, h as u16, rgba));
+    }
+
+    let (sw, sh, slice) = best_large?;
+    let (dw, dh) = if sw >= sh {
+        let dh = ((sh * MAX_OUT) / sw).max(1);
+        (MAX_OUT, dh)
+    } else {
+        let dw = ((sw * MAX_OUT) / sh).max(1);
+        (dw, MAX_OUT)
+    };
+    let mut rgba = Vec::with_capacity(dw * dh * 4);
+    for dy in 0..dh {
+        let sy = (dy * sh) / dh;
+        for dx in 0..dw {
+            let sx = (dx * sw) / dw;
+            let argb = slice[sy * sw + sx];
+            rgba.push(((argb >> 16) & 0xFF) as u8);
+            rgba.push(((argb >> 8) & 0xFF) as u8);
+            rgba.push((argb & 0xFF) as u8);
+            rgba.push(((argb >> 24) & 0xFF) as u8);
+        }
+    }
+    Some((dw as u16, dh as u16, rgba))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::percent_encode_file_uri;
+    use super::{parse_net_wm_icon, percent_encode_file_uri};
     use std::path::Path;
 
     #[test]
@@ -1765,5 +2167,32 @@ mod tests {
             percent_encode_file_uri(Path::new("/tmp/seam-drops/2/微信 截图#1%.png")),
             "file:///tmp/seam-drops/2/%E5%BE%AE%E4%BF%A1%20%E6%88%AA%E5%9B%BE%231%25.png"
         );
+    }
+
+    #[test]
+    fn parse_net_wm_icon_prefers_largest_within_64_and_converts_argb_to_rgba() {
+        // Two icons: 1x1 blue, then 2x2 red with alpha 0x80.
+        let words = vec![
+            1, 1, 0xFF00_00FF,
+            2, 2, 0x80FF_0000, 0x80FF_0000, 0x80FF_0000, 0x80FF_0000,
+        ];
+        let (w, h, rgba) = parse_net_wm_icon(&words).expect("icon");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(rgba.len(), 16);
+        assert_eq!(&rgba[0..4], &[0xFF, 0x00, 0x00, 0x80]);
+    }
+
+    #[test]
+    fn parse_net_wm_icon_downscales_oversized_and_rejects_truncated() {
+        let mut big = vec![128, 64];
+        big.resize(2 + 128 * 64, 0xFF11_2233);
+        let (w, h, rgba) = parse_net_wm_icon(&big).expect("downscaled");
+        assert_eq!((w, h), (64, 32));
+        assert_eq!(rgba.len(), 64 * 32 * 4);
+        assert_eq!(&rgba[0..4], &[0x11, 0x22, 0x33, 0xFF]);
+
+        // Truncated payload must return None without panicking.
+        assert!(parse_net_wm_icon(&[48, 48, 0xFFFF_FFFF]).is_none());
+        assert!(parse_net_wm_icon(&[u32::MAX, u32::MAX]).is_none());
     }
 }

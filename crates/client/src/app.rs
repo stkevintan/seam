@@ -46,6 +46,7 @@ struct SeamApp {
     windows_by_remote: HashMap<u32, Arc<Window>>,
     remote_by_winit: HashMap<WindowId, u32>,
     meta_by_remote: HashMap<u32, WindowMeta>,
+    window_icons: HashMap<u32, (u16, u16, Vec<u8>)>,
     layouts: VecDeque<LayoutSnapshot>,
     active_layout: Option<LayoutSnapshot>,
     clipboard: Option<arboard::Clipboard>,
@@ -101,6 +102,7 @@ impl SeamApp {
             windows_by_remote: HashMap::new(),
             remote_by_winit: HashMap::new(),
             meta_by_remote: HashMap::new(),
+            window_icons: HashMap::new(),
             layouts: VecDeque::with_capacity(64),
             active_layout: None,
             clipboard,
@@ -296,6 +298,7 @@ impl SeamApp {
             }
             S2C::WindowDestroy { win_id } => {
                 self.meta_by_remote.remove(&win_id);
+                self.window_icons.remove(&win_id);
                 self.suppress_resize_until.remove(&win_id);
                 self.last_local_resize.remove(&win_id);
                 self.pending_resize.remove(&win_id);
@@ -398,6 +401,32 @@ impl SeamApp {
             } => {
                 self.upsert_tray_icon(id, title, tooltip, icon_w, icon_h, icon_rgba);
             }
+            S2C::WindowIcon {
+                win_id,
+                width,
+                height,
+                rgba,
+            } => {
+                let expected = width as usize * height as usize * 4;
+                if width > 0 && height > 0 && rgba.len() == expected {
+                    let is_transient = self
+                        .meta_by_remote
+                        .get(&win_id)
+                        .is_some_and(|m| is_transient_kind(m.kind));
+                    if !is_transient {
+                        if let Some(win) = self.windows_by_remote.get(&win_id) {
+                            if let Ok(icon) = winit::window::Icon::from_rgba(
+                                rgba.clone(),
+                                width as u32,
+                                height as u32,
+                            ) {
+                                win.set_window_icon(Some(icon));
+                            }
+                        }
+                    }
+                    self.window_icons.insert(win_id, (width, height, rgba));
+                }
+            }
             S2C::TrayRemove { id } => {
                 self.remove_tray_icon(&id);
             }
@@ -437,6 +466,15 @@ impl SeamApp {
             .with_title(meta.title.clone())
             .with_inner_size(LogicalSize::new(logical_w as f64, logical_h as f64))
             .with_position(pos);
+        if !is_transient_overlay {
+            if let Some((iw, ih, rgba)) = self.window_icons.get(&meta.win_id) {
+                if let Ok(icon) =
+                    winit::window::Icon::from_rgba(rgba.clone(), *iw as u32, *ih as u32)
+                {
+                    attrs = attrs.with_window_icon(Some(icon));
+                }
+            }
+        }
         if is_transient_overlay {
             attrs = attrs
                 .with_decorations(false)
@@ -630,6 +668,7 @@ impl SeamApp {
         self.windows_by_remote.clear();
         self.remote_by_winit.clear();
         self.meta_by_remote.clear();
+        self.window_icons.clear();
         self.layouts.clear();
         self.active_layout = None;
         self.suppressed_keys.clear();

@@ -176,6 +176,12 @@ pub enum S2C {
     Pong {
         seq: u64,
     },
+    WindowIcon {
+        win_id: u32,
+        width: u16,
+        height: u16,
+        rgba: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
