@@ -935,6 +935,33 @@ fn e2e_xwayland_window_pixels_and_force_close_preserves_xwayland() {
         std::thread::sleep(Duration::from_millis(50));
     };
 
+    // Regression check: real Qt6/GTK/Electron clients (such as WeChat 4.x) query
+    // XkbGetIndicatorMap on startup. If the compositor's XKB keymap omits indicator
+    // declarations, Xwayland leaves xkbInfo->desc->indicators == NULL and segfaults
+    // inside ProcXkbGetIndicatorMap.
+    {
+        use x11rb::protocol::xkb::{self, ConnectionExt as _};
+        let (xkb_conn, _) = x11rb::rust_connection::RustConnection::connect(Some(&display))
+            .expect("connect to Xwayland for XKB indicator check");
+        let ext = xkb_conn
+            .xkb_use_extension(1, 0)
+            .expect("send XkbUseExtension")
+            .reply()
+            .expect("XkbUseExtension reply");
+        assert!(ext.supported, "Xwayland must support XKB extension");
+        let ind = xkb_conn
+            .xkb_get_indicator_map(u16::from(xkb::ID::USE_CORE_KBD), 0xFFFF_FFFF)
+            .expect("send XkbGetIndicatorMap")
+            .reply()
+            .expect("XkbGetIndicatorMap must succeed without crashing Xwayland");
+        assert!(
+            ind.which != 0 && !ind.maps.is_empty(),
+            "Xwayland XKB keymap must define standard indicators (got which={}, maps={})",
+            ind.which,
+            ind.maps.len()
+        );
+    }
+
     let tmp_dir = make_temp_dir("xwl-state");
     let state_marker = tmp_dir.join("xwl_state_marker.txt");
 

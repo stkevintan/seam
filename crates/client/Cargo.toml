@@ -48,5 +48,5 @@ seam-server = { path = "../server" }
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client"] }
-x11rb.workspace = true
+x11rb = { workspace = true, features = ["xkb"] }
 libc = "0.2"
