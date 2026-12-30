@@ -146,7 +146,12 @@ pub fn run_session(
     let mut source: Box<dyn WindowSource> = match &config.mode {
         CaptureMode::Demo => Box::new(DemoScene::new(config.atlas_w, config.atlas_h)),
         CaptureMode::X11 { display } => {
-            match X11CompositeSource::connect(display.as_deref(), config.atlas_w, config.atlas_h) {
+            match X11CompositeSource::connect(
+                display.as_deref(),
+                config.atlas_w,
+                config.atlas_h,
+                config.x11_scale,
+            ) {
                 Ok(src) => Box::new(src),
                 Err(err) => {
                     tracing::error!("X11 capture backend init failed: {err}");
