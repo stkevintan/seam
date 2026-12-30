@@ -293,19 +293,12 @@ mod linux {
     pub fn find_drm_render_device() -> Option<u64> {
         for idx in 128..136 {
             let path = format!("/dev/dri/renderD{idx}");
-            if let Ok(meta) = std::fs::metadata(&path) {
-                let rdev = meta.st_rdev();
-                if rdev != 0 {
-                    return Some(rdev);
-                }
-            }
-        }
-        for idx in 0..4 {
-            let path = format!("/dev/dri/card{idx}");
-            if let Ok(meta) = std::fs::metadata(&path) {
-                let rdev = meta.st_rdev();
-                if rdev != 0 {
-                    return Some(rdev);
+            if let Ok(file) = std::fs::File::open(&path) {
+                if let Ok(meta) = file.metadata() {
+                    let rdev = meta.st_rdev();
+                    if rdev != 0 {
+                        return Some(rdev);
+                    }
                 }
             }
         }
@@ -1105,9 +1098,14 @@ mod linux {
                     }
                 }
             }
-            let version = if drm_device.is_some() { 4 } else { 3 };
+            let version = match (drm_device.is_some(), egl.is_some()) {
+                (true, true) => Some(4),
+                (true, false) => Some(3),
+                (false, _) => None,
+            };
             tracing::info!(
-                "wayland dmabuf: advertising zwp_linux_dmabuf_v1 v{version} (drm_device={:?}, egl_importer={}, pairs={})",
+                "wayland dmabuf: advertised_version={:?} (drm_device={:?}, egl_importer={}, pairs={})",
+                version,
                 drm_device,
                 egl.is_some(),
                 advertised_pairs.len()
@@ -1116,6 +1114,17 @@ mod linux {
                 drm_device,
                 advertised_pairs,
                 egl,
+            }
+        }
+
+        /// Returns the `zwp_linux_dmabuf_v1` global version to advertise, or `None` on
+        /// headless hosts without an accessible `/dev/dri/renderD*` node (so clients
+        /// such as `Xwayland` fall back cleanly to `wl_shm`).
+        pub fn advertised_version(&self) -> Option<u32> {
+            match (self.drm_device.is_some(), self.egl.is_some()) {
+                (true, true) => Some(4),
+                (true, false) => Some(3),
+                (false, _) => None,
             }
         }
 

@@ -3857,13 +3857,14 @@ xkb_symbols "(unnamed)" {
                 };
                 let client_disconnected = Arc::new(AtomicBool::new(false));
                 let mut state = CompositorState::new(shared_w);
-                let dmabuf_version = if state.dmabuf.drm_device.is_some() { 4 } else { 3 };
 
                 let mut dh = display.handle();
                 dh.create_global::<CompositorState, WlCompositor, _>(4, ());
                 dh.create_global::<CompositorState, WlSubcompositor, _>(1, ());
                 dh.create_global::<CompositorState, WlShm, _>(1, ());
-                dh.create_global::<CompositorState, ZwpLinuxDmabufV1, _>(dmabuf_version, ());
+                if let Some(dmabuf_version) = state.dmabuf.advertised_version() {
+                    dh.create_global::<CompositorState, ZwpLinuxDmabufV1, _>(dmabuf_version, ());
+                }
                 dh.create_global::<CompositorState, WlOutput, _>(3, ());
                 dh.create_global::<CompositorState, WlSeat, _>(7, ());
                 dh.create_global::<CompositorState, WlDataDeviceManager, _>(3, ());
