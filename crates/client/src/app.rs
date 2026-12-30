@@ -14,7 +14,7 @@ use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 #[cfg(target_os = "windows")]
-use winit::platform::windows::WindowAttributesExtWindows;
+use winit::platform::windows::{WindowAttributesExtWindows, WindowExtWindows};
 use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
 
 use crate::keymap::winit_keycode_to_evdev;
@@ -420,7 +420,9 @@ impl SeamApp {
                                 width as u32,
                                 height as u32,
                             ) {
-                                win.set_window_icon(Some(icon));
+                                win.set_window_icon(Some(icon.clone()));
+                                #[cfg(target_os = "windows")]
+                                win.set_taskbar_icon(Some(icon));
                             }
                         }
                     }
@@ -471,7 +473,11 @@ impl SeamApp {
                 if let Ok(icon) =
                     winit::window::Icon::from_rgba(rgba.clone(), *iw as u32, *ih as u32)
                 {
-                    attrs = attrs.with_window_icon(Some(icon));
+                    attrs = attrs.with_window_icon(Some(icon.clone()));
+                    #[cfg(target_os = "windows")]
+                    {
+                        attrs = attrs.with_taskbar_icon(Some(icon));
+                    }
                 }
             }
         }
