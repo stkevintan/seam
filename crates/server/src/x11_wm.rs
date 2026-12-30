@@ -18,8 +18,8 @@ use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, Colormap, ColormapAlloc,
     ConfigWindow, ConfigureRequestEvent, ConfigureWindowAux, ConnectionExt, CreateWindowAux,
-    EventMask, InputFocus, MapState, PropMode, Screen, StackMode, VisualClass, Visualid, Window,
-    WindowClass,
+    EventMask, InputFocus, MapState, PropMode, Screen, SetMode, StackMode, VisualClass, Visualid,
+    Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -290,7 +290,10 @@ impl RootlessWm {
                                 .border_pixel(0)
                                 .colormap(cm)
                                 .override_redirect(1)
-                                .event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
+                                .event_mask(
+                                    EventMask::SUBSTRUCTURE_NOTIFY
+                                        | EventMask::SUBSTRUCTURE_REDIRECT,
+                                ),
                         )
                         .ok()
                         .and_then(|c| c.check().ok())
@@ -327,7 +330,9 @@ impl RootlessWm {
                         .background_pixel(0)
                         .border_pixel(0)
                         .override_redirect(1)
-                        .event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
+                        .event_mask(
+                            EventMask::SUBSTRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT,
+                        ),
                 )
                 .ok()
                 .and_then(|c| c.check().ok())
@@ -476,10 +481,11 @@ impl RootlessWm {
     fn handle_event(&mut self, ev: Event) {
         match ev {
             Event::MapRequest(e) => {
-                if e.window == self.check_win
-                    || e.window == self.tray_win
-                    || self.tray_icons.contains(&e.window)
-                {
+                if e.window == self.check_win || e.window == self.tray_win {
+                    return;
+                }
+                if self.tray_icons.contains(&e.window) {
+                    let _ = self.conn.map_window(e.window);
                     return;
                 }
                 let _ = self
@@ -717,6 +723,7 @@ impl RootlessWm {
             self.publish_client_list();
         }
         let x = tray_slot_x(slot);
+        let _ = self.conn.change_save_set(SetMode::INSERT, icon_win);
         let _ = self.conn.reparent_window(icon_win, self.tray_win, x, 0);
         let _ = self.conn.configure_window(
             icon_win,
@@ -751,6 +758,7 @@ impl RootlessWm {
             return;
         };
         self.tray_icons.remove(pos);
+        let _ = self.conn.change_save_set(SetMode::DELETE, icon_win);
         for (slot, &w) in self.tray_icons.iter().enumerate() {
             let x = tray_slot_x(slot);
             let _ = self
@@ -778,6 +786,11 @@ impl Drop for RootlessWm {
             let _ = self.conn.delete_property(self.root, atom);
         }
         if self.tray_win != 0 {
+            for &w in &self.tray_icons {
+                let _ = self.conn.unmap_window(w);
+                let _ = self.conn.reparent_window(w, self.root, 0, 0);
+                let _ = self.conn.change_save_set(SetMode::DELETE, w);
+            }
             let _ = self.conn.destroy_window(self.tray_win);
         }
         if self.tray_colormap != 0 {
