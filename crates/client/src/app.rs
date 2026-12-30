@@ -1190,7 +1190,7 @@ impl ApplicationHandler for SeamApp {
                         .unwrap_or((false, false));
                     if cur_state != prev_state {
                         self.last_window_state.insert(remote_id, cur_state);
-                        self.conn.send_c2s(C2S::WindowStateSync {
+                        self.conn.send(C2S::WindowStateSync {
                             win_id: remote_id,
                             maximized: cur_state.0,
                             fullscreen: cur_state.1,
