@@ -2413,6 +2413,7 @@ fn lookup_desktop_icon(wm_class: &str) -> Option<(u16, u16, Vec<u8>)> {
 mod tests {
     use super::{
         downscale_rgba, parse_desktop_icon_entry, parse_net_wm_icon, percent_encode_file_uri,
+        scale_x11_offset,
     };
     use std::path::Path;
 
