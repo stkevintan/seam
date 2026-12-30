@@ -1091,6 +1091,7 @@ mod imp {
                             },
                             accept_focus: true,
                             input_region: None,
+                            decorated: true,
                         }
                     }
                     XdgRole::Popup {
@@ -1116,6 +1117,7 @@ mod imp {
                             app_id: "wayland-popup".into(),
                             accept_focus: false,
                             input_region: None,
+                            decorated: false,
                         }
                     }
                     XdgRole::None => return,
@@ -1248,6 +1250,7 @@ mod imp {
                 app_id,
                 accept_focus: !xw.override_redirect,
                 input_region: None,
+                decorated: !xw.override_redirect && !xw.is_popup,
             })
         }
 

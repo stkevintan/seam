@@ -33,7 +33,7 @@ mod linux {
 
     const NV_ENC_SUCCESS: c_int = 0;
     const NV_ENC_DEVICE_TYPE_CUDA: u32 = 1;
-    const NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY: u32 = 3;
+    const NV_ENC_TUNING_INFO_LOW_LATENCY: u32 = 2;
     // Word-ordered A8B8G8R8 = little-endian memory bytes [R, G, B, A] == seam RGBA8888.
     const NV_ENC_BUFFER_FORMAT_ABGR: u32 = 0x1000_0000;
     const NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR: u32 = 1;
@@ -41,7 +41,7 @@ mod linux {
     const NV_ENC_PIC_STRUCT_FRAME: u32 = 1;
     const NV_ENC_PIC_FLAG_FORCEIDR: u32 = 0x2;
     const NV_ENC_PIC_FLAG_OUTPUT_SPSPPS: u32 = 0x4;
-    const NV_ENC_PARAMS_RC_CBR: u32 = 2;
+    const NV_ENC_PARAMS_RC_VBR: u32 = 1;
 
     // CUDA driver constants
     const CUDA_SUCCESS: c_int = 0;
@@ -63,17 +63,17 @@ mod linux {
         data3: 0x4CA4,
         data4: [0xAA, 0x85, 0x1E, 0x50, 0xF3, 0x21, 0xF6, 0xBF],
     };
-    const NV_ENC_PRESET_P1_GUID: Guid = Guid {
-        data1: 0xFC0A_8D3E,
-        data2: 0x45F8,
-        data3: 0x4CF8,
-        data4: [0x80, 0xC7, 0x29, 0x88, 0x71, 0x59, 0x0E, 0xBF],
+    const NV_ENC_PRESET_P4_GUID: Guid = Guid {
+        data1: 0x90A7_B826,
+        data2: 0xDF06,
+        data3: 0x4862,
+        data4: [0xB9, 0xD2, 0xCD, 0x6D, 0x73, 0xA0, 0x86, 0x81],
     };
-    const NV_ENC_H264_PROFILE_MAIN_GUID: Guid = Guid {
-        data1: 0x60B5_C1D4,
-        data2: 0x67FE,
-        data3: 0x4790,
-        data4: [0x94, 0xD5, 0xC4, 0x72, 0x6D, 0x7B, 0x6E, 0x6D],
+    const NV_ENC_H264_PROFILE_HIGH_GUID: Guid = Guid {
+        data1: 0xE7CB_C309,
+        data2: 0x4F7A,
+        data3: 0x4B89,
+        data4: [0xAF, 0x2A, 0xD5, 0x37, 0xC9, 0x2B, 0xE3, 0x10],
     };
 
     /// Aligned zero-initialized byte buffer matching an exact C ABI struct size.
@@ -561,7 +561,7 @@ mod linux {
             bitrate_bps: u32,
         ) -> Result<NvencSession, String> {
             unsafe {
-            // Query P1 + ULTRA_LOW_LATENCY preset defaults
+            // Query P4 + LOW_LATENCY preset defaults for sharp desktop text with zero B-frames
             let mut preset_cfg = RawStruct::<SIZE_PRESET_CONFIG>::zeroed();
             preset_cfg.write_u32(0, NV_ENC_PRESET_CONFIG_VER);
             // presetCfg is at offset 8 inside NV_ENC_PRESET_CONFIG
@@ -570,8 +570,8 @@ mod linux {
             let st = (nvenc.get_preset_config_ex)(
                 encoder,
                 NV_ENC_CODEC_H264_GUID,
-                NV_ENC_PRESET_P1_GUID,
-                NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+                NV_ENC_PRESET_P4_GUID,
+                NV_ENC_TUNING_INFO_LOW_LATENCY,
                 preset_cfg.as_mut_ptr(),
             );
             if st != NV_ENC_SUCCESS {
@@ -582,18 +582,22 @@ mod linux {
             let cfg_base = 8usize;
             let fps_clamped = fps.max(1);
             let gop = (fps_clamped * 3).max(60);
-            let vbv = (bitrate_bps / fps_clamped).clamp(65_536, 512_000);
+            // Allow generous VBV burst (0.5s, 2–16 Mbits = 250 KB–2 MB) so IDR and scene-change
+            // frames on 2560x1600 dirty-only desktop streams stay razor sharp instead of being
+            // crushed to <64 KB.
+            let vbv = (bitrate_bps / 2).clamp(2_000_000, 16_000_000);
+            let max_bitrate = bitrate_bps.saturating_mul(2).max(vbv);
 
             preset_cfg.write_u32(cfg_base, NV_ENC_CONFIG_VER);
-            preset_cfg.write_guid(cfg_base + 4, NV_ENC_H264_PROFILE_MAIN_GUID);
+            preset_cfg.write_guid(cfg_base + 4, NV_ENC_H264_PROFILE_HIGH_GUID);
             preset_cfg.write_u32(cfg_base + 20, gop); // gopLength
             preset_cfg.write_u32(cfg_base + 24, 1); // frameIntervalP = 1 (IPPP, no B-frames)
 
             // rcParams at cfg_base + 40
             let rc_base = cfg_base + 40;
-            preset_cfg.write_u32(rc_base + 4, NV_ENC_PARAMS_RC_CBR);
+            preset_cfg.write_u32(rc_base + 4, NV_ENC_PARAMS_RC_VBR);
             preset_cfg.write_u32(rc_base + 20, bitrate_bps); // averageBitRate
-            preset_cfg.write_u32(rc_base + 24, bitrate_bps); // maxBitRate
+            preset_cfg.write_u32(rc_base + 24, max_bitrate); // maxBitRate
             preset_cfg.write_u32(rc_base + 28, vbv); // vbvBufferSize
             preset_cfg.write_u32(rc_base + 32, vbv); // vbvInitialDelay
             preset_cfg.or_u32(rc_base + 36, 0x0000_0200); // zeroReorderDelay = 1
@@ -607,7 +611,7 @@ mod linux {
             let mut init_params = RawStruct::<SIZE_INIT_PARAMS>::zeroed();
             init_params.write_u32(0, NV_ENC_INITIALIZE_PARAMS_VER);
             init_params.write_guid(4, NV_ENC_CODEC_H264_GUID);
-            init_params.write_guid(20, NV_ENC_PRESET_P1_GUID);
+            init_params.write_guid(20, NV_ENC_PRESET_P4_GUID);
             init_params.write_u32(36, w as u32); // encodeWidth
             init_params.write_u32(40, h as u32); // encodeHeight
             init_params.write_u32(44, w as u32); // darWidth
@@ -619,7 +623,7 @@ mod linux {
             init_params.write_ptr(88, preset_cfg.ptr_at_mut(cfg_base)); // encodeConfig
             init_params.write_u32(96, w as u32); // maxEncodeWidth
             init_params.write_u32(100, h as u32); // maxEncodeHeight
-            init_params.write_u32(136, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY);
+            init_params.write_u32(136, NV_ENC_TUNING_INFO_LOW_LATENCY);
             init_params.write_u32(140, NV_ENC_BUFFER_FORMAT_ABGR);
 
             let st = (nvenc.initialize_encoder)(encoder, init_params.as_mut_ptr());

@@ -46,6 +46,7 @@ impl DemoScene {
             app_id: "seam.demo.chat".into(),
             accept_focus: true,
             input_region: None,
+            decorated: true,
         };
         let w2 = WindowMeta {
             win_id: 2,
@@ -60,6 +61,7 @@ impl DemoScene {
             app_id: "seam.demo.media".into(),
             accept_focus: true,
             input_region: None,
+            decorated: true,
         };
         let w3 = WindowMeta {
             win_id: 3,
@@ -74,6 +76,7 @@ impl DemoScene {
             app_id: "seam.demo.popup".into(),
             accept_focus: false,
             input_region: None,
+            decorated: false,
         };
 
         let _ = atlas.upsert_window(w1.win_id, w1.w, w1.h, now);

@@ -45,6 +45,8 @@ struct Atoms {
     type_popup_menu: Atom,
     type_tooltip: Atom,
     xembed_info: Atom,
+    motif_wm_hints: Atom,
+    net_wm_moveresize: Atom,
 }
 
 impl Atoms {
@@ -73,6 +75,8 @@ impl Atoms {
             type_popup_menu: intern(b"_NET_WM_WINDOW_TYPE_POPUP_MENU")?,
             type_tooltip: intern(b"_NET_WM_WINDOW_TYPE_TOOLTIP")?,
             xembed_info: intern(b"_XEMBED_INFO")?,
+            motif_wm_hints: intern(b"_MOTIF_WM_HINTS")?,
+            net_wm_moveresize: intern(b"_NET_WM_MOVERESIZE")?,
         })
     }
 }
@@ -401,6 +405,11 @@ impl X11CompositeSource {
             scale_x11_offset(raw_rel_y, self.scale),
         );
 
+        let decorated = if attr.override_redirect {
+            false
+        } else {
+            self.read_window_decorated(client_win)
+        };
         let meta = WindowMeta {
             win_id: xwin,
             kind,
@@ -422,6 +431,7 @@ impl X11CompositeSource {
             app_id,
             accept_focus: !attr.override_redirect,
             input_region: None,
+            decorated,
         };
 
         let layout_changed = match self.atlas.upsert_window(xwin, w, h, now) {
@@ -682,6 +692,30 @@ impl X11CompositeSource {
         } else {
             WindowKind::Toplevel
         }
+    }
+
+    fn read_window_decorated(&self, win: Window) -> bool {
+        let Ok(cookie) = self.conn.get_property(
+            false,
+            win,
+            self.atoms.motif_wm_hints,
+            AtomEnum::ANY,
+            0,
+            5,
+        ) else {
+            return true;
+        };
+        let Ok(reply) = cookie.reply() else {
+            return true;
+        };
+        if reply.format != 32 {
+            return true;
+        }
+        let Some(words) = reply.value32() else {
+            return true;
+        };
+        let vals: Vec<u32> = words.take(5).collect();
+        parse_motif_wm_hints_decorated(&vals)
     }
 
     fn read_string_prop(&self, xwin: Window, prop: Atom, ty: Atom) -> Option<String> {
@@ -1360,6 +1394,49 @@ impl WindowSource for X11CompositeSource {
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+                Event::ClientMessage(ev) => {
+                    if ev.type_ == self.atoms.net_wm_moveresize {
+                        let data = ev.data.as_data32();
+                        let direction = data[2];
+                        let frame_win = self
+                            .client_to_frame
+                            .get(&ev.window)
+                            .copied()
+                            .unwrap_or(ev.window);
+                        if self.windows.contains_key(&frame_win) {
+                            if direction == 8 {
+                                let _ = xtest::fake_input(
+                                    &self.conn,
+                                    xproto::BUTTON_RELEASE_EVENT,
+                                    1,
+                                    0,
+                                    self.root,
+                                    0,
+                                    0,
+                                    0,
+                                );
+                                let _ = self.conn.flush();
+                                events.push(S2C::WindowStartMove { win_id: frame_win });
+                            } else if direction <= 7 {
+                                let _ = xtest::fake_input(
+                                    &self.conn,
+                                    xproto::BUTTON_RELEASE_EVENT,
+                                    1,
+                                    0,
+                                    self.root,
+                                    0,
+                                    0,
+                                    0,
+                                );
+                                let _ = self.conn.flush();
+                                events.push(S2C::WindowStartResize {
+                                    win_id: frame_win,
+                                    direction: direction as u8,
+                                });
                             }
                         }
                     }
@@ -2412,8 +2489,8 @@ fn lookup_desktop_icon(wm_class: &str) -> Option<(u16, u16, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        downscale_rgba, parse_desktop_icon_entry, parse_net_wm_icon, percent_encode_file_uri,
-        scale_x11_offset,
+        downscale_rgba, parse_desktop_icon_entry, parse_motif_wm_hints_decorated,
+        parse_net_wm_icon, percent_encode_file_uri, scale_x11_offset,
     };
     use std::path::Path;
 
@@ -2482,6 +2559,25 @@ mod tests {
         assert_eq!(scale_x11_offset(300, 0.5), 600);
         assert_eq!(scale_x11_offset(120, f32::NAN), 120);
     }
+
+    #[test]
+    fn parse_motif_wm_hints_decorated_detects_csd_windows() {
+        // WeChat 4.x: flags=0x2 (MWM_HINTS_DECORATIONS), decorations=0 -> borderless CSD
+        assert!(!parse_motif_wm_hints_decorated(&[0x2, 0x1, 0x0, 0x0, 0x0]));
+        // Decorations enabled or flag absent -> normal decorated window
+        assert!(parse_motif_wm_hints_decorated(&[0x2, 0x1, 0x1, 0x0, 0x0]));
+        assert!(parse_motif_wm_hints_decorated(&[0x1, 0x1, 0x0, 0x0, 0x0]));
+        assert!(parse_motif_wm_hints_decorated(&[]));
+    }
+}
+
+/// Parse `_MOTIF_WM_HINTS` (5 x u32: flags, functions, decorations, input_mode, status).
+/// Returns `false` when `MWM_HINTS_DECORATIONS` (0x2) is set and `decorations == 0`.
+fn parse_motif_wm_hints_decorated(words: &[u32]) -> bool {
+    if words.len() >= 3 && (words[0] & 0x2) != 0 && words[2] == 0 {
+        return false;
+    }
+    true
 }
 
 #[inline]
