@@ -1509,7 +1509,33 @@ impl WindowSource for X11CompositeSource {
                         };
                         if is_max(p1) || is_max(p2) {
                             let maximized = match action {
-                                0 => Some(Some(false)),
+                                0 => {
+                                    // Only unmaximize if no other maximize/fullscreen atom
+                                    // (outside p1/p2) remains active on _NET_WM_STATE.
+                                    let other_max_remains = self
+                                        .conn
+                                        .get_property(
+                                            false,
+                                            ev.window,
+                                            self.atoms.net_wm_state,
+                                            AtomEnum::ATOM,
+                                            0,
+                                            32,
+                                        )
+                                        .ok()
+                                        .and_then(|c| c.reply().ok())
+                                        .and_then(|r| {
+                                            r.value32().map(|mut atoms| {
+                                                atoms.any(|a| a != p1 && a != p2 && is_max(a))
+                                            })
+                                        })
+                                        .unwrap_or(false);
+                                    if other_max_remains {
+                                        None
+                                    } else {
+                                        Some(Some(false))
+                                    }
+                                }
                                 1 => Some(Some(true)),
                                 2 => Some(None),
                                 _ => None,
