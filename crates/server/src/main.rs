@@ -28,10 +28,10 @@ fn main() {
         }
     }
     let mut open_url_arg: Option<String> = None;
-    let mut mode_str = String::from("demo");
+    let mut mode_str = String::from(default_mode_str(cfg!(target_os = "linux")));
     let mut display: Option<String> = None;
     let mut wayland_socket: Option<String> = None;
-    let mut xwayland = false;
+    let mut xwayland_opt: Option<bool> = None;
     let mut atlas_override = false;
     let mut tls_cert: Option<PathBuf> = None;
     let mut tls_key: Option<PathBuf> = None;
@@ -83,7 +83,8 @@ fn main() {
                     }
                 }
             }
-            "--xwayland" => xwayland = true,
+            "--xwayland" => xwayland_opt = Some(true),
+            "--no-xwayland" => xwayland_opt = Some(false),
             "--atlas" => {
                 if let Some(v) = args.next() {
                     if let Some((w, h)) = v.split_once('x') {
@@ -211,27 +212,19 @@ fn main() {
         (None, None, false) => None,
     };
 
-    config.mode = match mode_str.as_str() {
-        "x11" => {
-            if !atlas_override {
-                config.atlas_w = 1920;
-                config.atlas_h = 1080;
-            }
-            CaptureMode::X11 { display }
-        }
-        "wayland" => {
-            if !atlas_override {
-                config.atlas_w = 1920;
-                config.atlas_h = 1080;
-            }
-            CaptureMode::Wayland {
-                socket: wayland_socket,
-                xwayland,
-            }
-        }
-        "demo" => CaptureMode::Demo,
-        other => panic!("unknown --mode {other:?} (expected 'demo', 'x11', or 'wayland')"),
-    };
+    let xwayland_available =
+        mode_str == "wayland" && xwayland_opt.is_none() && is_xwayland_in_path();
+    config.mode = resolve_capture_mode(
+        &mode_str,
+        display,
+        wayland_socket,
+        xwayland_opt,
+        xwayland_available,
+    );
+    if !atlas_override && !matches!(config.mode, CaptureMode::Demo) {
+        config.atlas_w = 1920;
+        config.atlas_h = 1080;
+    }
 
     tracing::info!(
         "starting seam-server mode={:?} atlas={}x{} fps={} bitrate={} auth={}",
@@ -252,5 +245,145 @@ fn main() {
 
     loop {
         std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
+fn default_mode_str(is_linux: bool) -> &'static str {
+    if is_linux {
+        "wayland"
+    } else {
+        "demo"
+    }
+}
+
+fn resolve_capture_mode(
+    mode_str: &str,
+    display: Option<String>,
+    wayland_socket: Option<String>,
+    xwayland_opt: Option<bool>,
+    xwayland_available: bool,
+) -> CaptureMode {
+    match mode_str {
+        "x11" => CaptureMode::X11 { display },
+        "wayland" => CaptureMode::Wayland {
+            socket: wayland_socket,
+            xwayland: xwayland_opt.unwrap_or(xwayland_available),
+        },
+        "demo" => CaptureMode::Demo,
+        other => panic!("unknown --mode {other:?} (expected 'wayland', 'x11', or 'demo')"),
+    }
+}
+
+fn is_xwayland_in_path() -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    is_executable_in_dirs("Xwayland", std::env::split_paths(&path_var))
+}
+
+fn is_executable_in_dirs<I, P>(program: &str, dirs: I) -> bool
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<std::path::Path>,
+{
+    for dir in dirs {
+        let candidate = dir.as_ref().join(program);
+        if let Ok(meta) = std::fs::metadata(&candidate) {
+            if !meta.is_file() {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o111 != 0 {
+                    return true;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_mode_prefers_wayland_on_linux_and_demo_elsewhere() {
+        assert_eq!(default_mode_str(true), "wayland");
+        assert_eq!(default_mode_str(false), "demo");
+    }
+
+    #[test]
+    fn resolve_capture_mode_auto_detects_xwayland_and_respects_overrides() {
+        assert!(matches!(
+            resolve_capture_mode("wayland", None, Some("seam-0".into()), None, true),
+            CaptureMode::Wayland {
+                socket: Some(ref s),
+                xwayland: true,
+            } if s == "seam-0"
+        ));
+        assert!(matches!(
+            resolve_capture_mode("wayland", None, None, None, false),
+            CaptureMode::Wayland {
+                socket: None,
+                xwayland: false,
+            }
+        ));
+        assert!(matches!(
+            resolve_capture_mode("wayland", None, None, Some(false), true),
+            CaptureMode::Wayland {
+                socket: None,
+                xwayland: false,
+            }
+        ));
+        assert!(matches!(
+            resolve_capture_mode("wayland", None, None, Some(true), false),
+            CaptureMode::Wayland {
+                socket: None,
+                xwayland: true,
+            }
+        ));
+        assert!(matches!(
+            resolve_capture_mode("x11", Some(":77".into()), None, None, true),
+            CaptureMode::X11 {
+                display: Some(ref d),
+            } if d == ":77"
+        ));
+        assert!(matches!(
+            resolve_capture_mode("demo", None, None, None, true),
+            CaptureMode::Demo
+        ));
+    }
+
+    #[test]
+    fn executable_lookup_finds_only_executable_files() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "seam-xwl-detect-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bin = dir.join("Xwayland");
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(!is_executable_in_dirs("Xwayland", [&dir]));
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(is_executable_in_dirs("Xwayland", [&dir]));
+        assert!(!is_executable_in_dirs("Xwayland", [dir.join("missing")]));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
