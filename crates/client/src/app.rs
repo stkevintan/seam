@@ -84,10 +84,33 @@ struct SeamApp {
     suppressed_keys: HashSet<KeyCode>,
     /// Current OS modifier state (so Ctrl/Alt/Super shortcuts are never suppressed as IME keys).
     modifiers: ModifiersState,
+    /// Platform-independent set of active remote tray icon IDs (tracks systray presence on all OSes).
+    remote_tray_ids: HashSet<String>,
+    /// True once this connection has observed at least one remote window or tray icon.
+    had_remote_surface: bool,
+    /// Debounced auto-exit deadline when both remote windows and tray icons reach zero.
+    empty_exit_at: Option<Instant>,
     #[cfg(windows)]
     tray_icons: HashMap<String, tray_icon::TrayIcon>,
     #[cfg(windows)]
     tray_id_by_icon_id: HashMap<tray_icon::TrayIconId, String>,
+}
+
+const EMPTY_EXIT_DEBOUNCE: Duration = Duration::from_millis(1500);
+
+fn next_empty_exit_deadline(
+    current: Option<Instant>,
+    now: Instant,
+    disconnected: bool,
+    had_remote_surface: bool,
+    has_windows: bool,
+    has_tray_icons: bool,
+) -> Option<Instant> {
+    if disconnected || !had_remote_surface || has_windows || has_tray_icons {
+        None
+    } else {
+        Some(current.unwrap_or(now + EMPTY_EXIT_DEBOUNCE))
+    }
 }
 
 impl SeamApp {
@@ -130,6 +153,9 @@ impl SeamApp {
             ime_composing: false,
             suppressed_keys: HashSet::new(),
             modifiers: ModifiersState::empty(),
+            remote_tray_ids: HashSet::new(),
+            had_remote_surface: false,
+            empty_exit_at: None,
             #[cfg(windows)]
             tray_icons: HashMap::new(),
             #[cfg(windows)]
@@ -253,9 +279,26 @@ impl SeamApp {
         self.layouts.back()
     }
 
+    fn update_empty_exit_deadline(&mut self) {
+        self.empty_exit_at = next_empty_exit_deadline(
+            self.empty_exit_at,
+            Instant::now(),
+            self.disconnected,
+            self.had_remote_surface,
+            !self.windows_by_remote.is_empty(),
+            !self.remote_tray_ids.is_empty(),
+        );
+    }
+
     fn handle_s2c(&mut self, event_loop: &ActiveEventLoop, msg: S2C) {
         match msg {
-            S2C::WindowCreate(meta) => self.create_local_window(event_loop, meta),
+            S2C::WindowCreate(meta) => {
+                self.create_local_window(event_loop, meta);
+                if !self.windows_by_remote.is_empty() {
+                    self.had_remote_surface = true;
+                    self.empty_exit_at = None;
+                }
+            }
             S2C::WindowUpdate(patch) => {
                 let mut moved_overlay: Option<(u32, i32, i32)> = None;
                 let mut size_or_scale_changed =
@@ -360,6 +403,7 @@ impl SeamApp {
                     self.remote_by_winit.remove(&win.id());
                     self.renderer.remove_window(win_id);
                 }
+                self.update_empty_exit_deadline();
             }
             S2C::AtlasLayout {
                 epoch,
@@ -450,6 +494,9 @@ impl SeamApp {
                 icon_h,
                 icon_rgba,
             } => {
+                self.remote_tray_ids.insert(id.clone());
+                self.had_remote_surface = true;
+                self.empty_exit_at = None;
                 self.upsert_tray_icon(id, title, tooltip, icon_w, icon_h, icon_rgba);
             }
             S2C::WindowIcon {
@@ -481,7 +528,9 @@ impl SeamApp {
                 }
             }
             S2C::TrayRemove { id } => {
+                self.remote_tray_ids.remove(&id);
                 self.remove_tray_icon(&id);
+                self.update_empty_exit_deadline();
             }
             S2C::ImeState {
                 win_id,
@@ -784,6 +833,10 @@ impl SeamApp {
         self.ime_cursor_rect.clear();
         self.last_click_pos.clear();
         self.left_button_down.clear();
+        self.pending_server_resize.clear();
+        self.remote_tray_ids.clear();
+        self.had_remote_surface = false;
+        self.empty_exit_at = None;
         #[cfg(windows)]
         {
             self.tray_icons.clear();
@@ -995,6 +1048,16 @@ impl ApplicationHandler for SeamApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.drain_network(event_loop);
+        if let Some(deadline) = self.empty_exit_at {
+            if Instant::now() >= deadline {
+                tracing::info!(
+                    "all remote windows and tray icons closed for {:?}; exiting client",
+                    EMPTY_EXIT_DEBOUNCE
+                );
+                event_loop.exit();
+                return;
+            }
+        }
         self.apply_pending_server_resizes();
         self.flush_pending_resizes();
         self.poll_local_clipboard();
@@ -1019,8 +1082,10 @@ impl ApplicationHandler for SeamApp {
                     self.remote_by_winit.remove(&win.id());
                     self.renderer.remove_window(remote_id);
                 }
-                if self.windows_by_remote.is_empty() {
+                if self.windows_by_remote.is_empty() && self.remote_tray_ids.is_empty() {
                     event_loop.exit();
+                } else {
+                    self.update_empty_exit_deadline();
                 }
             }
             WindowEvent::Resized(size) => {
@@ -1606,6 +1671,56 @@ mod tests {
         assert_eq!(effective_remote_scale(0.5, 1.5), 0.5);
         assert_eq!(effective_remote_scale(1.5, 1.5), 1.5);
         assert_eq!(effective_remote_scale(2.0, 1.5), 2.0);
+    }
+
+    #[test]
+    fn empty_exit_deadline_requires_seen_surface_and_no_windows_or_tray() {
+        let now = Instant::now();
+        // Before any window or tray icon arrives, never schedule exit.
+        assert_eq!(
+            next_empty_exit_deadline(None, now, false, false, false, false),
+            None
+        );
+        // While disconnected (reconnecting), never schedule exit.
+        assert_eq!(
+            next_empty_exit_deadline(None, now, true, true, false, false),
+            None
+        );
+        // Active tray icon (e.g. minimized to systray) keeps client alive.
+        assert_eq!(
+            next_empty_exit_deadline(None, now, false, true, false, true),
+            None
+        );
+        // Active window keeps client alive.
+        assert_eq!(
+            next_empty_exit_deadline(None, now, false, true, true, false),
+            None
+        );
+        // 0 windows + 0 tray after having seen a surface schedules debounced exit.
+        let deadline = next_empty_exit_deadline(None, now, false, true, false, false)
+            .expect("should schedule debounced exit");
+        assert_eq!(deadline, now + EMPTY_EXIT_DEBOUNCE);
+        // Repeated checks preserve the original deadline instead of resetting it.
+        assert_eq!(
+            next_empty_exit_deadline(
+                Some(deadline),
+                now + Duration::from_millis(500),
+                false,
+                true,
+                false,
+                false
+            ),
+            Some(deadline)
+        );
+        // A new window or tray icon cancels the pending exit.
+        assert_eq!(
+            next_empty_exit_deadline(Some(deadline), now, false, true, true, false),
+            None
+        );
+        assert_eq!(
+            next_empty_exit_deadline(Some(deadline), now, false, true, false, true),
+            None
+        );
     }
 }
 
