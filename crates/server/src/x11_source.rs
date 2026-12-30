@@ -2407,7 +2407,7 @@ impl WindowSource for X11CompositeSource {
 /// Parse compact binary UDP datagrams from `seam-tray-bridge.py`:
 /// - Type 1 (upsert): [1][id_len:u16be][title_len:u16be][tooltip_len:u16be][w:u16be][h:u16be][id][title][tooltip][rgba]
 /// - Type 2 (remove): [2][id_len:u16be][id]
-fn parse_tray_datagram(buf: &[u8]) -> Option<S2C> {
+pub(crate) fn parse_tray_datagram(buf: &[u8]) -> Option<S2C> {
     let tag = *buf.first()?;
     match tag {
         1 => {

@@ -288,10 +288,42 @@ mod linux {
         )
     }
 
-    /// Discovers a Linux DRM render/primary node's `st_rdev` (`dev_t`) for
+    /// Returns `true` when a DRM render node's sysfs `device/uevent` belongs to a
+    /// real hardware/virtualized GPU driver rather than software-only `vgem` (which
+    /// lacks a bus device and causes `libdrm` `drmGetDeviceFromDevId` / Xwayland glamor
+    /// to fail on WSL2 and minimal containers).
+    pub(crate) fn is_usable_drm_device_uevent(uevent: &str) -> bool {
+        let mut saw_any = false;
+        for line in uevent.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            saw_any = true;
+            if let Some(drv) = trimmed.strip_prefix("DRIVER=") {
+                if drv.eq_ignore_ascii_case("vgem") {
+                    return false;
+                }
+            }
+        }
+        saw_any
+    }
+
+    fn drm_render_node_has_usable_device(idx: u32) -> bool {
+        let uevent_path = format!("/sys/class/drm/renderD{idx}/device/uevent");
+        let Ok(content) = std::fs::read_to_string(&uevent_path) else {
+            return false;
+        };
+        is_usable_drm_device_uevent(&content)
+    }
+
+    /// Discovers a Linux DRM render node's `st_rdev` (`dev_t`) for
     /// `zwp_linux_dmabuf_feedback_v1.main_device`.
     pub fn find_drm_render_device() -> Option<u64> {
         for idx in 128..136 {
+            if !drm_render_node_has_usable_device(idx) {
+                continue;
+            }
             let path = format!("/dev/dri/renderD{idx}");
             if let Ok(file) = std::fs::File::open(&path) {
                 if let Ok(meta) = file.metadata() {
@@ -1280,5 +1312,21 @@ mod tests {
         table_file.rewind().unwrap();
         table_file.read_to_end(&mut read_back).unwrap();
         assert_eq!(read_back, encode_format_table(&pairs));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn drm_device_uevent_rejects_vgem_and_empty_and_accepts_pci_gpu() {
+        assert!(!linux::is_usable_drm_device_uevent(""));
+        assert!(!linux::is_usable_drm_device_uevent("   \n\t\n"));
+        assert!(!linux::is_usable_drm_device_uevent(
+            "DRIVER=vgem\nMODALIAS=platform:vgem\n"
+        ));
+        assert!(linux::is_usable_drm_device_uevent(
+            "DRIVER=amdgpu\nPCI_CLASS=30000\nPCI_ID=1002:73DF\n"
+        ));
+        assert!(linux::is_usable_drm_device_uevent(
+            "DRIVER=nvidia\nPCI_ID=10DE:2860\n"
+        ));
     }
 }
