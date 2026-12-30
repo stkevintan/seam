@@ -1,6 +1,7 @@
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{BufReader, Read, Write};
 use std::net::UdpSocket;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -87,6 +88,7 @@ struct TrackedWindow {
     damage: Option<damage::Damage>,
     pixmap: Option<(Pixmap, u16, u16)>,
     icon: Option<(u16, u16, Vec<u8>)>,
+    has_desktop_icon: bool,
     dirty: bool,
     last_capture: Instant,
 }
@@ -127,6 +129,7 @@ pub struct X11CompositeSource {
     tray_sock: Option<UdpSocket>,
     tray_items: HashMap<String, TrayItem>,
     xembed_tray_wins: HashMap<String, Window>,
+    desktop_icon_cache: HashMap<String, Option<(u16, u16, Vec<u8>)>>,
     last_xembed_scan: Instant,
     bulk_rx: BulkAssembler,
     next_transfer_id: u32,
@@ -250,6 +253,7 @@ impl X11CompositeSource {
             tray_sock,
             tray_items: HashMap::new(),
             xembed_tray_wins: HashMap::new(),
+            desktop_icon_cache: HashMap::new(),
             last_xembed_scan: Instant::now() - Duration::from_secs(10),
             bulk_rx: BulkAssembler::default(),
             next_transfer_id: 1,
@@ -426,11 +430,17 @@ impl X11CompositeSource {
             attr.override_redirect
         );
 
-        let icon = if !attr.override_redirect {
-            self.read_window_icon(client_win)
-                .or_else(|| (client_win != xwin).then(|| self.read_window_icon(xwin)).flatten())
+        let (icon, has_desktop_icon) = if !attr.override_redirect {
+            if let Some(dicon) = self.lookup_desktop_icon_cached(&meta.app_id) {
+                (Some(dicon), true)
+            } else {
+                let xicon = self
+                    .read_window_icon(client_win)
+                    .or_else(|| (client_win != xwin).then(|| self.read_window_icon(xwin)).flatten());
+                (xicon, false)
+            }
         } else {
-            None
+            (None, false)
         };
 
         events.push(S2C::WindowCreate(meta.clone()));
@@ -458,6 +468,7 @@ impl X11CompositeSource {
                 damage,
                 pixmap: None,
                 icon,
+                has_desktop_icon,
                 dirty: true,
                 last_capture: now - Duration::from_secs(1),
             },
@@ -746,6 +757,19 @@ impl X11CompositeSource {
         }
     }
 
+    fn lookup_desktop_icon_cached(&mut self, wm_class: &str) -> Option<(u16, u16, Vec<u8>)> {
+        if wm_class.is_empty() {
+            return None;
+        }
+        if let Some(cached) = self.desktop_icon_cache.get(wm_class) {
+            return cached.clone();
+        }
+        let icon = lookup_desktop_icon(wm_class);
+        self.desktop_icon_cache
+            .insert(wm_class.to_string(), icon.clone());
+        icon
+    }
+
     fn capture_tray_window_rgba(&self, xwin: Window) -> Option<(u16, u16, Vec<u8>)> {
         let geom = self.conn.get_geometry(xwin).ok()?.reply().ok()?;
         let w = geom.width.min(64);
@@ -765,12 +789,30 @@ impl X11CompositeSource {
         }
         let has_alpha = img.depth == 32;
         let mut rgba = Vec::with_capacity(expected);
+        let mut has_visible = false;
         for chunk in img.data[..expected].chunks_exact(4) {
             let b = chunk[0];
             let g = chunk[1];
             let r = chunk[2];
             let a = if has_alpha { chunk[3] } else { 255 };
+            if a > 0 {
+                has_visible = true;
+            }
+            // X11 depth-32 tray windows store premultiplied BGRA; unpremultiply for straight RGBA.
+            let (r, g, b) = if has_alpha && a > 0 && a < 255 {
+                let a16 = a as u16;
+                (
+                    ((r as u16 * 255) / a16).min(255) as u8,
+                    ((g as u16 * 255) / a16).min(255) as u8,
+                    ((b as u16 * 255) / a16).min(255) as u8,
+                )
+            } else {
+                (r, g, b)
+            };
             rgba.extend_from_slice(&[r, g, b, a]);
+        }
+        if !has_visible {
+            return None;
         }
         Some((w, h, rgba))
     }
@@ -797,30 +839,36 @@ impl X11CompositeSource {
             active_ids.insert(id.clone());
 
             let tray_pid = self.read_window_pid(tray_win);
-            let matching_tw = tray_pid.and_then(|pid| {
+            let matching_info = tray_pid.and_then(|pid| {
                 self.windows
                     .values()
                     .find(|tw| !tw.override_redirect && self.read_window_pid(tw.client_win) == Some(pid))
+                    .map(|tw| (tw.meta.title.clone(), tw.icon.clone()))
             });
+            let tray_wm_class = self.read_wm_class(tray_win);
 
+            // Prefer the live rendered pixels of the XEmbed tray window itself (captures app-drawn
+            // tray icons and unread badges), falling back to _NET_WM_ICON or freedesktop app icons.
             let icon = self
-                .read_window_icon(tray_win)
-                .or_else(|| matching_tw.and_then(|tw| tw.icon.clone()))
-                .or_else(|| self.capture_tray_window_rgba(tray_win));
+                .capture_tray_window_rgba(tray_win)
+                .or_else(|| self.read_window_icon(tray_win))
+                .or_else(|| matching_info.as_ref().and_then(|(_, ic)| ic.clone()))
+                .or_else(|| self.lookup_desktop_icon_cached(&tray_wm_class));
             let Some((icon_w, icon_h, icon_rgba)) = icon else {
                 continue;
             };
 
-            let title = matching_tw
-                .map(|tw| tw.meta.title.clone())
+            let title = matching_info
+                .map(|(t, _)| t)
                 .filter(|t| !t.is_empty())
                 .unwrap_or_else(|| {
                     let t = self.read_window_title(tray_win);
                     if !t.is_empty() {
                         t
+                    } else if !tray_wm_class.is_empty() {
+                        tray_wm_class
                     } else {
-                        let c = self.read_wm_class(tray_win);
-                        if !c.is_empty() { c } else { "Tray".to_string() }
+                        "Tray".to_string()
                     }
                 });
             let tooltip = title.clone();
@@ -1271,12 +1319,12 @@ impl WindowSource for X11CompositeSource {
                             .get(&e.window)
                             .copied()
                             .unwrap_or(e.window);
-                        if let Some((client_win, is_or)) = self
+                        if let Some((client_win, is_or, has_desktop_icon)) = self
                             .windows
                             .get(&frame_win)
-                            .map(|tw| (tw.client_win, tw.override_redirect))
+                            .map(|tw| (tw.client_win, tw.override_redirect, tw.has_desktop_icon))
                         {
-                            if !is_or {
+                            if !is_or && !has_desktop_icon {
                                 if let Some((iw, ih, rgba)) = self.read_window_icon(client_win) {
                                     if let Some(tw) = self.windows.get_mut(&frame_win) {
                                         let changed = tw.icon.as_ref().map_or(
@@ -2152,9 +2200,200 @@ fn parse_net_wm_icon(words: &[u32]) -> Option<(u16, u16, Vec<u8>)> {
     Some((dw as u16, dh as u16, rgba))
 }
 
+fn downscale_rgba(sw: usize, sh: usize, src: &[u8], max_out: usize) -> Option<(u16, u16, Vec<u8>)> {
+    if sw == 0 || sh == 0 || src.len() != sw.checked_mul(sh)?.checked_mul(4)? {
+        return None;
+    }
+    if sw <= max_out && sh <= max_out {
+        return Some((sw as u16, sh as u16, src.to_vec()));
+    }
+    let (dw, dh) = if sw >= sh {
+        (max_out, ((sh * max_out) / sw).max(1))
+    } else {
+        (((sw * max_out) / sh).max(1), max_out)
+    };
+    let mut out = Vec::with_capacity(dw * dh * 4);
+    for dy in 0..dh {
+        let sy = (dy * sh) / dh;
+        for dx in 0..dw {
+            let sx = (dx * sw) / dw;
+            let off = (sy * sw + sx) * 4;
+            out.extend_from_slice(&src[off..off + 4]);
+        }
+    }
+    Some((dw as u16, dh as u16, out))
+}
+
+fn decode_png_icon<R: Read>(reader: R) -> Option<(u16, u16, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(reader);
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut png_reader = decoder.read_info().ok()?;
+    let buf_size = png_reader.output_buffer_size();
+    if buf_size == 0 || buf_size > 16 * 1024 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u8; buf_size];
+    let out = png_reader.next_frame(&mut buf).ok()?;
+    let w = out.width as usize;
+    let h = out.height as usize;
+    if w == 0 || h == 0 || w > 2048 || h > 2048 {
+        return None;
+    }
+    let bytes = &buf[..out.buffer_size()];
+    let rgba = match out.color_type {
+        png::ColorType::Rgba => {
+            if bytes.len() != w * h * 4 {
+                return None;
+            }
+            bytes.to_vec()
+        }
+        png::ColorType::Rgb => {
+            if bytes.len() != w * h * 3 {
+                return None;
+            }
+            let mut dst = Vec::with_capacity(w * h * 4);
+            for px in bytes.chunks_exact(3) {
+                dst.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            dst
+        }
+        png::ColorType::GrayscaleAlpha => {
+            if bytes.len() != w * h * 2 {
+                return None;
+            }
+            let mut dst = Vec::with_capacity(w * h * 4);
+            for px in bytes.chunks_exact(2) {
+                dst.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+            dst
+        }
+        png::ColorType::Grayscale => {
+            if bytes.len() != w * h {
+                return None;
+            }
+            let mut dst = Vec::with_capacity(w * h * 4);
+            for &v in bytes {
+                dst.extend_from_slice(&[v, v, v, 255]);
+            }
+            dst
+        }
+        _ => return None,
+    };
+    downscale_rgba(w, h, &rgba, 64)
+}
+
+fn load_png_icon_file(path: &Path) -> Option<(u16, u16, Vec<u8>)> {
+    let file = std::fs::File::open(path).ok()?;
+    decode_png_icon(BufReader::new(file))
+}
+
+fn is_safe_icon_token(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains('/')
+        && !s.contains('\\')
+        && !s.contains('\0')
+        && !s.contains("..")
+}
+
+fn find_freedesktop_png_icon(name: &str) -> Option<(u16, u16, Vec<u8>)> {
+    if !is_safe_icon_token(name) {
+        return None;
+    }
+    const SIZES: &[&str] = &["64x64", "48x48", "32x32", "128x128", "256x256", "512x512"];
+    let mut bases = vec![PathBuf::from("/usr/share/icons/hicolor")];
+    if let Ok(home) = std::env::var("HOME") {
+        bases.push(PathBuf::from(home).join(".local/share/icons/hicolor"));
+    }
+    for base in &bases {
+        for size in SIZES {
+            let p = base.join(size).join("apps").join(format!("{name}.png"));
+            if p.is_file() {
+                if let Some(ic) = load_png_icon_file(&p) {
+                    return Some(ic);
+                }
+            }
+        }
+    }
+    let pixmap = PathBuf::from("/usr/share/pixmaps").join(format!("{name}.png"));
+    if pixmap.is_file() {
+        return load_png_icon_file(&pixmap);
+    }
+    None
+}
+
+fn parse_desktop_icon_entry(contents: &str) -> Option<String> {
+    let mut in_entry = false;
+    for raw in contents.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if in_entry {
+            if let Some(val) = line.strip_prefix("Icon=") {
+                let val = val.trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolve an application's freedesktop PNG icon from its `WM_CLASS` (checking hicolor/pixmaps
+/// and `.desktop` entries). Avoids WM-injected generic fallback `_NET_WM_ICON` bitmaps (such as
+/// Openbox's default 48x48 blue-and-white window icon when an app does not set `_NET_WM_ICON`).
+fn lookup_desktop_icon(wm_class: &str) -> Option<(u16, u16, Vec<u8>)> {
+    if !is_safe_icon_token(wm_class) {
+        return None;
+    }
+    let mut names = vec![wm_class.to_string()];
+    let lower = wm_class.to_ascii_lowercase();
+    if lower != wm_class {
+        names.push(lower);
+    }
+    for name in &names {
+        if let Some(ic) = find_freedesktop_png_icon(name) {
+            return Some(ic);
+        }
+    }
+    let mut app_dirs = vec![PathBuf::from("/usr/share/applications")];
+    if let Ok(home) = std::env::var("HOME") {
+        app_dirs.push(PathBuf::from(home).join(".local/share/applications"));
+    }
+    for dir in &app_dirs {
+        for name in &names {
+            let desktop = dir.join(format!("{name}.desktop"));
+            let Ok(contents) = std::fs::read_to_string(&desktop) else {
+                continue;
+            };
+            let Some(icon_val) = parse_desktop_icon_entry(&contents) else {
+                continue;
+            };
+            let p = Path::new(&icon_val);
+            if p.is_absolute() {
+                if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) && p.is_file() {
+                    if let Some(ic) = load_png_icon_file(p) {
+                        return Some(ic);
+                    }
+                }
+            } else if let Some(ic) = find_freedesktop_png_icon(&icon_val) {
+                return Some(ic);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{parse_net_wm_icon, percent_encode_file_uri};
+    use super::{
+        downscale_rgba, parse_desktop_icon_entry, parse_net_wm_icon, percent_encode_file_uri,
+    };
     use std::path::Path;
 
     #[test]
@@ -2194,5 +2433,23 @@ mod tests {
         // Truncated payload must return None without panicking.
         assert!(parse_net_wm_icon(&[48, 48, 0xFFFF_FFFF]).is_none());
         assert!(parse_net_wm_icon(&[u32::MAX, u32::MAX]).is_none());
+    }
+
+    #[test]
+    fn downscale_rgba_caps_at_64_and_preserves_aspect() {
+        let src = vec![0xAAu8; 128 * 64 * 4];
+        let (w, h, out) = downscale_rgba(128, 64, &src, 64).expect("scaled");
+        assert_eq!((w, h), (64, 32));
+        assert_eq!(out.len(), 64 * 32 * 4);
+        assert!(downscale_rgba(0, 64, &[], 64).is_none());
+    }
+
+    #[test]
+    fn parse_desktop_icon_entry_reads_desktop_entry_section_only() {
+        let sample = "[Desktop Action New]\nIcon=wrong\n\n[Desktop Entry]\nName=wechat\nIcon=/usr/share/icons/hicolor/512x512/apps/wechat.png\n";
+        assert_eq!(
+            parse_desktop_icon_entry(sample).as_deref(),
+            Some("/usr/share/icons/hicolor/512x512/apps/wechat.png")
+        );
     }
 }
