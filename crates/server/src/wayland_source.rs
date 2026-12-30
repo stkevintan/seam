@@ -2291,7 +2291,7 @@ xkb_compatibility "(unnamed)" {
     interpret Super_L+AnyOf(all)   { action= SetMods(modifiers=Mod4); };
     interpret Super_R+AnyOf(all)   { action= SetMods(modifiers=Mod4); };
     interpret Caps_Lock+AnyOf(all) { action= LockMods(modifiers=Lock); };
-    interpret Num_Lock+AnyOf(all)  { action= LockMods(modifiers=NumLock); };
+    interpret Num_Lock+AnyOf(all)  { virtualModifier= NumLock; action= LockMods(modifiers=NumLock); };
     interpret Any+AnyOf(all)       { action= SetMods(modifiers=modMapMods); };
     indicator "Caps Lock" {
         !allowExplicit;
