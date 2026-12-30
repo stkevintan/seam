@@ -138,7 +138,11 @@ pub fn run_session(
         hub: url_hub.clone(),
         session_id: url_session_id,
     };
-    let env_overrides = session_env_overrides(&config.mode, url_hub.socket_path());
+    let env_overrides = session_env_overrides(
+        &config.mode,
+        url_hub.socket_path(),
+        wayland.as_ref().and_then(|h| h.socket_name()),
+    );
     let mut cached_apps: Vec<DesktopApp> = if matches!(config.mode, CaptureMode::Demo) {
         Vec::new()
     } else {

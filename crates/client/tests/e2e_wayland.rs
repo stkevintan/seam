@@ -1,0 +1,990 @@
+#![cfg(target_os = "linux")]
+
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, Once};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use seam_client::webrtc::{ClientConnection, ClientEvent};
+use seam_proto::{AtlasSlot, C2S, S2C};
+use seam_server::url_router::{cli_open_url, UrlRoutingConfig};
+use seam_server::{spawn_server, CaptureMode, ServerConfig};
+
+use wayland_client::protocol::{
+    wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
+};
+use wayland_client::{delegate_noop, Connection, Dispatch, QueueHandle};
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+static CRYPTO_INIT: Once = Once::new();
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn init_crypto() {
+    CRYPTO_INIT.call_once(|| {
+        str0m::crypto::from_feature_flags().install_process_default();
+    });
+}
+
+fn make_temp_dir(prefix: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "seam-{prefix}-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod temp dir");
+    dir
+}
+
+struct TempDirGuard(PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Option<Child>);
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self.0.as_mut() {
+            Some(c) => c.try_wait(),
+            None => Ok(None),
+        }
+    }
+}
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn wait_for_file_contains(path: &Path, needle: &str, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(content) = fs::read_to_string(path) {
+            if content.contains(needle) {
+                return true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+/// Synthetic native Wayland client (`xdg_toplevel` + `wl_shm` Xrgb8888 solid buffer).
+struct WlTestState {
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    wm_base: Option<xdg_wm_base::XdgWmBase>,
+    configured: bool,
+    saw_maximized: Arc<AtomicBool>,
+    saw_close: Arc<AtomicBool>,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for WlTestState {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor = Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
+                        name,
+                        version.min(4),
+                        qh,
+                        (),
+                    ));
+                }
+                "wl_shm" => {
+                    state.shm = Some(registry.bind::<wl_shm::WlShm, _, _>(
+                        name,
+                        version.min(1),
+                        qh,
+                        (),
+                    ));
+                }
+                "xdg_wm_base" => {
+                    state.wm_base = Some(registry.bind::<xdg_wm_base::XdgWmBase, _, _>(
+                        name,
+                        version.min(3),
+                        qh,
+                        (),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for WlTestState {
+    fn event(
+        _: &mut Self,
+        wm_base: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, ()> for WlTestState {
+    fn event(
+        state: &mut Self,
+        xdg_surface: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            xdg_surface.ack_configure(serial);
+            state.configured = true;
+        }
+    }
+}
+
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for WlTestState {
+    fn event(
+        state: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_toplevel::Event::Configure { states, .. } => {
+                let max_val = xdg_toplevel::State::Maximized as u32;
+                if states
+                    .chunks_exact(4)
+                    .any(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]) == max_val)
+                {
+                    state.saw_maximized.store(true, Ordering::SeqCst);
+                }
+            }
+            xdg_toplevel::Event::Close => {
+                state.saw_close.store(true, Ordering::SeqCst);
+            }
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(WlTestState: ignore wl_compositor::WlCompositor);
+delegate_noop!(WlTestState: ignore wl_surface::WlSurface);
+delegate_noop!(WlTestState: ignore wl_shm::WlShm);
+delegate_noop!(WlTestState: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(WlTestState: ignore wl_buffer::WlBuffer);
+
+fn create_solid_shm_buffer(
+    shm: &wl_shm::WlShm,
+    qh: &QueueHandle<WlTestState>,
+    tmp_dir: &Path,
+    seq: u32,
+    w: i32,
+    h: i32,
+    rgb: (u8, u8, u8),
+) -> (wl_shm_pool::WlShmPool, wl_buffer::WlBuffer) {
+    let stride = w * 4;
+    let byte_len = (stride * h) as usize;
+    let path = tmp_dir.join(format!("shm-{seq}.bin"));
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .expect("create shm backing file");
+    let _ = fs::remove_file(&path);
+
+    let pixel = [rgb.2, rgb.1, rgb.0, 0xff]; // Xrgb8888 little-endian: B, G, R, X
+    let mut data = Vec::with_capacity(byte_len);
+    for _ in 0..(w * h) {
+        data.extend_from_slice(&pixel);
+    }
+    file.write_all(&data).expect("write shm pixels");
+    file.flush().expect("flush shm file");
+
+    let pool = shm.create_pool(file.as_fd(), byte_len as i32, qh, ());
+    let buffer = pool.create_buffer(0, w, h, stride, wl_shm::Format::Xrgb8888, qh, ());
+    (pool, buffer)
+}
+
+/// 1. Session Manager, `.desktop` App Launcher, URL Routing & Reconnect Race E2E (Wayland server).
+#[test]
+fn e2e_session_manager_launcher_url_routing_and_reconnect() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    init_crypto();
+
+    let tmp = TempDirGuard(make_temp_dir("e2e-session"));
+    let apps_dir = tmp.0.join("applications");
+    fs::create_dir_all(&apps_dir).unwrap();
+
+    let launch_marker = tmp.0.join("launched.txt");
+    let browser_log = tmp.0.join("remote-browser.log");
+    let fake_browser = tmp.0.join("fake-browser.sh");
+    fs::write(
+        &fake_browser,
+        format!(
+            "#!/bin/sh\necho \"$1\" >> \"{}\"\n",
+            browser_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_browser, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let desktop_file = apps_dir.join("seam-e2e-app.desktop");
+    fs::write(
+        &desktop_file,
+        format!(
+            "[Desktop Entry]\nType=Application\nName=Seam E2E Test App\nGenericName=E2E Launcher\nCategories=Utility;\nExec=/bin/sh -c 'echo \"launched WAYLAND_DISPLAY=$WAYLAND_DISPLAY\" > \"{}\"'\n",
+            launch_marker.display()
+        ),
+    )
+    .unwrap();
+
+    let prev_xdg_data_dirs = std::env::var_os("XDG_DATA_DIRS");
+    // SAFETY: serialized by TEST_LOCK before spawning server threads.
+    unsafe {
+        std::env::set_var("XDG_DATA_DIRS", &tmp.0);
+    }
+
+    let url_sock = tmp.0.join("open-url.sock");
+    let server = spawn_server(ServerConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        mode: CaptureMode::Wayland {
+            socket: None,
+            xwayland: false,
+        },
+        atlas_w: 640,
+        atlas_h: 480,
+        fps: 15,
+        url_routing: UrlRoutingConfig {
+            remote_domains: vec!["*.corp.local".into()],
+            remote_browser: Some(fake_browser.to_string_lossy().into_owned()),
+            socket_path: Some(url_sock.clone()),
+        },
+        ..ServerConfig::default()
+    })
+    .expect("spawn_server wayland");
+
+    let conn1 = ClientConnection::connect(server.addr, "127.0.0.1".parse().unwrap(), None)
+        .expect("connect client 1");
+
+    // Wait for ClientEvent::Connected and S2C::AppList containing our test .desktop entry.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut connected1 = false;
+    let mut saw_app = false;
+    while Instant::now() < deadline && !(connected1 && saw_app) {
+        match conn1.events.recv_timeout(Duration::from_millis(100)) {
+            Ok(ClientEvent::Connected) => connected1 = true,
+            Ok(ClientEvent::Control(S2C::AppList { apps })) => {
+                if apps.iter().any(|a| a.id == "seam-e2e-app.desktop") {
+                    saw_app = true;
+                }
+            }
+            Ok(ClientEvent::Disconnected) => panic!("client 1 unexpectedly disconnected"),
+            _ => {}
+        }
+    }
+    assert!(connected1, "client 1 did not emit ClientEvent::Connected");
+    assert!(saw_app, "S2C::AppList did not advertise seam-e2e-app.desktop");
+
+    // Launch remote .desktop app via C2S::LaunchApp and confirm it executed with the auto-allocated WAYLAND_DISPLAY.
+    let expected_wayland = server
+        .wayland_socket
+        .clone()
+        .expect("server should expose auto-allocated wayland_socket");
+    conn1.send(C2S::LaunchApp {
+        id: "seam-e2e-app.desktop".into(),
+    });
+    assert!(
+        wait_for_file_contains(
+            &launch_marker,
+            &format!("launched WAYLAND_DISPLAY={expected_wayland}"),
+            Duration::from_secs(5),
+        ),
+        "C2S::LaunchApp did not execute seam-e2e-app.desktop with WAYLAND_DISPLAY={expected_wayland}"
+    );
+
+    // 1) Public URL -> forwarded to Client 1 via S2C::OpenUrl.
+    cli_open_url(
+        "https://github.com/stkevintan/seam",
+        Some(&url_sock),
+        Some(fake_browser.to_str().unwrap()),
+    )
+    .expect("cli_open_url public");
+
+    let mut got_public_url = false;
+    let url_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < url_deadline {
+        if let Ok(ClientEvent::Control(S2C::OpenUrl { url })) =
+            conn1.events.recv_timeout(Duration::from_millis(100))
+        {
+            if url == "https://github.com/stkevintan/seam" {
+                got_public_url = true;
+                break;
+            }
+        }
+    }
+    assert!(got_public_url, "Client 1 did not receive forwarded S2C::OpenUrl");
+
+    // 2) Loopback & remote-domain URLs -> kept remote (sent to fake_browser).
+    cli_open_url(
+        "http://127.0.0.1:8080/callback",
+        Some(&url_sock),
+        Some(fake_browser.to_str().unwrap()),
+    )
+    .expect("cli_open_url loopback");
+    cli_open_url(
+        "https://git.corp.local/pr/26",
+        Some(&url_sock),
+        Some(fake_browser.to_str().unwrap()),
+    )
+    .expect("cli_open_url remote domain");
+
+    assert!(
+        wait_for_file_contains(
+            &browser_log,
+            "http://127.0.0.1:8080/callback",
+            Duration::from_secs(5)
+        ),
+        "loopback URL was not routed to remote browser"
+    );
+    assert!(
+        wait_for_file_contains(
+            &browser_log,
+            "https://git.corp.local/pr/26",
+            Duration::from_secs(5)
+        ),
+        "remote_domains URL was not routed to remote browser"
+    );
+
+    // 3) Client toggles SetUrlForwarding(false) -> public URL falls back to remote browser.
+    conn1.send(C2S::SetUrlForwarding { enabled: false });
+    std::thread::sleep(Duration::from_millis(250));
+    cli_open_url(
+        "https://example.org/disabled-toggle",
+        Some(&url_sock),
+        Some(fake_browser.to_str().unwrap()),
+    )
+    .expect("cli_open_url after disable");
+    assert!(
+        wait_for_file_contains(
+            &browser_log,
+            "https://example.org/disabled-toggle",
+            Duration::from_secs(5)
+        ),
+        "public URL was not routed remotely when SetUrlForwarding(false)"
+    );
+
+    // 4) Reconnect race: Client 2 connects BEFORE Client 1 disconnects.
+    //    Client 1's teardown must not clear Client 2's registration, and Client 2's
+    //    client_enabled must reset to true.
+    let conn2 = ClientConnection::connect(server.addr, "127.0.0.1".parse().unwrap(), None)
+        .expect("connect client 2");
+    let c2_deadline = Instant::now() + Duration::from_secs(10);
+    let mut connected2 = false;
+    while Instant::now() < c2_deadline {
+        if let Ok(ClientEvent::Connected) = conn2.events.recv_timeout(Duration::from_millis(100)) {
+            connected2 = true;
+            break;
+        }
+    }
+    assert!(connected2, "client 2 did not connect");
+
+    conn1.shutdown();
+    std::thread::sleep(Duration::from_millis(300));
+
+    cli_open_url(
+        "https://example.org/after-reconnect",
+        Some(&url_sock),
+        Some(fake_browser.to_str().unwrap()),
+    )
+    .expect("cli_open_url after reconnect");
+
+    let mut got_reconnect_url = false;
+    let r_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < r_deadline {
+        if let Ok(ClientEvent::Control(S2C::OpenUrl { url })) =
+            conn2.events.recv_timeout(Duration::from_millis(100))
+        {
+            if url == "https://example.org/after-reconnect" {
+                got_reconnect_url = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        got_reconnect_url,
+        "Client 2 did not receive S2C::OpenUrl after Client 1 disconnected"
+    );
+
+    conn2.shutdown();
+    server.stop();
+
+    unsafe {
+        match prev_xdg_data_dirs {
+            Some(v) => std::env::set_var("XDG_DATA_DIRS", v),
+            None => std::env::remove_var("XDG_DATA_DIRS"),
+        }
+    }
+}
+
+/// 2. Native Wayland E2E: `xdg_toplevel` + `wl_shm` pixels -> H.264 decoded RGB ->
+///    `WindowStateSync` (Maximized) -> `WindowSetVisible` pause/resume -> `WindowClose`.
+#[test]
+fn e2e_wayland_native_window_pixels_state_visibility_and_close() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    init_crypto();
+
+    let tmp = TempDirGuard(make_temp_dir("e2e-wl"));
+    let server = spawn_server(ServerConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        mode: CaptureMode::Wayland {
+            socket: None,
+            xwayland: false,
+        },
+        atlas_w: 1024,
+        atlas_h: 768,
+        fps: 20,
+        ..ServerConfig::default()
+    })
+    .expect("spawn_server wayland");
+
+    let socket_name = server
+        .wayland_socket
+        .clone()
+        .expect("server should expose wayland_socket");
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR set by server");
+    let socket_path = PathBuf::from(&runtime_dir).join(&socket_name);
+
+    let saw_maximized = Arc::new(AtomicBool::new(false));
+    let saw_close = Arc::new(AtomicBool::new(false));
+    let wl_stop = Arc::new(AtomicBool::new(false));
+    let (color_tx, color_rx) = mpsc::channel::<(u8, u8, u8)>();
+
+    let wl_tmp = tmp.0.clone();
+    let saw_max_c = saw_maximized.clone();
+    let saw_close_c = saw_close.clone();
+    let wl_stop_c = wl_stop.clone();
+
+    let wl_thread = std::thread::Builder::new()
+        .name("e2e-wl-client".into())
+        .spawn(move || {
+            let stream = UnixStream::connect(&socket_path).expect("connect wayland socket");
+            let conn = Connection::from_socket(stream).expect("wayland Connection::from_socket");
+            let display = conn.display();
+            let mut event_queue = conn.new_event_queue();
+            let qh = event_queue.handle();
+            let _registry = display.get_registry(&qh, ());
+
+            let mut state = WlTestState {
+                compositor: None,
+                shm: None,
+                wm_base: None,
+                configured: false,
+                saw_maximized: saw_max_c,
+                saw_close: saw_close_c,
+            };
+
+            event_queue.roundtrip(&mut state).expect("registry roundtrip");
+            let compositor = state.compositor.clone().expect("wl_compositor global");
+            let shm = state.shm.clone().expect("wl_shm global");
+            let wm_base = state.wm_base.clone().expect("xdg_wm_base global");
+
+            let surface = compositor.create_surface(&qh, ());
+            let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+            let toplevel = xdg_surface.get_toplevel(&qh, ());
+            toplevel.set_title("Seam Wayland E2E".into());
+            toplevel.set_app_id("seam.e2e.wl".into());
+            surface.commit();
+
+            let cfg_deadline = Instant::now() + Duration::from_secs(5);
+            while !state.configured && Instant::now() < cfg_deadline {
+                event_queue.roundtrip(&mut state).expect("configure roundtrip");
+            }
+            assert!(state.configured, "xdg_surface never received configure");
+
+            // Attach initial bright-red solid buffer (320x240).
+            let mut seq = 0u32;
+            let mut _held_pool_buf = create_solid_shm_buffer(
+                &shm,
+                &qh,
+                &wl_tmp,
+                seq,
+                320,
+                240,
+                (235, 30, 30),
+            );
+            surface.attach(Some(&_held_pool_buf.1), 0, 0);
+            surface.damage_buffer(0, 0, 320, 240);
+            surface.commit();
+            let _ = conn.flush();
+
+            while !wl_stop_c.load(Ordering::SeqCst) && !state.saw_close.load(Ordering::SeqCst) {
+                if let Ok(rgb) = color_rx.try_recv() {
+                    seq += 1;
+                    _held_pool_buf = create_solid_shm_buffer(&shm, &qh, &wl_tmp, seq, 320, 240, rgb);
+                    surface.attach(Some(&_held_pool_buf.1), 0, 0);
+                    surface.damage_buffer(0, 0, 320, 240);
+                    surface.commit();
+                    let _ = conn.flush();
+                }
+
+                let _ = event_queue.dispatch_pending(&mut state);
+                let _ = conn.flush();
+                if let Some(guard) = conn.prepare_read() {
+                    let mut pfd = libc::pollfd {
+                        fd: guard.connection_fd().as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let rc = unsafe { libc::poll(&mut pfd, 1, 25) };
+                    if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                        let _ = guard.read();
+                    }
+                }
+                let _ = event_queue.dispatch_pending(&mut state);
+            }
+
+            toplevel.destroy();
+            xdg_surface.destroy();
+            surface.destroy();
+            let _ = conn.flush();
+        })
+        .expect("spawn wl client thread");
+
+    let client = ClientConnection::connect(server.addr, "127.0.0.1".parse().unwrap(), None)
+        .expect("client connect");
+
+    let mut layouts: HashMap<u32, Vec<AtlasSlot>> = HashMap::new();
+    let mut target_win_id: Option<u32> = None;
+    let mut verified_red = false;
+
+    // Phase 1: Wait for WindowCreate + decoded bright-red H.264 pixels.
+    let p1_deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < p1_deadline && !(target_win_id.is_some() && verified_red) {
+        match client.events.recv_timeout(Duration::from_millis(150)) {
+            Ok(ClientEvent::Control(S2C::WindowCreate(meta))) => {
+                if meta.title == "Seam Wayland E2E" && meta.app_id == "seam.e2e.wl" {
+                    target_win_id = Some(meta.win_id);
+                }
+            }
+            Ok(ClientEvent::Control(S2C::AtlasLayout { epoch, slots, .. })) => {
+                layouts.insert(epoch, slots);
+            }
+            Ok(ClientEvent::VideoFrame { epoch: Some(ep), frame }) => {
+                if let (Some(wid), Some(slots)) = (target_win_id, layouts.get(&ep)) {
+                    if let Some(slot) = slots.iter().find(|s| s.win_id == wid) {
+                        let (r, g, b) = frame.sample_rect_avg_rgb(slot);
+                        if r > g + 80 && r > b + 80 {
+                            verified_red = true;
+                        }
+                    }
+                }
+            }
+            Ok(ClientEvent::Disconnected) => panic!("client disconnected in phase 1"),
+            _ => {}
+        }
+    }
+    let win_id = target_win_id.expect("did not receive WindowCreate for Seam Wayland E2E");
+    assert!(verified_red, "decoded H.264 pixels for Wayland window were not red");
+
+    // Phase 2: Bidirectional WindowStateSync -> Wayland client receives xdg_toplevel Maximized.
+    client.send(C2S::WindowStateSync {
+        win_id,
+        maximized: true,
+        fullscreen: false,
+    });
+    let max_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < max_deadline && !saw_maximized.load(Ordering::SeqCst) {
+        let _ = client.events.recv_timeout(Duration::from_millis(50));
+    }
+    assert!(
+        saw_maximized.load(Ordering::SeqCst),
+        "Wayland client did not receive xdg_toplevel Maximized state after WindowStateSync"
+    );
+
+    // Phase 3: WindowSetVisible(false) pauses capture; swap buffer to blue -> frames stay red.
+    client.send(C2S::WindowSetVisible {
+        win_id,
+        visible: false,
+    });
+    std::thread::sleep(Duration::from_millis(250));
+    color_tx.send((30, 40, 235)).expect("send blue color");
+
+    let pause_deadline = Instant::now() + Duration::from_millis(900);
+    while Instant::now() < pause_deadline {
+        match client.events.recv_timeout(Duration::from_millis(100)) {
+            Ok(ClientEvent::Control(S2C::AtlasLayout { epoch, slots, .. })) => {
+                layouts.insert(epoch, slots);
+            }
+            Ok(ClientEvent::VideoFrame { epoch: Some(ep), frame }) => {
+                if let Some(slots) = layouts.get(&ep) {
+                    if let Some(slot) = slots.iter().find(|s| s.win_id == win_id) {
+                        let (r, _g, b) = frame.sample_rect_avg_rgb(slot);
+                        assert!(
+                            b <= r + 40,
+                            "hidden window leaked updated blue pixels while paused: r={r} b={b}"
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Phase 4: WindowSetVisible(true) resumes capture -> decoded pixels flip to bright blue.
+    client.send(C2S::WindowSetVisible {
+        win_id,
+        visible: true,
+    });
+    let mut verified_blue = false;
+    let blue_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < blue_deadline && !verified_blue {
+        match client.events.recv_timeout(Duration::from_millis(150)) {
+            Ok(ClientEvent::Control(S2C::AtlasLayout { epoch, slots, .. })) => {
+                layouts.insert(epoch, slots);
+            }
+            Ok(ClientEvent::VideoFrame { epoch: Some(ep), frame }) => {
+                if let Some(slots) = layouts.get(&ep) {
+                    if let Some(slot) = slots.iter().find(|s| s.win_id == win_id) {
+                        let (r, g, b) = frame.sample_rect_avg_rgb(slot);
+                        if b > r + 80 && b > g + 80 {
+                            verified_blue = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        verified_blue,
+        "unhidden Wayland window did not resume streaming updated blue pixels"
+    );
+
+    // Phase 5: WindowClose -> Wayland client receives xdg_toplevel::Close & WindowDestroy arrives.
+    client.send(C2S::WindowClose { win_id });
+    let mut got_destroy = false;
+    let close_deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < close_deadline && !(got_destroy && saw_close.load(Ordering::SeqCst)) {
+        if let Ok(ClientEvent::Control(S2C::WindowDestroy { win_id: wid })) =
+            client.events.recv_timeout(Duration::from_millis(100))
+        {
+            if wid == win_id {
+                got_destroy = true;
+            }
+        }
+    }
+    assert!(
+        saw_close.load(Ordering::SeqCst),
+        "Wayland client did not receive xdg_toplevel::Close"
+    );
+    assert!(got_destroy, "client did not receive S2C::WindowDestroy");
+
+    wl_stop.store(true, Ordering::SeqCst);
+    let _ = wl_thread.join();
+    client.shutdown();
+    server.stop();
+}
+
+/// 3. XWayland E2E: real `Xwayland -rootless` + two separate X11 client processes ->
+///    pixel verification -> `C2S::WindowForceClose` kills ONLY the target child PID
+///    while keeping `Xwayland` and the other X11 client alive.
+#[test]
+fn e2e_xwayland_window_pixels_and_force_close_preserves_xwayland() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    init_crypto();
+
+    let server = spawn_server(ServerConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        mode: CaptureMode::Wayland {
+            socket: None,
+            xwayland: true,
+        },
+        atlas_w: 1024,
+        atlas_h: 768,
+        fps: 20,
+        ..ServerConfig::default()
+    })
+    .expect("spawn_server wayland+xwayland");
+
+    let xwl_deadline = Instant::now() + Duration::from_secs(15);
+    let display = loop {
+        if let Some(d) = server.xwayland_display() {
+            break d;
+        }
+        assert!(
+            Instant::now() < xwl_deadline,
+            "Xwayland did not report a DISPLAY within 15s (is `xwayland` installed?)"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    let exe = std::env::current_exe().expect("current_exe");
+    let spawn_x11_child = |title: &str, color_hex: &str| -> ChildGuard {
+        let child = Command::new(&exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "xwayland_child_window_helper",
+                "--nocapture",
+            ])
+            .env("DISPLAY", &display)
+            .env("SEAM_E2E_TITLE", title)
+            .env("SEAM_E2E_COLOR", color_hex)
+            .spawn()
+            .expect("spawn xwayland child helper");
+        ChildGuard::new(child)
+    };
+
+    let mut child_keep = spawn_x11_child("XWL-Keep", "20E020");
+    let mut child_kill = spawn_x11_child("XWL-Kill", "E02020");
+
+    let client = ClientConnection::connect(server.addr, "127.0.0.1".parse().unwrap(), None)
+        .expect("client connect");
+
+    let mut layouts: HashMap<u32, Vec<AtlasSlot>> = HashMap::new();
+    let mut keep_win_id: Option<u32> = None;
+    let mut kill_win_id: Option<u32> = None;
+    let mut verified_keep_green = false;
+    let mut verified_kill_red = false;
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && !(verified_keep_green && verified_kill_red) {
+        match client.events.recv_timeout(Duration::from_millis(150)) {
+            Ok(ClientEvent::Control(S2C::WindowCreate(meta))) => {
+                if meta.title == "XWL-Keep" {
+                    keep_win_id = Some(meta.win_id);
+                } else if meta.title == "XWL-Kill" {
+                    kill_win_id = Some(meta.win_id);
+                }
+            }
+            Ok(ClientEvent::Control(S2C::WindowUpdate(patch))) => {
+                if patch.title.as_deref() == Some("XWL-Keep") {
+                    keep_win_id = Some(patch.win_id);
+                } else if patch.title.as_deref() == Some("XWL-Kill") {
+                    kill_win_id = Some(patch.win_id);
+                }
+            }
+            Ok(ClientEvent::Control(S2C::AtlasLayout { epoch, slots, .. })) => {
+                layouts.insert(epoch, slots);
+            }
+            Ok(ClientEvent::VideoFrame { epoch: Some(ep), frame }) => {
+                if let Some(slots) = layouts.get(&ep) {
+                    if let Some(wid) = keep_win_id {
+                        if let Some(s) = slots.iter().find(|s| s.win_id == wid) {
+                            let (r, g, b) = frame.sample_rect_avg_rgb(s);
+                            if g > r + 60 && g > b + 60 {
+                                verified_keep_green = true;
+                            }
+                        }
+                    }
+                    if let Some(wid) = kill_win_id {
+                        if let Some(s) = slots.iter().find(|s| s.win_id == wid) {
+                            let (r, g, b) = frame.sample_rect_avg_rgb(s);
+                            if r > g + 60 && r > b + 60 {
+                                verified_kill_red = true;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(ClientEvent::Disconnected) => panic!("client disconnected"),
+            _ => {}
+        }
+    }
+
+    let keep_id = keep_win_id.expect("XWL-Keep window was not mapped via XWayland");
+    let kill_id = kill_win_id.expect("XWL-Kill window was not mapped via XWayland");
+    assert!(verified_keep_green, "XWL-Keep decoded pixels were not green");
+    assert!(verified_kill_red, "XWL-Kill decoded pixels were not red");
+
+    // Force-close XWL-Kill: must kill ONLY child_kill, NOT Xwayland and NOT child_keep.
+    client.send(C2S::WindowForceClose { win_id: kill_id });
+
+    let mut kill_destroyed = false;
+    let mut keep_destroyed = false;
+    let mut kill_child_exited = false;
+    let fc_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < fc_deadline && !(kill_destroyed && kill_child_exited) {
+        if let Ok(Some(_)) = child_kill.try_wait() {
+            kill_child_exited = true;
+        }
+        if let Ok(ClientEvent::Control(S2C::WindowDestroy { win_id })) =
+            client.events.recv_timeout(Duration::from_millis(100))
+        {
+            if win_id == kill_id {
+                kill_destroyed = true;
+            } else if win_id == keep_id {
+                keep_destroyed = true;
+            }
+        }
+    }
+
+    assert!(kill_child_exited, "child_kill process was not terminated by WindowForceClose");
+    assert!(kill_destroyed, "S2C::WindowDestroy not received for XWL-Kill");
+    assert!(
+        !keep_destroyed,
+        "XWL-Keep was unexpectedly destroyed (Xwayland may have been killed!)"
+    );
+    assert!(
+        child_keep.try_wait().expect("try_wait child_keep").is_none(),
+        "child_keep process unexpectedly exited after WindowForceClose on sibling"
+    );
+    assert!(
+        server.xwayland_display().is_some(),
+        "Xwayland disconnected after WindowForceClose on a single X11 app"
+    );
+
+    drop(child_kill);
+    drop(child_keep);
+    client.shutdown();
+    server.stop();
+}
+
+/// Ignored helper spawned as a child process by `e2e_xwayland_window_pixels_and_force_close_preserves_xwayland`.
+#[test]
+#[ignore]
+fn xwayland_child_window_helper() {
+    use x11rb::connection::Connection as X11Connection;
+    use x11rb::protocol::xproto::{
+        AtomEnum, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, PropMode, Rectangle,
+        WindowClass,
+    };
+    use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
+
+    let display = std::env::var("DISPLAY").expect("DISPLAY must be set for child helper");
+    let title = std::env::var("SEAM_E2E_TITLE").unwrap_or_else(|_| "XWL-Helper".into());
+    let color_hex = std::env::var("SEAM_E2E_COLOR").unwrap_or_else(|_| "20E020".into());
+    let pixel = u32::from_str_radix(&color_hex, 16).unwrap_or(0x0020_E020);
+
+    let (conn, screen_num) =
+        x11rb::connect(Some(&display)).expect("x11rb connect to Xwayland DISPLAY");
+    let screen = &conn.setup().roots[screen_num];
+
+    let win = conn.generate_id().expect("gen window id");
+    let gc = conn.generate_id().expect("gen gc id");
+    let w = 240u16;
+    let h = 180u16;
+
+    conn.create_window(
+        x11rb::COPY_DEPTH_FROM_PARENT,
+        win,
+        screen.root,
+        0,
+        0,
+        w,
+        h,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new()
+            .background_pixel(pixel)
+            .event_mask(EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY),
+    )
+    .expect("create_window");
+
+    conn.create_gc(gc, win, &CreateGCAux::new().foreground(pixel))
+        .expect("create_gc");
+
+    let utf8_string = conn
+        .intern_atom(false, b"UTF8_STRING")
+        .unwrap()
+        .reply()
+        .unwrap()
+        .atom;
+    let net_wm_name = conn
+        .intern_atom(false, b"_NET_WM_NAME")
+        .unwrap()
+        .reply()
+        .unwrap()
+        .atom;
+    let net_wm_pid = conn
+        .intern_atom(false, b"_NET_WM_PID")
+        .unwrap()
+        .reply()
+        .unwrap()
+        .atom;
+
+    let _ = conn.change_property8(
+        PropMode::REPLACE,
+        win,
+        AtomEnum::WM_NAME,
+        AtomEnum::STRING,
+        title.as_bytes(),
+    );
+    let _ = conn.change_property8(
+        PropMode::REPLACE,
+        win,
+        net_wm_name,
+        utf8_string,
+        title.as_bytes(),
+    );
+    let _ = conn.change_property32(
+        PropMode::REPLACE,
+        win,
+        net_wm_pid,
+        AtomEnum::CARDINAL,
+        &[std::process::id()],
+    );
+
+    conn.map_window(win).expect("map_window");
+    let rect = Rectangle {
+        x: 0,
+        y: 0,
+        width: w,
+        height: h,
+    };
+    let _ = conn.poly_fill_rectangle(win, gc, &[rect]);
+    conn.flush().expect("flush");
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        match conn.poll_for_event() {
+            Ok(Some(_)) => {
+                let _ = conn.poly_fill_rectangle(win, gc, &[rect]);
+                let _ = conn.flush();
+            }
+            Ok(None) => {
+                let _ = conn.poly_fill_rectangle(win, gc, &[rect]);
+                let _ = conn.flush();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => break,
+        }
+    }
+}

@@ -93,6 +93,8 @@ impl Default for ServerConfig {
 
 pub struct ServerHandle {
     pub addr: SocketAddr,
+    pub wayland_socket: Option<String>,
+    wayland_handle: Option<wayland_source::WaylandCompositorHandle>,
     stop: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
     wm_join: Option<std::thread::JoinHandle<()>>,
@@ -100,6 +102,12 @@ pub struct ServerHandle {
 }
 
 impl ServerHandle {
+    pub fn xwayland_display(&self) -> Option<String> {
+        self.wayland_handle
+            .as_ref()
+            .and_then(|h| h.xwayland_display())
+    }
+
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::SeqCst);
         // Poke the listener so accept() unblocks immediately.
@@ -116,7 +124,11 @@ impl ServerHandle {
     }
 }
 
-pub(crate) fn session_env_overrides(mode: &CaptureMode, socket_path: &std::path::Path) -> Vec<(String, String)> {
+pub(crate) fn session_env_overrides(
+    mode: &CaptureMode,
+    socket_path: &std::path::Path,
+    wayland_socket: Option<&str>,
+) -> Vec<(String, String)> {
     let mut env = vec![(
         "SEAM_OPEN_URL_SOCKET".to_string(),
         socket_path.to_string_lossy().to_string(),
@@ -125,10 +137,13 @@ pub(crate) fn session_env_overrides(mode: &CaptureMode, socket_path: &std::path:
         CaptureMode::X11 { display: Some(d) } => {
             env.push(("DISPLAY".to_string(), d.clone()));
         }
-        CaptureMode::Wayland {
-            socket: Some(s), ..
-        } => {
-            env.push(("WAYLAND_DISPLAY".to_string(), s.clone()));
+        CaptureMode::Wayland { socket, .. } => {
+            let resolved = wayland_socket
+                .filter(|s| !s.is_empty())
+                .or_else(|| socket.as_deref().filter(|s| !s.is_empty()));
+            if let Some(s) = resolved {
+                env.push(("WAYLAND_DISPLAY".to_string(), s.to_string()));
+            }
         }
         _ => {}
     }
@@ -154,14 +169,22 @@ pub fn spawn_server(config: ServerConfig) -> std::io::Result<ServerHandle> {
         }
         CaptureMode::Demo => None,
     };
+    let wayland_socket = wayland_handle
+        .as_ref()
+        .and_then(|h| h.socket_name().map(String::from));
     let url_hub = url_router::UrlForwardHub::new(config.url_routing.clone());
-    let env_overrides = session_env_overrides(&config.mode, url_hub.socket_path());
+    let env_overrides = session_env_overrides(
+        &config.mode,
+        url_hub.socket_path(),
+        wayland_socket.as_deref(),
+    );
     let url_join = if matches!(config.mode, CaptureMode::Demo) {
         None
     } else {
         url_router::spawn_url_forward_listener(url_hub.clone(), env_overrides, stop.clone())
     };
     let stop_clone = stop.clone();
+    let wayland_handle_out = wayland_handle.clone();
 
     let join = std::thread::Builder::new()
         .name("seam-signaling".into())
@@ -171,6 +194,8 @@ pub fn spawn_server(config: ServerConfig) -> std::io::Result<ServerHandle> {
 
     Ok(ServerHandle {
         addr,
+        wayland_socket,
+        wayland_handle: wayland_handle_out,
         stop,
         join: Some(join),
         wm_join,

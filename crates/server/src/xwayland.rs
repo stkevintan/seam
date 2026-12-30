@@ -36,7 +36,7 @@ mod imp {
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{mpsc, Arc};
+    use std::sync::{mpsc, Arc, Mutex};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
@@ -100,6 +100,7 @@ mod imp {
         pub wl_client_stream: Option<UnixStream>,
         pub event_rx: mpsc::Receiver<XWaylandEvent>,
         pub cmd_tx: mpsc::Sender<XWaylandCmd>,
+        pub display_name: Arc<Mutex<Option<String>>>,
         local_stop: Arc<AtomicBool>,
         wm_join: Option<JoinHandle<()>>,
     }
@@ -367,6 +368,7 @@ mod imp {
         disp_r: OwnedFd,
         wm_comp: OwnedFd,
         wayland_socket_name: String,
+        display_slot: Arc<Mutex<Option<String>>>,
         event_tx: mpsc::Sender<XWaylandEvent>,
         cmd_rx: mpsc::Receiver<XWaylandCmd>,
         stop: Arc<AtomicBool>,
@@ -494,6 +496,19 @@ mod imp {
             );
         }
         let _ = conn.flush();
+
+        struct DisplaySlotGuard(Arc<Mutex<Option<String>>>);
+        impl Drop for DisplaySlotGuard {
+            fn drop(&mut self) {
+                if let Ok(mut g) = self.0.lock() {
+                    *g = None;
+                }
+            }
+        }
+        if let Ok(mut g) = display_slot.lock() {
+            *g = Some(display_name.clone());
+        }
+        let _display_guard = DisplaySlotGuard(display_slot);
 
         let mut override_redirects: HashMap<u32, bool> = HashMap::new();
 
@@ -727,6 +742,8 @@ mod imp {
 
         let (event_tx, event_rx) = mpsc::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel();
+        let display_name = Arc::new(Mutex::new(None));
+        let display_slot = display_name.clone();
         let local_stop = Arc::new(AtomicBool::new(false));
         let local_stop_w = local_stop.clone();
 
@@ -738,6 +755,7 @@ mod imp {
                     disp_r,
                     wm_comp,
                     wayland_socket_name,
+                    display_slot,
                     event_tx,
                     cmd_rx,
                     stop,
@@ -749,6 +767,7 @@ mod imp {
             wl_client_stream: Some(UnixStream::from(wl_comp)),
             event_rx,
             cmd_tx,
+            display_name,
             local_stop,
             wm_join: Some(wm_join),
         })
