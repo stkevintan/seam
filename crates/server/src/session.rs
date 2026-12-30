@@ -13,13 +13,25 @@ use str0m::media::{MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Event, IceConnectionState, Input, Output, Rtc};
 
+use crate::apps::{launch_desktop_app, scan_desktop_apps, DesktopApp};
 use crate::audio::{spawn_pulse_pcmu_capture, spawn_pulse_pcmu_mic_sink};
 use crate::encoder::{create_encoder, EncodedFrame};
 use crate::scene::DemoScene;
 use crate::source::WindowSource;
+use crate::url_router::{open_url_in_remote_browser, UrlForwardHub};
 use crate::wayland_source::{WaylandCompositorHandle, WaylandWindowSource};
 use crate::x11_source::X11CompositeSource;
-use crate::{CaptureMode, ServerConfig};
+use crate::{session_env_overrides, CaptureMode, ServerConfig};
+
+struct SessionUrlGuard {
+    hub: Arc<UrlForwardHub>,
+}
+
+impl Drop for SessionUrlGuard {
+    fn drop(&mut self) {
+        self.hub.unregister_session();
+    }
+}
 
 struct EncodeJob {
     rgba: Vec<u8>,
@@ -118,7 +130,18 @@ pub fn run_session(
     socket: UdpSocket,
     config: ServerConfig,
     wayland: Option<WaylandCompositorHandle>,
+    url_hub: Arc<UrlForwardHub>,
 ) {
+    let url_rx = url_hub.register_session();
+    let _url_guard = SessionUrlGuard {
+        hub: url_hub.clone(),
+    };
+    let env_overrides = session_env_overrides(&config.mode, url_hub.socket_path());
+    let mut cached_apps: Vec<DesktopApp> = if matches!(config.mode, CaptureMode::Demo) {
+        Vec::new()
+    } else {
+        scan_desktop_apps()
+    };
     let encoder = match create_encoder(
         config.encoder,
         config.atlas_w as usize,
@@ -291,6 +314,13 @@ pub fn run_session(
             }
         }
 
+        // Drain any forwarded URLs from the local `--open-url` IPC socket.
+        if let Some(cid) = ctrl_ch {
+            while let Ok(url) = url_rx.try_recv() {
+                send_s2c(&mut rtc, cid, &S2C::OpenUrl { url });
+            }
+        }
+
         // Produce next video frame if media & ctrl channel are ready (dirty-only + async encode).
         if sent_initial && (pending_keyframe || now >= next_frame_at) {
             let (events, snap) = source.step_frame();
@@ -400,6 +430,18 @@ pub fn run_session(
                                     for m in source.initial_messages() {
                                         send_s2c(&mut rtc, cid, &m);
                                     }
+                                    if !cached_apps.is_empty() {
+                                        send_s2c(
+                                            &mut rtc,
+                                            cid,
+                                            &S2C::AppList {
+                                                apps: cached_apps
+                                                    .iter()
+                                                    .map(|a| a.entry.clone())
+                                                    .collect(),
+                                            },
+                                        );
+                                    }
                                     pending_keyframe = true;
                                     sent_initial = true;
                                 }
@@ -421,6 +463,64 @@ pub fn run_session(
                                     C2S::Ping { seq } => {
                                         if let Some(cid) = ctrl_ch {
                                             send_s2c(&mut rtc, cid, &S2C::Pong { seq });
+                                        }
+                                    }
+                                    C2S::RequestAppList => {
+                                        if !matches!(config.mode, CaptureMode::Demo) {
+                                            cached_apps = scan_desktop_apps();
+                                        }
+                                        if let Some(cid) = ctrl_ch {
+                                            send_s2c(
+                                                &mut rtc,
+                                                cid,
+                                                &S2C::AppList {
+                                                    apps: cached_apps
+                                                        .iter()
+                                                        .map(|a| a.entry.clone())
+                                                        .collect(),
+                                                },
+                                            );
+                                        }
+                                    }
+                                    C2S::LaunchApp { id } => {
+                                        if let Some(app) =
+                                            cached_apps.iter().find(|a| a.entry.id == id)
+                                        {
+                                            let env_refs: Vec<(&str, String)> = env_overrides
+                                                .iter()
+                                                .map(|(k, v)| (k.as_str(), v.clone()))
+                                                .collect();
+                                            match launch_desktop_app(app, &env_refs) {
+                                                Ok(()) => tracing::info!(
+                                                    "launched remote desktop app '{}' ({})",
+                                                    app.entry.name,
+                                                    app.entry.id
+                                                ),
+                                                Err(e) => tracing::warn!("{e}"),
+                                            }
+                                        } else {
+                                            tracing::warn!(
+                                                "ignoring C2S::LaunchApp for unknown desktop id '{id}'"
+                                            );
+                                        }
+                                    }
+                                    C2S::SetUrlForwarding { enabled } => {
+                                        tracing::info!(
+                                            "client set local URL forwarding enabled={enabled}"
+                                        );
+                                        url_hub.set_client_enabled(enabled);
+                                    }
+                                    C2S::OpenUrlRemote { url } => {
+                                        let env_refs: Vec<(&str, String)> = env_overrides
+                                            .iter()
+                                            .map(|(k, v)| (k.as_str(), v.clone()))
+                                            .collect();
+                                        if let Err(e) = open_url_in_remote_browser(
+                                            &url,
+                                            url_hub.config().remote_browser.as_deref(),
+                                            &env_refs,
+                                        ) {
+                                            tracing::warn!("{e}");
                                         }
                                     }
                                     other => {

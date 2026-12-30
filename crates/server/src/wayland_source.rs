@@ -1905,6 +1905,29 @@ mod imp {
                         }
                     }
                 }
+                C2S::WindowForceClose { win_id } => {
+                    if let Some(surf) = self.surface_for_win(win_id) {
+                        if let Some(client) = surf.client() {
+                            if let Ok(creds) = client.get_credentials(dh) {
+                                if creds.pid > 1 {
+                                    tracing::info!(
+                                        "Wayland C2S::WindowForceClose win={win_id} -> SIGTERM pid={}",
+                                        creds.pid
+                                    );
+                                    unsafe {
+                                        libc::kill(creds.pid, libc::SIGTERM);
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(&xid) = self.win_to_xid.get(&win_id) {
+                        if let Some(ref tx) = self.xwl_cmd_tx {
+                            let _ = tx.send(XWaylandCmd::Close { xid });
+                        }
+                    }
+                }
                 C2S::WindowStateSync {
                     win_id,
                     maximized,
@@ -3889,6 +3912,8 @@ xkb_symbols "(unnamed)" {
         atlas: SlackShelfAtlas,
         rgba: Vec<u8>,
         tracked: HashMap<u32, (u64, u64)>, // win_id -> (frame_seq, meta_seq)
+        hidden_windows: HashSet<u32>,
+        force_blit: HashSet<u32>,
         initial_events: Vec<S2C>,
         dirty: bool,
     }
@@ -3904,6 +3929,8 @@ xkb_symbols "(unnamed)" {
                 atlas: SlackShelfAtlas::new(atlas_w, atlas_h, Duration::from_secs(5)),
                 rgba: vec![0u8; atlas_w as usize * atlas_h as usize * 4],
                 tracked: HashMap::new(),
+                hidden_windows: HashSet::new(),
+                force_blit: HashSet::new(),
                 initial_events: Vec::new(),
                 dirty: true,
             };
@@ -3954,15 +3981,23 @@ xkb_symbols "(unnamed)" {
             for snap in &snapshots {
                 let wid = snap.meta.win_id;
                 seen.insert(wid);
+                let is_hidden = self.hidden_windows.contains(&wid)
+                    || snap
+                        .meta
+                        .parent_id
+                        .is_some_and(|pid| self.hidden_windows.contains(&pid));
+                let forced = !is_hidden && self.force_blit.remove(&wid);
                 match self.tracked.get(&wid).copied() {
                     None => {
                         match self.atlas.upsert_window(wid, snap.meta.w, snap.meta.h, now) {
                             Ok(_epoch_bumped) => {
                                 self.tracked.insert(wid, (snap.frame_seq, snap.meta_seq));
                                 events.push(S2C::WindowCreate(snap.meta.clone()));
-                                updated_pixels.push(wid);
+                                if !is_hidden {
+                                    updated_pixels.push(wid);
+                                    self.dirty = true;
+                                }
                                 layout_changed = true;
-                                self.dirty = true;
                             }
                             Err(e) => {
                                 tracing::warn!("wayland atlas upsert win={wid} failed: {e}");
@@ -3970,14 +4005,16 @@ xkb_symbols "(unnamed)" {
                         }
                     }
                     Some((last_fseq, last_mseq)) => {
-                        if snap.frame_seq != last_fseq || snap.meta_seq != last_mseq {
+                        if forced || snap.frame_seq != last_fseq || snap.meta_seq != last_mseq {
                             match self.atlas.upsert_window(wid, snap.meta.w, snap.meta.h, now) {
                                 Ok(epoch_bumped) => {
                                     if epoch_bumped {
                                         layout_changed = true;
                                     }
-                                    updated_pixels.push(wid);
-                                    self.dirty = true;
+                                    if !is_hidden {
+                                        updated_pixels.push(wid);
+                                        self.dirty = true;
+                                    }
                                     if snap.meta_seq != last_mseq {
                                         events.push(S2C::WindowUpdate(WindowMetaPatch {
                                             win_id: wid,
@@ -4008,6 +4045,8 @@ xkb_symbols "(unnamed)" {
                 .collect();
             for wid in removed {
                 self.tracked.remove(&wid);
+                self.hidden_windows.remove(&wid);
+                self.force_blit.remove(&wid);
                 self.atlas.hide_window(wid, now);
                 events.push(S2C::WindowDestroy { win_id: wid });
                 layout_changed = true;
@@ -4064,6 +4103,18 @@ xkb_symbols "(unnamed)" {
         }
 
         fn handle_input(&mut self, msg: C2S) -> Vec<S2C> {
+            if let C2S::WindowSetVisible { win_id, visible } = msg {
+                if visible {
+                    if self.hidden_windows.remove(&win_id) {
+                        self.force_blit.insert(win_id);
+                        self.dirty = true;
+                    }
+                } else {
+                    self.hidden_windows.insert(win_id);
+                    self.force_blit.remove(&win_id);
+                }
+                return Vec::new();
+            }
             let _ = self.handle.input_tx.send(msg);
             Vec::new()
         }

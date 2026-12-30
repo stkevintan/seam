@@ -1,3 +1,4 @@
+pub mod apps;
 pub mod audio;
 pub mod dmabuf;
 pub mod encoder;
@@ -6,6 +7,7 @@ pub mod scene;
 pub mod session;
 pub mod signaling;
 pub mod source;
+pub mod url_router;
 pub mod wayland_source;
 pub mod x11_source;
 pub mod x11_wm;
@@ -17,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub use encoder::EncoderKind;
+pub use url_router::UrlRoutingConfig;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TlsServerConfig {
@@ -64,6 +67,8 @@ pub struct ServerConfig {
     /// Fixed DPI scale factor reported for X11 windows (default `1.0`; e.g. `1.5` when apps run
     /// under `QT_SCALE_FACTOR=1.5` / `GDK_SCALE=2`).
     pub x11_scale: f32,
+    /// Remote-to-local URL routing configuration (loopback & special domains stay remote).
+    pub url_routing: UrlRoutingConfig,
 }
 
 impl Default for ServerConfig {
@@ -81,6 +86,7 @@ impl Default for ServerConfig {
             fps: 30,
             bitrate_bps: 3_500_000,
             x11_scale: 1.0,
+            url_routing: UrlRoutingConfig::default(),
         }
     }
 }
@@ -90,6 +96,7 @@ pub struct ServerHandle {
     stop: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
     wm_join: Option<std::thread::JoinHandle<()>>,
+    url_join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ServerHandle {
@@ -103,7 +110,29 @@ impl ServerHandle {
         if let Some(j) = self.wm_join.take() {
             let _ = j.join();
         }
+        if let Some(j) = self.url_join.take() {
+            let _ = j.join();
+        }
     }
+}
+
+pub(crate) fn session_env_overrides(mode: &CaptureMode, socket_path: &std::path::Path) -> Vec<(String, String)> {
+    let mut env = vec![(
+        "SEAM_OPEN_URL_SOCKET".to_string(),
+        socket_path.to_string_lossy().to_string(),
+    )];
+    match mode {
+        CaptureMode::X11 { display: Some(d) } => {
+            env.push(("DISPLAY".to_string(), d.clone()));
+        }
+        CaptureMode::Wayland {
+            socket: Some(s), ..
+        } => {
+            env.push(("WAYLAND_DISPLAY".to_string(), s.clone()));
+        }
+        _ => {}
+    }
+    env
 }
 
 pub fn spawn_server(config: ServerConfig) -> std::io::Result<ServerHandle> {
@@ -125,12 +154,19 @@ pub fn spawn_server(config: ServerConfig) -> std::io::Result<ServerHandle> {
         }
         CaptureMode::Demo => None,
     };
+    let url_hub = url_router::UrlForwardHub::new(config.url_routing.clone());
+    let env_overrides = session_env_overrides(&config.mode, url_hub.socket_path());
+    let url_join = if matches!(config.mode, CaptureMode::Demo) {
+        None
+    } else {
+        url_router::spawn_url_forward_listener(url_hub.clone(), env_overrides, stop.clone())
+    };
     let stop_clone = stop.clone();
 
     let join = std::thread::Builder::new()
         .name("seam-signaling".into())
         .spawn(move || {
-            signaling::serve_loop(listener, config, tls_cfg, wayland_handle, stop_clone);
+            signaling::serve_loop(listener, config, tls_cfg, wayland_handle, url_hub, stop_clone);
         })?;
 
     Ok(ServerHandle {
@@ -138,5 +174,6 @@ pub fn spawn_server(config: ServerConfig) -> std::io::Result<ServerHandle> {
         stop,
         join: Some(join),
         wm_join,
+        url_join,
     })
 }

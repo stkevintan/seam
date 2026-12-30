@@ -19,6 +19,15 @@ fn main() {
             config.auth_token = Some(tok);
         }
     }
+    if let Ok(domains) = std::env::var("SEAM_REMOTE_URL_DOMAINS") {
+        for d in domains.split(',') {
+            let d = d.trim();
+            if !d.is_empty() {
+                config.url_routing.remote_domains.push(d.to_string());
+            }
+        }
+    }
+    let mut open_url_arg: Option<String> = None;
     let mut mode_str = String::from("demo");
     let mut display: Option<String> = None;
     let mut wayland_socket: Option<String> = None;
@@ -141,8 +150,49 @@ fn main() {
                     }
                 }
             }
+            "--remote-url-domain" => {
+                if let Some(v) = args.next() {
+                    for part in v.split(',') {
+                        let p = part.trim();
+                        if !p.is_empty() {
+                            config.url_routing.remote_domains.push(p.to_string());
+                        }
+                    }
+                }
+            }
+            "--remote-browser" => {
+                if let Some(v) = args.next() {
+                    if !v.is_empty() {
+                        config.url_routing.remote_browser = Some(v);
+                    }
+                }
+            }
+            "--open-url-socket" => {
+                if let Some(v) = args.next() {
+                    if !v.is_empty() {
+                        config.url_routing.socket_path = Some(PathBuf::from(v));
+                    }
+                }
+            }
+            "--open-url" => {
+                if let Some(v) = args.next() {
+                    open_url_arg = Some(v);
+                }
+            }
             _ => {}
         }
+    }
+
+    if let Some(url) = open_url_arg {
+        if let Err(e) = seam_server::url_router::cli_open_url(
+            &url,
+            config.url_routing.socket_path.as_deref(),
+            config.url_routing.remote_browser.as_deref(),
+        ) {
+            eprintln!("seam-server --open-url error: {e}");
+            std::process::exit(1);
+        }
+        return;
     }
 
     config.tls = match (tls_cert, tls_key, tls_self_signed) {
