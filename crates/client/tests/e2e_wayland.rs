@@ -291,7 +291,6 @@ fn e2e_session_manager_launcher_url_routing_and_reconnect() {
         atlas_h: 480,
         fps: 15,
         url_routing: UrlRoutingConfig {
-            enabled: true,
             remote_domains: vec!["*.corp.local".into()],
             remote_browser: Some(fake_browser.to_string_lossy().into_owned()),
             socket_path: Some(url_sock.clone()),
