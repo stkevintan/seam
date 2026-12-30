@@ -2587,6 +2587,9 @@ mod tests {
                 rel_x: 0,
                 rel_y: 0,
                 scale: 1.0,
+                decorated: true,
+                accept_focus: true,
+                input_region: None,
             },
         );
         metas.insert(
@@ -2602,6 +2605,9 @@ mod tests {
                 rel_x: 10,
                 rel_y: 10,
                 scale: 1.0,
+                decorated: false,
+                accept_focus: false,
+                input_region: None,
             },
         );
         metas.insert(
@@ -2617,6 +2623,9 @@ mod tests {
                 rel_x: 0,
                 rel_y: 0,
                 scale: 1.0,
+                decorated: true,
+                accept_focus: true,
+                input_region: None,
             },
         );
         metas.insert(
@@ -2632,6 +2641,9 @@ mod tests {
                 rel_x: 0,
                 rel_y: 0,
                 scale: 1.0,
+                decorated: true,
+                accept_focus: true,
+                input_region: None,
             },
         );
 
