@@ -13,7 +13,7 @@ use std::sync::{mpsc, Arc, Mutex, Once};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use seam_client::webrtc::{ClientConnection, ClientEvent};
-use seam_proto::{AtlasSlot, C2S, S2C};
+use seam_proto::{AtlasSlot, WindowStateAction, C2S, S2C};
 use seam_server::url_router::{cli_open_url, UrlRoutingConfig};
 use seam_server::{spawn_server, CaptureMode, ServerConfig};
 
@@ -754,25 +754,38 @@ fn e2e_xwayland_window_pixels_and_force_close_preserves_xwayland() {
         std::thread::sleep(Duration::from_millis(50));
     };
 
+    let tmp_dir = make_temp_dir("xwl-state");
+    let state_marker = tmp_dir.join("xwl_state_marker.txt");
+
     let exe = std::env::current_exe().expect("current_exe");
-    let spawn_x11_child = |title: &str, color_hex: &str| -> ChildGuard {
-        let child = Command::new(&exe)
-            .args([
-                "--ignored",
-                "--exact",
-                "xwayland_child_window_helper",
-                "--nocapture",
-            ])
-            .env("DISPLAY", &display)
-            .env("SEAM_E2E_TITLE", title)
-            .env("SEAM_E2E_COLOR", color_hex)
-            .spawn()
-            .expect("spawn xwayland child helper");
+    let spawn_x11_child = |title: &str,
+                           color_hex: &str,
+                           icon_argb: Option<&str>,
+                           marker: Option<&Path>|
+     -> ChildGuard {
+        let mut cmd = Command::new(&exe);
+        cmd.args([
+            "--ignored",
+            "--exact",
+            "xwayland_child_window_helper",
+            "--nocapture",
+        ])
+        .env("DISPLAY", &display)
+        .env("SEAM_E2E_TITLE", title)
+        .env("SEAM_E2E_COLOR", color_hex);
+        if let Some(argb) = icon_argb {
+            cmd.env("SEAM_E2E_ICON_ARGB", argb);
+        }
+        if let Some(m) = marker {
+            cmd.env("SEAM_E2E_STATE_MARKER", m);
+        }
+        let child = cmd.spawn().expect("spawn xwayland child helper");
         ChildGuard::new(child)
     };
 
-    let mut child_keep = spawn_x11_child("XWL-Keep", "20E020");
-    let mut child_kill = spawn_x11_child("XWL-Kill", "E02020");
+    let mut child_keep =
+        spawn_x11_child("XWL-Keep", "20E020", Some("FFFF00FF"), Some(&state_marker));
+    let mut child_kill = spawn_x11_child("XWL-Kill", "E02020", None, None);
 
     let client = ClientConnection::connect(server.addr, "127.0.0.1".parse().unwrap(), None)
         .expect("client connect");
@@ -782,9 +795,14 @@ fn e2e_xwayland_window_pixels_and_force_close_preserves_xwayland() {
     let mut kill_win_id: Option<u32> = None;
     let mut verified_keep_green = false;
     let mut verified_kill_red = false;
+    let mut icons: HashMap<u32, (u16, u16, Vec<u8>)> = HashMap::new();
 
     let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline && !(verified_keep_green && verified_kill_red) {
+    while Instant::now() < deadline
+        && !(verified_keep_green
+            && verified_kill_red
+            && keep_win_id.is_some_and(|wid| icons.contains_key(&wid)))
+    {
         match client.events.recv_timeout(Duration::from_millis(150)) {
             Ok(ClientEvent::Control(S2C::WindowCreate(meta))) => {
                 if meta.title == "XWL-Keep" {
@@ -799,6 +817,9 @@ fn e2e_xwayland_window_pixels_and_force_close_preserves_xwayland() {
                 } else if patch.title.as_deref() == Some("XWL-Kill") {
                     kill_win_id = Some(patch.win_id);
                 }
+            }
+            Ok(ClientEvent::Control(S2C::WindowIcon { win_id, w, h, rgba })) => {
+                icons.insert(win_id, (w, h, rgba));
             }
             Ok(ClientEvent::Control(S2C::AtlasLayout { epoch, slots, .. })) => {
                 layouts.insert(epoch, slots);
@@ -832,6 +853,56 @@ fn e2e_xwayland_window_pixels_and_force_close_preserves_xwayland() {
     let kill_id = kill_win_id.expect("XWL-Kill window was not mapped via XWayland");
     assert!(verified_keep_green, "XWL-Keep decoded pixels were not green");
     assert!(verified_kill_red, "XWL-Kill decoded pixels were not red");
+
+    // Verify _NET_WM_ICON was decoded and forwarded as S2C::WindowIcon.
+    let (iw, ih, irgba) = icons
+        .get(&keep_id)
+        .expect("S2C::WindowIcon was not received for XWL-Keep");
+    assert_eq!((*iw, *ih), (16, 16), "unexpected icon dimensions");
+    assert_eq!(irgba.len(), 16 * 16 * 4);
+    assert_eq!(&irgba[0..4], &[0xFF, 0x00, 0xFF, 0xFF], "unexpected icon RGBA pixel");
+
+    // Bidirectional EWMH state sync:
+    // 1. Client -> Server -> XWayland _NET_WM_STATE (Maximized)
+    // 2. X11 app observes _NET_WM_STATE, writes marker, and sends _NET_WM_STATE(ADD FULLSCREEN)
+    //    + _NET_ACTIVE_WINDOW ClientMessages back to WM -> Client receives S2C::WindowStateEvent.
+    client.send(C2S::WindowStateSync {
+        win_id: keep_id,
+        maximized: true,
+        fullscreen: false,
+    });
+    let mut saw_fullscreen_ev = false;
+    let mut saw_activate_ev = false;
+    let state_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < state_deadline
+        && !(saw_fullscreen_ev && saw_activate_ev && state_marker.exists())
+    {
+        if let Ok(ClientEvent::Control(S2C::WindowStateEvent { win_id, action })) =
+            client.events.recv_timeout(Duration::from_millis(100))
+        {
+            if win_id == keep_id {
+                match action {
+                    WindowStateAction::SetFullscreen(true) => saw_fullscreen_ev = true,
+                    WindowStateAction::Activate => saw_activate_ev = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    let marker_text = fs::read_to_string(&state_marker).unwrap_or_default();
+    assert_eq!(
+        marker_text.trim(),
+        "maximized",
+        "XWayland child did not observe _NET_WM_STATE maximized from C2S::WindowStateSync"
+    );
+    assert!(
+        saw_fullscreen_ev,
+        "client did not receive S2C::WindowStateEvent(SetFullscreen(true)) from XWayland app"
+    );
+    assert!(
+        saw_activate_ev,
+        "client did not receive S2C::WindowStateEvent(Activate) from XWayland app"
+    );
 
     // Force-close XWL-Kill: must kill ONLY child_kill, NOT Xwayland and NOT child_keep.
     client.send(C2S::WindowForceClose { win_id: kill_id });
@@ -874,6 +945,7 @@ fn e2e_xwayland_window_pixels_and_force_close_preserves_xwayland() {
     drop(child_keep);
     client.shutdown();
     server.stop();
+    let _ = fs::remove_dir_all(&tmp_dir);
 }
 
 /// Ignored helper spawned as a child process by `e2e_xwayland_window_pixels_and_force_close_preserves_xwayland`.
@@ -882,15 +954,20 @@ fn e2e_xwayland_window_pixels_and_force_close_preserves_xwayland() {
 fn xwayland_child_window_helper() {
     use x11rb::connection::Connection as X11Connection;
     use x11rb::protocol::xproto::{
-        AtomEnum, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, PropMode, Rectangle,
-        WindowClass,
+        AtomEnum, ClientMessageData, ClientMessageEvent, ConnectionExt, CreateGCAux,
+        CreateWindowAux, EventMask, PropMode, Rectangle, WindowClass,
     };
+    use x11rb::protocol::Event as X11Event;
     use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
     let display = std::env::var("DISPLAY").expect("DISPLAY must be set for child helper");
     let title = std::env::var("SEAM_E2E_TITLE").unwrap_or_else(|_| "XWL-Helper".into());
     let color_hex = std::env::var("SEAM_E2E_COLOR").unwrap_or_else(|_| "20E020".into());
     let pixel = u32::from_str_radix(&color_hex, 16).unwrap_or(0x0020_E020);
+    let icon_argb = std::env::var("SEAM_E2E_ICON_ARGB")
+        .ok()
+        .and_then(|s| u32::from_str_radix(&s, 16).ok());
+    let state_marker = std::env::var("SEAM_E2E_STATE_MARKER").ok().map(PathBuf::from);
 
     let (conn, screen_num) =
         x11rb::connect(Some(&display)).expect("x11rb connect to Xwayland DISPLAY");
@@ -914,31 +991,27 @@ fn xwayland_child_window_helper() {
         screen.root_visual,
         &CreateWindowAux::new()
             .background_pixel(pixel)
-            .event_mask(EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY),
+            .event_mask(
+                EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE,
+            ),
     )
     .expect("create_window");
 
     conn.create_gc(gc, win, &CreateGCAux::new().foreground(pixel))
         .expect("create_gc");
 
-    let utf8_string = conn
-        .intern_atom(false, b"UTF8_STRING")
-        .unwrap()
-        .reply()
-        .unwrap()
-        .atom;
-    let net_wm_name = conn
-        .intern_atom(false, b"_NET_WM_NAME")
-        .unwrap()
-        .reply()
-        .unwrap()
-        .atom;
-    let net_wm_pid = conn
-        .intern_atom(false, b"_NET_WM_PID")
-        .unwrap()
-        .reply()
-        .unwrap()
-        .atom;
+    let intern = |name: &[u8]| -> u32 {
+        conn.intern_atom(false, name).unwrap().reply().unwrap().atom
+    };
+    let utf8_string = intern(b"UTF8_STRING");
+    let net_wm_name = intern(b"_NET_WM_NAME");
+    let net_wm_pid = intern(b"_NET_WM_PID");
+    let net_wm_icon = intern(b"_NET_WM_ICON");
+    let net_wm_state = intern(b"_NET_WM_STATE");
+    let net_wm_state_max_v = intern(b"_NET_WM_STATE_MAXIMIZED_VERT");
+    let net_wm_state_max_h = intern(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+    let net_wm_state_fs = intern(b"_NET_WM_STATE_FULLSCREEN");
+    let net_active_window = intern(b"_NET_ACTIVE_WINDOW");
 
     let _ = conn.change_property8(
         PropMode::REPLACE,
@@ -961,6 +1034,19 @@ fn xwayland_child_window_helper() {
         AtomEnum::CARDINAL,
         &[std::process::id()],
     );
+    if let Some(argb) = icon_argb {
+        let mut icon_data = Vec::with_capacity(2 + 16 * 16);
+        icon_data.push(16u32);
+        icon_data.push(16u32);
+        icon_data.resize(2 + 16 * 16, argb);
+        let _ = conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            net_wm_icon,
+            AtomEnum::CARDINAL,
+            &icon_data,
+        );
+    }
 
     conn.map_window(win).expect("map_window");
     let rect = Rectangle {
@@ -972,10 +1058,54 @@ fn xwayland_child_window_helper() {
     let _ = conn.poly_fill_rectangle(win, gc, &[rect]);
     conn.flush().expect("flush");
 
+    let mut sent_app_state = false;
     let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
         match conn.poll_for_event() {
-            Ok(Some(_)) => {
+            Ok(Some(ev)) => {
+                if let X11Event::PropertyNotify(pe) = ev {
+                    if !sent_app_state && pe.window == win && pe.atom == net_wm_state {
+                        if let Ok(cookie) =
+                            conn.get_property(false, win, net_wm_state, AtomEnum::ATOM, 0, 32)
+                        {
+                            if let Ok(reply) = cookie.reply() {
+                                let atoms: Vec<u32> = reply
+                                    .value32()
+                                    .map(|it| it.collect())
+                                    .unwrap_or_default();
+                                if atoms.contains(&net_wm_state_max_v)
+                                    && atoms.contains(&net_wm_state_max_h)
+                                {
+                                    sent_app_state = true;
+                                    if let Some(ref marker) = state_marker {
+                                        let _ = fs::write(marker, "maximized\n");
+                                    }
+                                    let fs_msg = ClientMessageEvent {
+                                        response_type: x11rb::protocol::xproto::CLIENT_MESSAGE_EVENT,
+                                        format: 32,
+                                        sequence: 0,
+                                        window: win,
+                                        type_: net_wm_state,
+                                        data: ClientMessageData::from([1u32, net_wm_state_fs, 0, 1, 0]),
+                                    };
+                                    let act_msg = ClientMessageEvent {
+                                        response_type: x11rb::protocol::xproto::CLIENT_MESSAGE_EVENT,
+                                        format: 32,
+                                        sequence: 0,
+                                        window: win,
+                                        type_: net_active_window,
+                                        data: ClientMessageData::from([1u32, 0, 0, 0, 0]),
+                                    };
+                                    let mask = EventMask::SUBSTRUCTURE_NOTIFY
+                                        | EventMask::SUBSTRUCTURE_REDIRECT;
+                                    let _ = conn.send_event(false, screen.root, mask, fs_msg);
+                                    let _ = conn.send_event(false, screen.root, mask, act_msg);
+                                    let _ = conn.flush();
+                                }
+                            }
+                        }
+                    }
+                }
                 let _ = conn.poly_fill_rectangle(win, gc, &[rect]);
                 let _ = conn.flush();
             }

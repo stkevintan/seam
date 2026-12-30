@@ -40,6 +40,7 @@ mod imp {
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
+    use seam_proto::WindowStateAction;
     use x11rb::connection::Connection;
     use x11rb::protocol::composite::{self, Redirect};
     use x11rb::protocol::xproto::{
@@ -49,6 +50,8 @@ mod imp {
     };
     use x11rb::protocol::Event;
     use x11rb::rust_connection::{DefaultStream, RustConnection};
+
+    use crate::x11_source::parse_net_wm_icon;
 
     /// Events sent from the XWayland X11 WM thread to the Wayland compositor thread.
     #[derive(Debug, Clone)]
@@ -80,6 +83,16 @@ mod imp {
             xid: u32,
             title: String,
         },
+        WindowIcon {
+            xid: u32,
+            w: u16,
+            h: u16,
+            rgba: Vec<u8>,
+        },
+        WindowState {
+            xid: u32,
+            action: WindowStateAction,
+        },
         WindowUnmapped {
             xid: u32,
         },
@@ -92,6 +105,7 @@ mod imp {
     pub enum XWaylandCmd {
         Resize { xid: u32, w: u16, h: u16 },
         Focus { xid: u32 },
+        StateSync { xid: u32, maximized: bool, fullscreen: bool },
         Close { xid: u32 },
         ForceClose { xid: u32 },
     }
@@ -209,8 +223,10 @@ mod imp {
         wl_surface_id: Atom,
         wm_protocols: Atom,
         wm_delete_window: Atom,
+        wm_change_state: Atom,
         net_wm_name: Atom,
         utf8_string: Atom,
+        net_wm_icon: Atom,
         net_wm_window_type: Atom,
         net_wm_window_type_popup_menu: Atom,
         net_wm_window_type_dropdown_menu: Atom,
@@ -221,6 +237,14 @@ mod imp {
         net_supported: Atom,
         net_active_window: Atom,
         net_wm_pid: Atom,
+        net_wm_state: Atom,
+        net_wm_state_maximized_vert: Atom,
+        net_wm_state_maximized_horz: Atom,
+        net_wm_state_fullscreen: Atom,
+        net_wm_state_hidden: Atom,
+        net_wm_state_above: Atom,
+        net_wm_state_below: Atom,
+        net_wm_state_demands_attention: Atom,
     }
 
     impl WmAtoms {
@@ -236,8 +260,10 @@ mod imp {
                 wl_surface_id: get(b"WL_SURFACE_ID")?,
                 wm_protocols: get(b"WM_PROTOCOLS")?,
                 wm_delete_window: get(b"WM_DELETE_WINDOW")?,
+                wm_change_state: get(b"WM_CHANGE_STATE")?,
                 net_wm_name: get(b"_NET_WM_NAME")?,
                 utf8_string: get(b"UTF8_STRING")?,
+                net_wm_icon: get(b"_NET_WM_ICON")?,
                 net_wm_window_type: get(b"_NET_WM_WINDOW_TYPE")?,
                 net_wm_window_type_popup_menu: get(b"_NET_WM_WINDOW_TYPE_POPUP_MENU")?,
                 net_wm_window_type_dropdown_menu: get(b"_NET_WM_WINDOW_TYPE_DROPDOWN_MENU")?,
@@ -248,6 +274,14 @@ mod imp {
                 net_supported: get(b"_NET_SUPPORTED")?,
                 net_active_window: get(b"_NET_ACTIVE_WINDOW")?,
                 net_wm_pid: get(b"_NET_WM_PID")?,
+                net_wm_state: get(b"_NET_WM_STATE")?,
+                net_wm_state_maximized_vert: get(b"_NET_WM_STATE_MAXIMIZED_VERT")?,
+                net_wm_state_maximized_horz: get(b"_NET_WM_STATE_MAXIMIZED_HORZ")?,
+                net_wm_state_fullscreen: get(b"_NET_WM_STATE_FULLSCREEN")?,
+                net_wm_state_hidden: get(b"_NET_WM_STATE_HIDDEN")?,
+                net_wm_state_above: get(b"_NET_WM_STATE_ABOVE")?,
+                net_wm_state_below: get(b"_NET_WM_STATE_BELOW")?,
+                net_wm_state_demands_attention: get(b"_NET_WM_STATE_DEMANDS_ATTENTION")?,
             })
         }
 
@@ -258,6 +292,158 @@ mod imp {
                 || ty == self.net_wm_window_type_menu
                 || ty == self.net_wm_window_type_combo
         }
+    }
+
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    struct TrackedNetState {
+        maximized: bool,
+        fullscreen: bool,
+        hidden: bool,
+        level: i8,
+        demands_attention: bool,
+        urgent: bool,
+    }
+
+    fn read_window_icon(conn: &RustConnection, atoms: &WmAtoms, win: Window) -> Option<(u16, u16, Vec<u8>)> {
+        let reply = conn
+            .get_property(false, win, atoms.net_wm_icon, AtomEnum::CARDINAL, 0, 524_288)
+            .ok()?
+            .reply()
+            .ok()?;
+        if reply.format != 32 || reply.value.is_empty() {
+            return None;
+        }
+        let words: Vec<u32> = reply.value32()?.collect();
+        parse_net_wm_icon(&words)
+    }
+
+    fn read_net_wm_state_atoms(conn: &RustConnection, atoms: &WmAtoms, win: Window) -> Vec<Atom> {
+        conn.get_property(false, win, atoms.net_wm_state, AtomEnum::ATOM, 0, 32)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| {
+                if r.format == 32 {
+                    r.value32().map(|it| it.collect())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default()
+    }
+
+    fn write_net_wm_state_atoms(conn: &RustConnection, atoms: &WmAtoms, win: Window, list: &[Atom]) {
+        let bytes: Vec<u8> = list.iter().flat_map(|a| a.to_ne_bytes()).collect();
+        let _ = conn.change_property(
+            PropMode::REPLACE,
+            win,
+            atoms.net_wm_state,
+            AtomEnum::ATOM,
+            32,
+            list.len() as u32,
+            &bytes,
+        );
+    }
+
+    fn summarize_net_wm_state(list: &[Atom], atoms: &WmAtoms, urgent: bool) -> TrackedNetState {
+        let has = |a: Atom| list.contains(&a);
+        let maximized = has(atoms.net_wm_state_maximized_horz) && has(atoms.net_wm_state_maximized_vert);
+        let fullscreen = has(atoms.net_wm_state_fullscreen);
+        let hidden = has(atoms.net_wm_state_hidden);
+        let level = if has(atoms.net_wm_state_above) {
+            1
+        } else if has(atoms.net_wm_state_below) {
+            -1
+        } else {
+            0
+        };
+        let demands_attention = has(atoms.net_wm_state_demands_attention);
+        TrackedNetState {
+            maximized,
+            fullscreen,
+            hidden,
+            level,
+            demands_attention,
+            urgent,
+        }
+    }
+
+    fn diff_net_state(prev: TrackedNetState, next: TrackedNetState) -> Vec<WindowStateAction> {
+        let mut actions = Vec::new();
+        if prev.level != next.level {
+            actions.push(WindowStateAction::SetLevel(next.level));
+        }
+        if prev.fullscreen != next.fullscreen {
+            actions.push(WindowStateAction::SetFullscreen(Some(next.fullscreen)));
+        }
+        if prev.maximized != next.maximized {
+            actions.push(WindowStateAction::SetMaximized(Some(next.maximized)));
+        }
+        if prev.hidden != next.hidden {
+            actions.push(WindowStateAction::SetMinimized(next.hidden));
+        }
+        if (!prev.demands_attention && next.demands_attention) || (!prev.urgent && next.urgent) {
+            actions.push(WindowStateAction::RequestAttention(false));
+        }
+        actions
+    }
+
+    /// Applies an EWMH `_NET_WM_STATE` ClientMessage (`action`: 0=remove, 1=add, 2=toggle) to `list`.
+    fn apply_ewmh_state_change(list: &mut Vec<Atom>, action: u32, atom: Atom) {
+        if atom == 0 {
+            return;
+        }
+        let present = list.contains(&atom);
+        let want = match action {
+            0 => false,
+            1 => true,
+            2 => !present,
+            _ => return,
+        };
+        if want && !present {
+            list.push(atom);
+        } else if !want && present {
+            list.retain(|&a| a != atom);
+        }
+    }
+
+    fn apply_client_state_sync(
+        list: &mut Vec<Atom>,
+        atoms: &WmAtoms,
+        maximized: bool,
+        fullscreen: bool,
+    ) {
+        apply_ewmh_state_change(
+            list,
+            if maximized { 1 } else { 0 },
+            atoms.net_wm_state_maximized_horz,
+        );
+        apply_ewmh_state_change(
+            list,
+            if maximized { 1 } else { 0 },
+            atoms.net_wm_state_maximized_vert,
+        );
+        apply_ewmh_state_change(
+            list,
+            if fullscreen { 1 } else { 0 },
+            atoms.net_wm_state_fullscreen,
+        );
+    }
+
+    fn read_wm_hints_urgent(conn: &RustConnection, win: Window) -> bool {
+        let Some(reply) = conn
+            .get_property(false, win, AtomEnum::WM_HINTS, AtomEnum::WM_HINTS, 0, 9)
+            .ok()
+            .and_then(|c| c.reply().ok())
+        else {
+            return false;
+        };
+        if reply.format != 32 {
+            return false;
+        }
+        let Some(flags) = reply.value32().and_then(|mut it| it.next()) else {
+            return false;
+        };
+        (flags & (1 << 8)) != 0 // ICCCM XUrgencyHint
     }
 
     fn read_window_title(conn: &RustConnection, atoms: &WmAtoms, win: Window) -> String {
@@ -478,11 +664,20 @@ mod imp {
                 "seam-xwayland-wm".len() as u32,
                 b"seam-xwayland-wm",
             );
-            let supported: [u32; 4] = [
+            let supported: [u32; 13] = [
                 atoms.net_supporting_wm_check,
                 atoms.net_wm_name,
+                atoms.net_wm_icon,
                 atoms.net_active_window,
                 atoms.net_wm_window_type,
+                atoms.net_wm_state,
+                atoms.net_wm_state_maximized_vert,
+                atoms.net_wm_state_maximized_horz,
+                atoms.net_wm_state_fullscreen,
+                atoms.net_wm_state_hidden,
+                atoms.net_wm_state_above,
+                atoms.net_wm_state_below,
+                atoms.net_wm_state_demands_attention,
             ];
             let sup_bytes: Vec<u8> = supported.iter().flat_map(|a| a.to_ne_bytes()).collect();
             let _ = conn.change_property(
@@ -511,6 +706,7 @@ mod imp {
         let _display_guard = DisplaySlotGuard(display_slot);
 
         let mut override_redirects: HashMap<u32, bool> = HashMap::new();
+        let mut tracked_states: HashMap<u32, TrackedNetState> = HashMap::new();
 
         while !stop.load(Ordering::SeqCst) && !local_stop.load(Ordering::SeqCst) {
             if let Ok(Some(status)) = child.try_wait() {
@@ -551,6 +747,19 @@ mod imp {
                             &xid_bytes,
                         );
                         let _ = conn.flush();
+                    }
+                    XWaylandCmd::StateSync {
+                        xid,
+                        maximized,
+                        fullscreen,
+                    } => {
+                        let mut list = read_net_wm_state_atoms(&conn, &atoms, xid);
+                        apply_client_state_sync(&mut list, &atoms, maximized, fullscreen);
+                        write_net_wm_state_atoms(&conn, &atoms, xid, &list);
+                        let _ = conn.flush();
+                        let prev_urgent = tracked_states.get(&xid).map(|s| s.urgent).unwrap_or(false);
+                        let next = summarize_net_wm_state(&list, &atoms, prev_urgent);
+                        tracked_states.insert(xid, next);
                     }
                     XWaylandCmd::Close { xid } => {
                         send_wm_delete_or_kill(&conn, &atoms, xid);
@@ -595,6 +804,11 @@ mod imp {
                             let _ = conn.flush();
                         }
                         Event::MapNotify(e) => {
+                            let _ = conn.change_window_attributes(
+                                e.window,
+                                &ChangeWindowAttributesAux::new()
+                                    .event_mask(EventMask::PROPERTY_CHANGE),
+                            );
                             let or = e.override_redirect
                                 || override_redirects.get(&e.window).copied().unwrap_or(false);
                             let geom = conn
@@ -620,6 +834,24 @@ mod imp {
                                 app_id,
                                 is_popup,
                             });
+                            if let Some((iw, ih, rgba)) = read_window_icon(&conn, &atoms, e.window) {
+                                let _ = event_tx.send(XWaylandEvent::WindowIcon {
+                                    xid: e.window,
+                                    w: iw,
+                                    h: ih,
+                                    rgba,
+                                });
+                            }
+                            let state_atoms = read_net_wm_state_atoms(&conn, &atoms, e.window);
+                            let urgent = read_wm_hints_urgent(&conn, e.window);
+                            let initial_state = summarize_net_wm_state(&state_atoms, &atoms, urgent);
+                            for action in diff_net_state(TrackedNetState::default(), initial_state) {
+                                let _ = event_tx.send(XWaylandEvent::WindowState {
+                                    xid: e.window,
+                                    action,
+                                });
+                            }
+                            tracked_states.insert(e.window, initial_state);
                         }
                         Event::ClientMessage(e) => {
                             if e.type_ == atoms.wl_surface_id && e.format == 32 {
@@ -630,6 +862,64 @@ mod imp {
                                         surface_protocol_id,
                                     });
                                 }
+                            } else if e.type_ == atoms.net_wm_state && e.format == 32 {
+                                let data = e.data.as_data32();
+                                let action = data[0];
+                                let atom1 = data[1];
+                                let atom2 = data[2];
+                                let mut list = read_net_wm_state_atoms(&conn, &atoms, e.window);
+                                apply_ewmh_state_change(&mut list, action, atom1);
+                                apply_ewmh_state_change(&mut list, action, atom2);
+                                write_net_wm_state_atoms(&conn, &atoms, e.window, &list);
+                                let _ = conn.flush();
+                                let prev = tracked_states.get(&e.window).copied().unwrap_or_default();
+                                let next = summarize_net_wm_state(&list, &atoms, prev.urgent);
+                                tracked_states.insert(e.window, next);
+                                for act in diff_net_state(prev, next) {
+                                    let _ = event_tx.send(XWaylandEvent::WindowState {
+                                        xid: e.window,
+                                        action: act,
+                                    });
+                                }
+                            } else if e.type_ == atoms.wm_change_state && e.format == 32 {
+                                let state_val = e.data.as_data32()[0];
+                                if state_val == 3 {
+                                    // ICCCM IconicState
+                                    let entry = tracked_states.entry(e.window).or_default();
+                                    entry.hidden = true;
+                                    let _ = event_tx.send(XWaylandEvent::WindowState {
+                                        xid: e.window,
+                                        action: WindowStateAction::SetMinimized(true),
+                                    });
+                                } else if state_val == 1 {
+                                    // ICCCM NormalState
+                                    let entry = tracked_states.entry(e.window).or_default();
+                                    entry.hidden = false;
+                                    let _ = event_tx.send(XWaylandEvent::WindowState {
+                                        xid: e.window,
+                                        action: WindowStateAction::SetMinimized(false),
+                                    });
+                                }
+                            } else if e.type_ == atoms.net_active_window && e.format == 32 {
+                                let _ = conn.configure_window(
+                                    e.window,
+                                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                                );
+                                let xid_bytes = e.window.to_ne_bytes();
+                                let _ = conn.change_property(
+                                    PropMode::REPLACE,
+                                    root,
+                                    atoms.net_active_window,
+                                    AtomEnum::WINDOW,
+                                    32,
+                                    1,
+                                    &xid_bytes,
+                                );
+                                let _ = conn.flush();
+                                let _ = event_tx.send(XWaylandEvent::WindowState {
+                                    xid: e.window,
+                                    action: WindowStateAction::Activate,
+                                });
                             }
                         }
                         Event::ConfigureNotify(e) => {
@@ -649,13 +939,49 @@ mod imp {
                                     xid: e.window,
                                     title,
                                 });
+                            } else if e.atom == atoms.net_wm_icon {
+                                if let Some((iw, ih, rgba)) =
+                                    read_window_icon(&conn, &atoms, e.window)
+                                {
+                                    let _ = event_tx.send(XWaylandEvent::WindowIcon {
+                                        xid: e.window,
+                                        w: iw,
+                                        h: ih,
+                                        rgba,
+                                    });
+                                }
+                            } else if e.atom == atoms.net_wm_state {
+                                let prev = tracked_states.get(&e.window).copied().unwrap_or_default();
+                                let list = read_net_wm_state_atoms(&conn, &atoms, e.window);
+                                let next = summarize_net_wm_state(&list, &atoms, prev.urgent);
+                                tracked_states.insert(e.window, next);
+                                for act in diff_net_state(prev, next) {
+                                    let _ = event_tx.send(XWaylandEvent::WindowState {
+                                        xid: e.window,
+                                        action: act,
+                                    });
+                                }
+                            } else if e.atom == Atom::from(AtomEnum::WM_HINTS) {
+                                let prev = tracked_states.get(&e.window).copied().unwrap_or_default();
+                                let urgent = read_wm_hints_urgent(&conn, e.window);
+                                let mut next = prev;
+                                next.urgent = urgent;
+                                tracked_states.insert(e.window, next);
+                                for act in diff_net_state(prev, next) {
+                                    let _ = event_tx.send(XWaylandEvent::WindowState {
+                                        xid: e.window,
+                                        action: act,
+                                    });
+                                }
                             }
                         }
                         Event::UnmapNotify(e) => {
+                            tracked_states.remove(&e.window);
                             let _ = event_tx.send(XWaylandEvent::WindowUnmapped { xid: e.window });
                         }
                         Event::DestroyNotify(e) => {
                             override_redirects.remove(&e.window);
+                            tracked_states.remove(&e.window);
                             let _ = event_tx.send(XWaylandEvent::WindowUnmapped { xid: e.window });
                         }
                         _ => {}
@@ -784,6 +1110,91 @@ mod imp {
             assert_eq!(parse_display_fd_output(b""), None);
             assert_eq!(parse_display_fd_output(b":0\n"), None);
             assert_eq!(parse_display_fd_output(b"abc\n"), None);
+        }
+
+        fn dummy_atoms() -> WmAtoms {
+            WmAtoms {
+                wl_surface_id: 1,
+                net_wm_name: 2,
+                utf8_string: 3,
+                wm_protocols: 4,
+                wm_delete_window: 5,
+                net_wm_pid: 6,
+                net_wm_window_type: 7,
+                net_wm_window_type_menu: 8,
+                net_wm_window_type_popup_menu: 9,
+                net_wm_window_type_dropdown_menu: 10,
+                net_wm_window_type_tooltip: 11,
+                net_wm_window_type_combo: 12,
+                net_wm_window_type_notification: 13,
+                net_supporting_wm_check: 14,
+                net_supported: 15,
+                net_active_window: 16,
+                net_wm_icon: 17,
+                wm_change_state: 18,
+                net_wm_state: 19,
+                net_wm_state_maximized_vert: 20,
+                net_wm_state_maximized_horz: 21,
+                net_wm_state_fullscreen: 22,
+                net_wm_state_hidden: 23,
+                net_wm_state_above: 24,
+                net_wm_state_below: 25,
+                net_wm_state_demands_attention: 26,
+            }
+        }
+
+        #[test]
+        fn ewmh_state_change_add_remove_toggle() {
+            let mut list = vec![];
+            apply_ewmh_state_change(&mut list, 1, 22);
+            apply_ewmh_state_change(&mut list, 1, 22); // idempotent add
+            assert_eq!(list, vec![22]);
+            apply_ewmh_state_change(&mut list, 2, 22); // toggle off
+            assert!(list.is_empty());
+            apply_ewmh_state_change(&mut list, 2, 22); // toggle on
+            assert_eq!(list, vec![22]);
+            apply_ewmh_state_change(&mut list, 0, 22); // remove
+            assert!(list.is_empty());
+            apply_ewmh_state_change(&mut list, 1, 0); // zero atom ignored
+            assert!(list.is_empty());
+        }
+
+        #[test]
+        fn client_state_sync_preserves_other_atoms() {
+            let atoms = dummy_atoms();
+            let mut list = vec![atoms.net_wm_state_above, atoms.net_wm_state_fullscreen];
+            apply_client_state_sync(&mut list, &atoms, true, false);
+            assert!(list.contains(&atoms.net_wm_state_above));
+            assert!(list.contains(&atoms.net_wm_state_maximized_vert));
+            assert!(list.contains(&atoms.net_wm_state_maximized_horz));
+            assert!(!list.contains(&atoms.net_wm_state_fullscreen));
+
+            apply_client_state_sync(&mut list, &atoms, false, true);
+            assert!(list.contains(&atoms.net_wm_state_above));
+            assert!(!list.contains(&atoms.net_wm_state_maximized_vert));
+            assert!(!list.contains(&atoms.net_wm_state_maximized_horz));
+            assert!(list.contains(&atoms.net_wm_state_fullscreen));
+        }
+
+        #[test]
+        fn diff_net_state_emits_only_changed_actions() {
+            let prev = TrackedNetState::default();
+            let next = TrackedNetState {
+                maximized: true,
+                fullscreen: true,
+                hidden: false,
+                above: true,
+                below: false,
+                demands_attention: false,
+                urgent: true,
+            };
+            let actions = diff_net_state(prev, next);
+            assert!(actions.contains(&WindowStateAction::SetMaximized(true)));
+            assert!(actions.contains(&WindowStateAction::SetFullscreen(true)));
+            assert!(actions.contains(&WindowStateAction::SetAlwaysOnTop(true)));
+            assert!(actions.contains(&WindowStateAction::RequestAttention(true)));
+            assert_eq!(actions.len(), 4);
+            assert!(diff_net_state(next, next).is_empty());
         }
     }
 }

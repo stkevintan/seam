@@ -205,9 +205,19 @@ mod imp {
         }
     }
 
+    #[derive(Clone)]
+    struct WindowIconSnapshot {
+        seq: u64,
+        w: u16,
+        h: u16,
+        rgba: Arc<Vec<u8>>,
+    }
+
     #[derive(Default)]
     struct SharedState {
         windows: HashMap<u32, WindowSnapshot>,
+        icons: HashMap<u32, WindowIconSnapshot>,
+        icon_seq: u64,
         outbound_events: Vec<S2C>,
         /// Latest clipboard bulk transfer chunks (stored separately so a >8 MiB PNG
         /// split into up to 2048 chunks is never partially evicted by control events).
@@ -219,6 +229,24 @@ mod imp {
     const MAX_OUTBOUND_EVENTS: usize = 512;
 
     impl SharedState {
+        fn set_window_icon(&mut self, win_id: u32, w: u16, h: u16, rgba: Vec<u8>) {
+            if let Some(prev) = self.icons.get(&win_id) {
+                if prev.w == w && prev.h == h && prev.rgba.as_slice() == rgba.as_slice() {
+                    return;
+                }
+            }
+            self.icon_seq = self.icon_seq.wrapping_add(1).max(1);
+            self.icons.insert(
+                win_id,
+                WindowIconSnapshot {
+                    seq: self.icon_seq,
+                    w,
+                    h,
+                    rgba: Arc::new(rgba),
+                },
+            );
+        }
+
         fn push_outbound_event(&mut self, ev: S2C) {
             if self.outbound_events.len() >= MAX_OUTBOUND_EVENTS {
                 let drop_n = self.outbound_events.len() - MAX_OUTBOUND_EVENTS + 1;
@@ -945,6 +973,7 @@ mod imp {
 
         fn remove_window(&mut self, win_id: u32) {
             if let Ok(mut shared) = self.shared.lock() {
+                shared.icons.remove(&win_id);
                 if shared.windows.remove(&win_id).is_some() {
                     tracing::info!("wayland window unmapped: win={win_id}");
                 }
@@ -1564,6 +1593,24 @@ mod imp {
                         }
                     }
                 }
+                XWaylandEvent::WindowIcon { xid, w, h, rgba } => {
+                    let Some(xw) = self.xwayland_windows.get(&xid) else {
+                        return;
+                    };
+                    let win_id = xw.win_id;
+                    if let Ok(mut shared) = self.shared.lock() {
+                        shared.set_window_icon(win_id, w, h, rgba);
+                    }
+                }
+                XWaylandEvent::WindowState { xid, action } => {
+                    let Some(xw) = self.xwayland_windows.get(&xid) else {
+                        return;
+                    };
+                    let win_id = xw.win_id;
+                    if let Ok(mut shared) = self.shared.lock() {
+                        shared.push_outbound_event(S2C::WindowStateEvent { win_id, action });
+                    }
+                }
                 XWaylandEvent::WindowUnmapped { xid } => {
                     self.pending_xwl_pairs.retain(|_, v| *v != xid);
                     if let Some(xw) = self.xwayland_windows.remove(&xid) {
@@ -1958,6 +2005,16 @@ mod imp {
                     maximized,
                     fullscreen,
                 } => {
+                    if let Some(&xid) = self.win_to_xid.get(&win_id) {
+                        if let Some(ref tx) = self.xwayland_cmd_tx {
+                            let _ = tx.send(XWaylandCmd::StateSync {
+                                xid,
+                                maximized,
+                                fullscreen,
+                            });
+                        }
+                        return;
+                    }
                     let Some(xdg_id) = self.win_to_xdg.get(&win_id).cloned() else {
                         return;
                     };
@@ -3943,6 +4000,7 @@ xkb_symbols "(unnamed)" {
         atlas: SlackShelfAtlas,
         rgba: Vec<u8>,
         tracked: HashMap<u32, (u64, u64)>, // win_id -> (frame_seq, meta_seq)
+        tracked_icons: HashMap<u32, u64>,  // win_id -> icon_seq
         hidden_windows: HashSet<u32>,
         force_blit: HashSet<u32>,
         initial_events: Vec<S2C>,
@@ -3960,6 +4018,7 @@ xkb_symbols "(unnamed)" {
                 atlas: SlackShelfAtlas::new(atlas_w, atlas_h, Duration::from_secs(5)),
                 rgba: vec![0u8; atlas_w as usize * atlas_h as usize * 4],
                 tracked: HashMap::new(),
+                tracked_icons: HashMap::new(),
                 hidden_windows: HashSet::new(),
                 force_blit: HashSet::new(),
                 initial_events: Vec::new(),
@@ -3993,14 +4052,19 @@ xkb_symbols "(unnamed)" {
 
         fn sync_from_compositor(&mut self) -> (Vec<S2C>, AtlasSnapshot) {
             let now = Instant::now();
-            let (snapshots, outbound): (Vec<WindowSnapshot>, Vec<S2C>) = self
+            let (snapshots, icons, outbound): (
+                Vec<WindowSnapshot>,
+                HashMap<u32, WindowIconSnapshot>,
+                Vec<S2C>,
+            ) = self
                 .handle
                 .shared
                 .lock()
                 .map(|mut g| {
                     let snaps = g.windows.values().cloned().collect();
+                    let icons = g.icons.clone();
                     let evs = g.drain_outbound();
-                    (snaps, evs)
+                    (snaps, icons, evs)
                 })
                 .unwrap_or_default();
 
@@ -4066,6 +4130,19 @@ xkb_symbols "(unnamed)" {
                         }
                     }
                 }
+                if self.tracked.contains_key(&wid) {
+                    if let Some(icon) = icons.get(&wid) {
+                        if self.tracked_icons.get(&wid).copied() != Some(icon.seq) {
+                            self.tracked_icons.insert(wid, icon.seq);
+                            events.push(S2C::WindowIcon {
+                                win_id: wid,
+                                w: icon.w,
+                                h: icon.h,
+                                rgba: icon.rgba.as_ref().clone(),
+                            });
+                        }
+                    }
+                }
             }
 
             let removed: Vec<u32> = self
@@ -4076,6 +4153,7 @@ xkb_symbols "(unnamed)" {
                 .collect();
             for wid in removed {
                 self.tracked.remove(&wid);
+                self.tracked_icons.remove(&wid);
                 self.hidden_windows.remove(&wid);
                 self.force_blit.remove(&wid);
                 self.atlas.hide_window(wid, now);
