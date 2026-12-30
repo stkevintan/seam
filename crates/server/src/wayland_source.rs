@@ -74,7 +74,7 @@ mod imp {
     use seam_atlas::{AtlasSnapshot, SlackShelfAtlas};
     use seam_proto::{
         BulkAssembler, BulkKind, C2S, MAX_BULK_BYTES, Rect, S2C, WindowKind, WindowMeta,
-        WindowMetaPatch, split_bulk_s2c,
+        WindowMetaPatch, WindowStateAction, split_bulk_s2c,
     };
     use wayland_protocols::wp::linux_dmabuf::zv1::server::{
         zwp_linux_buffer_params_v1::{self, Error as DmabufParamsError, Flags as DmabufFlags, ZwpLinuxBufferParamsV1},
@@ -580,6 +580,8 @@ mod imp {
             initial_configured: bool,
             last_w: u16,
             last_h: u16,
+            maximized: bool,
+            fullscreen: bool,
         },
         Popup {
             resource: XdgPopup,
@@ -590,6 +592,18 @@ mod imp {
             last_w: u16,
             last_h: u16,
         },
+    }
+
+    fn build_toplevel_states(maximized: bool, fullscreen: bool) -> Vec<u8> {
+        let mut states = Vec::with_capacity(12);
+        states.extend_from_slice(&(ToplevelState::Activated as u32).to_ne_bytes());
+        if maximized {
+            states.extend_from_slice(&(ToplevelState::Maximized as u32).to_ne_bytes());
+        }
+        if fullscreen {
+            states.extend_from_slice(&(ToplevelState::Fullscreen as u32).to_ne_bytes());
+        }
+        states
     }
 
     struct XdgSurfaceState {
@@ -998,11 +1012,12 @@ mod imp {
                         XdgRole::Toplevel {
                             resource,
                             initial_configured,
+                            maximized,
+                            fullscreen,
                             ..
                         } => {
                             *initial_configured = true;
-                            let states: Vec<u8> =
-                                (ToplevelState::Activated as u32).to_ne_bytes().to_vec();
+                            let states = build_toplevel_states(*maximized, *fullscreen);
                             resource.configure(0, 0, states);
                             xs.resource.configure(serial);
                         }
@@ -1064,8 +1079,17 @@ mod imp {
                         last_h,
                         ..
                     } => {
-                        *last_w = w;
-                        *last_h = h;
+                        let logical_scale = if scale.is_finite() && scale > 0.0 {
+                            scale
+                        } else {
+                            1.0
+                        };
+                        *last_w = ((w as f32) / logical_scale)
+                            .round()
+                            .clamp(1.0, u16::MAX as f32) as u16;
+                        *last_h = ((h as f32) / logical_scale)
+                            .round()
+                            .clamp(1.0, u16::MAX as f32) as u16;
                         WindowMeta {
                             win_id,
                             kind: WindowKind::Toplevel,
@@ -1845,11 +1869,20 @@ mod imp {
                         return;
                     };
                     let serial = self.next_serial();
-                    if let Some(xs) = self.xdg_surfaces.get(&xdg_id) {
-                        if let XdgRole::Toplevel { resource, .. } = &xs.role {
-                            let states: Vec<u8> =
-                                (ToplevelState::Activated as u32).to_ne_bytes().to_vec();
-                            resource.configure(w.max(1) as i32, h.max(1) as i32, states);
+                    if let Some(xs) = self.xdg_surfaces.get_mut(&xdg_id) {
+                        if let XdgRole::Toplevel {
+                            resource,
+                            last_w,
+                            last_h,
+                            maximized,
+                            fullscreen,
+                            ..
+                        } = &mut xs.role
+                        {
+                            *last_w = w.max(1);
+                            *last_h = h.max(1);
+                            let states = build_toplevel_states(*maximized, *fullscreen);
+                            resource.configure(*last_w as i32, *last_h as i32, states);
                             xs.resource.configure(serial);
                         }
                     }
@@ -1869,6 +1902,38 @@ mod imp {
                             XdgRole::Toplevel { resource, .. } => resource.close(),
                             XdgRole::Popup { resource, .. } => resource.popup_done(),
                             XdgRole::None => {}
+                        }
+                    }
+                }
+                C2S::WindowStateSync {
+                    win_id,
+                    maximized,
+                    fullscreen,
+                } => {
+                    let Some(xdg_id) = self.win_to_xdg.get(&win_id).cloned() else {
+                        return;
+                    };
+                    let serial = self.next_serial();
+                    if let Some(xs) = self.xdg_surfaces.get_mut(&xdg_id) {
+                        if let XdgRole::Toplevel {
+                            resource,
+                            last_w,
+                            last_h,
+                            maximized: cur_max,
+                            fullscreen: cur_fs,
+                            ..
+                        } = &mut xs.role
+                        {
+                            *cur_max = maximized;
+                            *cur_fs = fullscreen;
+                            let states = build_toplevel_states(*cur_max, *cur_fs);
+                            let (cw, ch) = if *last_w > 0 && *last_h > 0 {
+                                (*last_w as i32, *last_h as i32)
+                            } else {
+                                (0, 0)
+                            };
+                            resource.configure(cw, ch, states);
+                            xs.resource.configure(serial);
                         }
                     }
                 }
@@ -3348,6 +3413,8 @@ xkb_symbols "(unnamed)" {
                             initial_configured: false,
                             last_w: 0,
                             last_h: 0,
+                            maximized: false,
+                            fullscreen: false,
                         };
                         state.toplevel_to_xdg.insert(tid, xid);
                     }
@@ -3430,6 +3497,152 @@ xkb_symbols "(unnamed)" {
                     if let Some(xs) = state.xdg_surfaces.get_mut(&xid) {
                         if let XdgRole::Toplevel { app_id: a, .. } = &mut xs.role {
                             *a = app_id;
+                        }
+                    }
+                }
+                xdg_toplevel::Request::SetMinimized => {
+                    if let Some(wid) = state.xdg_surfaces.get(&xid).map(|xs| xs.win_id) {
+                        if let Ok(mut shared) = state.shared.lock() {
+                            shared.outbound_events.push(S2C::WindowState {
+                                win_id: wid,
+                                action: WindowStateAction::SetMinimized(true),
+                            });
+                        }
+                    }
+                }
+                xdg_toplevel::Request::SetMaximized => {
+                    let serial = state.next_serial();
+                    if let Some(xs) = state.xdg_surfaces.get_mut(&xid) {
+                        let wid = xs.win_id;
+                        if let XdgRole::Toplevel {
+                            resource,
+                            initial_configured,
+                            last_w,
+                            last_h,
+                            maximized,
+                            fullscreen,
+                            ..
+                        } = &mut xs.role
+                        {
+                            *maximized = true;
+                            if *initial_configured {
+                                let states = build_toplevel_states(*maximized, *fullscreen);
+                                let (cw, ch) = if *last_w > 0 && *last_h > 0 {
+                                    (*last_w as i32, *last_h as i32)
+                                } else {
+                                    (0, 0)
+                                };
+                                resource.configure(cw, ch, states);
+                                xs.resource.configure(serial);
+                            }
+                        }
+                        if let Ok(mut shared) = state.shared.lock() {
+                            shared.outbound_events.push(S2C::WindowState {
+                                win_id: wid,
+                                action: WindowStateAction::SetMaximized(Some(true)),
+                            });
+                        }
+                    }
+                }
+                xdg_toplevel::Request::UnsetMaximized => {
+                    let serial = state.next_serial();
+                    if let Some(xs) = state.xdg_surfaces.get_mut(&xid) {
+                        let wid = xs.win_id;
+                        if let XdgRole::Toplevel {
+                            resource,
+                            initial_configured,
+                            last_w,
+                            last_h,
+                            maximized,
+                            fullscreen,
+                            ..
+                        } = &mut xs.role
+                        {
+                            *maximized = false;
+                            if *initial_configured {
+                                let states = build_toplevel_states(*maximized, *fullscreen);
+                                let (cw, ch) = if *last_w > 0 && *last_h > 0 {
+                                    (*last_w as i32, *last_h as i32)
+                                } else {
+                                    (0, 0)
+                                };
+                                resource.configure(cw, ch, states);
+                                xs.resource.configure(serial);
+                            }
+                        }
+                        if let Ok(mut shared) = state.shared.lock() {
+                            shared.outbound_events.push(S2C::WindowState {
+                                win_id: wid,
+                                action: WindowStateAction::SetMaximized(Some(false)),
+                            });
+                        }
+                    }
+                }
+                xdg_toplevel::Request::SetFullscreen { .. } => {
+                    let serial = state.next_serial();
+                    if let Some(xs) = state.xdg_surfaces.get_mut(&xid) {
+                        let wid = xs.win_id;
+                        if let XdgRole::Toplevel {
+                            resource,
+                            initial_configured,
+                            last_w,
+                            last_h,
+                            maximized,
+                            fullscreen,
+                            ..
+                        } = &mut xs.role
+                        {
+                            *fullscreen = true;
+                            if *initial_configured {
+                                let states = build_toplevel_states(*maximized, *fullscreen);
+                                let (cw, ch) = if *last_w > 0 && *last_h > 0 {
+                                    (*last_w as i32, *last_h as i32)
+                                } else {
+                                    (0, 0)
+                                };
+                                resource.configure(cw, ch, states);
+                                xs.resource.configure(serial);
+                            }
+                        }
+                        if let Ok(mut shared) = state.shared.lock() {
+                            shared.outbound_events.push(S2C::WindowState {
+                                win_id: wid,
+                                action: WindowStateAction::SetFullscreen(Some(true)),
+                            });
+                        }
+                    }
+                }
+                xdg_toplevel::Request::UnsetFullscreen => {
+                    let serial = state.next_serial();
+                    if let Some(xs) = state.xdg_surfaces.get_mut(&xid) {
+                        let wid = xs.win_id;
+                        if let XdgRole::Toplevel {
+                            resource,
+                            initial_configured,
+                            last_w,
+                            last_h,
+                            maximized,
+                            fullscreen,
+                            ..
+                        } = &mut xs.role
+                        {
+                            *fullscreen = false;
+                            if *initial_configured {
+                                let states = build_toplevel_states(*maximized, *fullscreen);
+                                let (cw, ch) = if *last_w > 0 && *last_h > 0 {
+                                    (*last_w as i32, *last_h as i32)
+                                } else {
+                                    (0, 0)
+                                };
+                                resource.configure(cw, ch, states);
+                                xs.resource.configure(serial);
+                            }
+                        }
+                        if let Ok(mut shared) = state.shared.lock() {
+                            shared.outbound_events.push(S2C::WindowState {
+                                win_id: wid,
+                                action: WindowStateAction::SetFullscreen(Some(false)),
+                            });
                         }
                     }
                 }

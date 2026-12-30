@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use seam_atlas::{AtlasSnapshot, SlackShelfAtlas};
 use seam_proto::{
     fnv1a64, split_bulk_s2c, AtlasSlot, BulkAssembler, BulkKind, C2S, S2C, WindowKind, WindowMeta,
-    WindowMetaPatch,
+    WindowMetaPatch, WindowStateAction,
 };
 use x11rb::connection::Connection;
 use x11rb::protocol::composite::{self, Redirect};
@@ -47,6 +47,15 @@ struct Atoms {
     xembed_info: Atom,
     motif_wm_hints: Atom,
     net_wm_moveresize: Atom,
+    wm_change_state: Atom,
+    net_wm_state: Atom,
+    net_wm_state_maximized_horz: Atom,
+    net_wm_state_maximized_vert: Atom,
+    net_wm_state_fullscreen: Atom,
+    net_wm_state_hidden: Atom,
+    net_wm_state_above: Atom,
+    net_wm_state_below: Atom,
+    net_wm_state_demands_attention: Atom,
 }
 
 impl Atoms {
@@ -77,6 +86,15 @@ impl Atoms {
             xembed_info: intern(b"_XEMBED_INFO")?,
             motif_wm_hints: intern(b"_MOTIF_WM_HINTS")?,
             net_wm_moveresize: intern(b"_NET_WM_MOVERESIZE")?,
+            wm_change_state: intern(b"WM_CHANGE_STATE")?,
+            net_wm_state: intern(b"_NET_WM_STATE")?,
+            net_wm_state_maximized_horz: intern(b"_NET_WM_STATE_MAXIMIZED_HORZ")?,
+            net_wm_state_maximized_vert: intern(b"_NET_WM_STATE_MAXIMIZED_VERT")?,
+            net_wm_state_fullscreen: intern(b"_NET_WM_STATE_FULLSCREEN")?,
+            net_wm_state_hidden: intern(b"_NET_WM_STATE_HIDDEN")?,
+            net_wm_state_above: intern(b"_NET_WM_STATE_ABOVE")?,
+            net_wm_state_below: intern(b"_NET_WM_STATE_BELOW")?,
+            net_wm_state_demands_attention: intern(b"_NET_WM_STATE_DEMANDS_ATTENTION")?,
         })
     }
 }
@@ -93,6 +111,8 @@ struct TrackedWindow {
     pixmap: Option<(Pixmap, u16, u16)>,
     icon: Option<(u16, u16, Vec<u8>)>,
     has_desktop_icon: bool,
+    /// Tracked EWMH stacking level (-1 = below, 0 = normal, 1 = above) to avoid races on TOGGLE.
+    window_level: i8,
     dirty: bool,
     last_capture: Instant,
 }
@@ -125,6 +145,8 @@ pub struct X11CompositeSource {
     damage_to_win: HashMap<damage::Damage, u32>,
     last_pointer: HashMap<u32, (f32, f32)>,
     client_resize_until: HashMap<u32, Instant>,
+    client_focus_until: HashMap<u32, Instant>,
+    client_state_sync_until: HashMap<u32, Instant>,
     focused_window: Option<u32>,
     clip_rx: Receiver<ClipboardEvent>,
     clip_set_tx: Sender<ClipboardCmd>,
@@ -260,6 +282,8 @@ impl X11CompositeSource {
             damage_to_win: HashMap::new(),
             last_pointer: HashMap::new(),
             client_resize_until: HashMap::new(),
+            client_focus_until: HashMap::new(),
+            client_state_sync_until: HashMap::new(),
             focused_window: None,
             clip_rx,
             clip_set_tx,
@@ -469,6 +493,12 @@ impl X11CompositeSource {
             (None, false)
         };
 
+        let (initial_actions, window_level) = if !attr.override_redirect {
+            self.initial_window_state_actions(client_win)
+        } else {
+            (Vec::new(), 0)
+        };
+
         events.push(S2C::WindowCreate(meta.clone()));
         if let Some((iw, ih, ref rgba)) = icon {
             events.push(S2C::WindowIcon {
@@ -476,6 +506,12 @@ impl X11CompositeSource {
                 width: iw,
                 height: ih,
                 rgba: rgba.clone(),
+            });
+        }
+        for action in initial_actions {
+            events.push(S2C::WindowState {
+                win_id: xwin,
+                action,
             });
         }
         if !attr.override_redirect {
@@ -495,11 +531,45 @@ impl X11CompositeSource {
                 pixmap: None,
                 icon,
                 has_desktop_icon,
+                window_level,
                 dirty: true,
                 last_capture: now - Duration::from_secs(1),
             },
         );
         layout_changed
+    }
+
+    fn read_net_wm_states(&self, xwin: Window) -> Vec<Atom> {
+        self.conn
+            .get_property(false, xwin, self.atoms.net_wm_state, AtomEnum::ATOM, 0, 32)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().map(|it| it.collect()))
+            .unwrap_or_default()
+    }
+
+    fn initial_window_state_actions(&self, client_win: Window) -> (Vec<WindowStateAction>, i8) {
+        let states = self.read_net_wm_states(client_win);
+        let mut actions = Vec::new();
+        let is_fs = states.contains(&self.atoms.net_wm_state_fullscreen);
+        let is_max = states.contains(&self.atoms.net_wm_state_maximized_horz)
+            || states.contains(&self.atoms.net_wm_state_maximized_vert);
+        let level = if states.contains(&self.atoms.net_wm_state_above) {
+            1
+        } else if states.contains(&self.atoms.net_wm_state_below) {
+            -1
+        } else {
+            0
+        };
+        if level != 0 {
+            actions.push(WindowStateAction::SetLevel(level));
+        }
+        if is_fs {
+            actions.push(WindowStateAction::SetFullscreen(Some(true)));
+        } else if is_max {
+            actions.push(WindowStateAction::SetMaximized(Some(true)));
+        }
+        (actions, level)
     }
 
     fn has_wm_state(&self, xwin: Window) -> bool {
@@ -594,6 +664,9 @@ impl X11CompositeSource {
             let _ = self.conn.free_pixmap(pix);
         }
         self.last_pointer.remove(&xwin);
+        self.client_resize_until.remove(&xwin);
+        self.client_focus_until.remove(&xwin);
+        self.client_state_sync_until.remove(&xwin);
         tracing::info!("X11 window removed: id=0x{xwin:x} title={:?}", tw.meta.title);
         events.push(S2C::WindowDestroy { win_id: xwin });
         self.atlas.hide_window(xwin, now)
@@ -1158,6 +1231,8 @@ impl X11CompositeSource {
         let _ = self
             .conn
             .set_input_focus(InputFocus::PARENT, focus_target, x11rb::CURRENT_TIME);
+        self.client_focus_until
+            .insert(xwin, Instant::now() + Duration::from_millis(300));
         let active_ev = ClientMessageEvent::new(
             32,
             focus_target,
@@ -1251,6 +1326,12 @@ impl WindowSource for X11CompositeSource {
                         height: ih,
                         rgba: rgba.clone(),
                     });
+                }
+                if !tw.override_redirect {
+                    let (actions, _) = self.initial_window_state_actions(tw.client_win);
+                    for action in actions {
+                        msgs.push(S2C::WindowState { win_id: id, action });
+                    }
                 }
             }
         }
@@ -1430,45 +1511,195 @@ impl WindowSource for X11CompositeSource {
                     }
                 }
                 Event::ClientMessage(ev) => {
+                    let frame_win = self
+                        .client_to_frame
+                        .get(&ev.window)
+                        .copied()
+                        .unwrap_or(ev.window);
+                    if !self.windows.contains_key(&frame_win) {
+                        continue;
+                    }
                     if ev.type_ == self.atoms.net_wm_moveresize {
                         let data = ev.data.as_data32();
                         let direction = data[2];
-                        let frame_win = self
-                            .client_to_frame
-                            .get(&ev.window)
-                            .copied()
-                            .unwrap_or(ev.window);
-                        if self.windows.contains_key(&frame_win) {
-                            if direction == 8 {
-                                let _ = xtest::fake_input(
-                                    &self.conn,
-                                    xproto::BUTTON_RELEASE_EVENT,
-                                    1,
-                                    0,
-                                    self.root,
-                                    0,
-                                    0,
-                                    0,
-                                );
-                                let _ = self.conn.flush();
-                                events.push(S2C::WindowStartMove { win_id: frame_win });
-                            } else if direction <= 7 {
-                                let _ = xtest::fake_input(
-                                    &self.conn,
-                                    xproto::BUTTON_RELEASE_EVENT,
-                                    1,
-                                    0,
-                                    self.root,
-                                    0,
-                                    0,
-                                    0,
-                                );
-                                let _ = self.conn.flush();
-                                events.push(S2C::WindowStartResize {
+                        if direction == 8 {
+                            let _ = xtest::fake_input(
+                                &self.conn,
+                                xproto::BUTTON_RELEASE_EVENT,
+                                1,
+                                0,
+                                self.root,
+                                0,
+                                0,
+                                0,
+                            );
+                            let _ = self.conn.flush();
+                            events.push(S2C::WindowStartMove { win_id: frame_win });
+                        } else if direction <= 7 {
+                            let _ = xtest::fake_input(
+                                &self.conn,
+                                xproto::BUTTON_RELEASE_EVENT,
+                                1,
+                                0,
+                                self.root,
+                                0,
+                                0,
+                                0,
+                            );
+                            let _ = self.conn.flush();
+                            events.push(S2C::WindowStartResize {
+                                win_id: frame_win,
+                                direction: direction as u8,
+                            });
+                        }
+                    } else if ev.type_ == self.atoms.wm_change_state {
+                        let state = ev.data.as_data32()[0];
+                        if state == 3 {
+                            // ICCCM IconicState -> minimize native client window.
+                            events.push(S2C::WindowState {
+                                win_id: frame_win,
+                                action: WindowStateAction::SetMinimized(true),
+                            });
+                        } else if state == 1 {
+                            events.push(S2C::WindowState {
+                                win_id: frame_win,
+                                action: WindowStateAction::SetMinimized(false),
+                            });
+                        }
+                    } else if ev.type_ == self.atoms.net_active_window {
+                        let source_indication = ev.data.as_data32()[0];
+                        let from_our_client = source_indication == 2
+                            && self
+                                .client_focus_until
+                                .get(&frame_win)
+                                .is_some_and(|&until| now < until);
+                        if !from_our_client {
+                            events.push(S2C::WindowState {
+                                win_id: frame_win,
+                                action: WindowStateAction::Activate,
+                            });
+                        }
+                    } else if ev.type_ == self.atoms.net_wm_state {
+                        let data = ev.data.as_data32();
+                        let source_indication = data[3];
+                        let from_our_sync = source_indication == 2
+                            && self
+                                .client_state_sync_until
+                                .get(&frame_win)
+                                .is_some_and(|&until| now < until);
+                        if from_our_sync {
+                            continue;
+                        }
+                        let action = data[0];
+                        let p1 = data[1];
+                        let p2 = data[2];
+                        let is_max = |a: Atom| {
+                            a == self.atoms.net_wm_state_maximized_horz
+                                || a == self.atoms.net_wm_state_maximized_vert
+                        };
+                        let has_max = is_max(p1) || is_max(p2);
+                        let has_fs = p1 == self.atoms.net_wm_state_fullscreen
+                            || p2 == self.atoms.net_wm_state_fullscreen;
+                        let has_hidden = p1 == self.atoms.net_wm_state_hidden
+                            || p2 == self.atoms.net_wm_state_hidden;
+                        let has_above = p1 == self.atoms.net_wm_state_above
+                            || p2 == self.atoms.net_wm_state_above;
+                        let has_below = p1 == self.atoms.net_wm_state_below
+                            || p2 == self.atoms.net_wm_state_below;
+                        let has_attention = p1 == self.atoms.net_wm_state_demands_attention
+                            || p2 == self.atoms.net_wm_state_demands_attention;
+
+                        if has_max {
+                            let maximized = match action {
+                                0 => {
+                                    // If only one of HORZ/VERT was removed, check whether the
+                                    // other remains active on _NET_WM_STATE before unmaximizing.
+                                    let removing_both = is_max(p1) && is_max(p2) && p1 != p2;
+                                    let other_max_remains = if removing_both {
+                                        false
+                                    } else {
+                                        self.read_net_wm_states(ev.window)
+                                            .into_iter()
+                                            .any(|a| a != p1 && a != p2 && is_max(a))
+                                    };
+                                    if other_max_remains {
+                                        None
+                                    } else {
+                                        Some(Some(false))
+                                    }
+                                }
+                                1 => Some(Some(true)),
+                                2 => Some(None),
+                                _ => None,
+                            };
+                            if let Some(maximized) = maximized {
+                                events.push(S2C::WindowState {
                                     win_id: frame_win,
-                                    direction: direction as u8,
+                                    action: WindowStateAction::SetMaximized(maximized),
                                 });
                             }
+                        }
+                        if has_fs {
+                            let fullscreen = match action {
+                                0 => Some(Some(false)),
+                                1 => Some(Some(true)),
+                                2 => Some(None),
+                                _ => None,
+                            };
+                            if let Some(fullscreen) = fullscreen {
+                                events.push(S2C::WindowState {
+                                    win_id: frame_win,
+                                    action: WindowStateAction::SetFullscreen(fullscreen),
+                                });
+                            }
+                        }
+                        if has_hidden {
+                            if action == 1 {
+                                events.push(S2C::WindowState {
+                                    win_id: frame_win,
+                                    action: WindowStateAction::SetMinimized(true),
+                                });
+                            } else if action == 0 {
+                                events.push(S2C::WindowState {
+                                    win_id: frame_win,
+                                    action: WindowStateAction::SetMinimized(false),
+                                });
+                            }
+                        }
+                        if has_above || has_below {
+                            if let Some(tw) = self.windows.get_mut(&frame_win) {
+                                let mut new_level = tw.window_level;
+                                for prop in [p1, p2] {
+                                    if prop == self.atoms.net_wm_state_above {
+                                        new_level = match action {
+                                            0 => if new_level == 1 { 0 } else { new_level },
+                                            1 => 1,
+                                            2 => if new_level == 1 { 0 } else { 1 },
+                                            _ => new_level,
+                                        };
+                                    } else if prop == self.atoms.net_wm_state_below {
+                                        new_level = match action {
+                                            0 => if new_level == -1 { 0 } else { new_level },
+                                            1 => -1,
+                                            2 => if new_level == -1 { 0 } else { -1 },
+                                            _ => new_level,
+                                        };
+                                    }
+                                }
+                                if new_level != tw.window_level {
+                                    tw.window_level = new_level;
+                                    events.push(S2C::WindowState {
+                                        win_id: frame_win,
+                                        action: WindowStateAction::SetLevel(new_level),
+                                    });
+                                }
+                            }
+                        }
+                        if has_attention && action == 1 {
+                            events.push(S2C::WindowState {
+                                win_id: frame_win,
+                                action: WindowStateAction::RequestAttention(false),
+                            });
                         }
                     }
                 }
@@ -1776,6 +2007,64 @@ impl WindowSource for X11CompositeSource {
             }
             C2S::WindowClose { win_id } => {
                 self.send_wm_delete(win_id);
+            }
+            C2S::WindowStateSync {
+                win_id,
+                maximized,
+                fullscreen,
+            } => {
+                let Some(client_win) = self.windows.get(&win_id).map(|tw| tw.client_win) else {
+                    return Vec::new();
+                };
+                let states = self.read_net_wm_states(client_win);
+                let cur_max = states.contains(&self.atoms.net_wm_state_maximized_horz)
+                    || states.contains(&self.atoms.net_wm_state_maximized_vert);
+                let cur_fs = states.contains(&self.atoms.net_wm_state_fullscreen);
+                if cur_max != maximized || cur_fs != fullscreen {
+                    self.client_state_sync_until
+                        .insert(win_id, Instant::now() + Duration::from_millis(300));
+                    if cur_max != maximized {
+                        let ev = ClientMessageEvent::new(
+                            32,
+                            client_win,
+                            self.atoms.net_wm_state,
+                            [
+                                if maximized { 1 } else { 0 },
+                                self.atoms.net_wm_state_maximized_horz,
+                                self.atoms.net_wm_state_maximized_vert,
+                                2,
+                                0,
+                            ],
+                        );
+                        let _ = self.conn.send_event(
+                            false,
+                            self.root,
+                            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                            ev,
+                        );
+                    }
+                    if cur_fs != fullscreen {
+                        let ev = ClientMessageEvent::new(
+                            32,
+                            client_win,
+                            self.atoms.net_wm_state,
+                            [
+                                if fullscreen { 1 } else { 0 },
+                                self.atoms.net_wm_state_fullscreen,
+                                0,
+                                2,
+                                0,
+                            ],
+                        );
+                        let _ = self.conn.send_event(
+                            false,
+                            self.root,
+                            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                            ev,
+                        );
+                    }
+                    let _ = self.conn.flush();
+                }
             }
             C2S::ImeCommit { win_id, text } => {
                 if !text.is_empty() {

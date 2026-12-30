@@ -107,6 +107,22 @@ pub struct DisplayInfo {
     pub scale: f32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowStateAction {
+    /// Minimize (`true`) or restore/unminimize (`false`) the local OS window.
+    SetMinimized(bool),
+    /// `Some(true)` = maximize, `Some(false)` = restore/unmaximize, `None` = toggle.
+    SetMaximized(Option<bool>),
+    /// `Some(true)` = borderless fullscreen, `Some(false)` = exit fullscreen, `None` = toggle.
+    SetFullscreen(Option<bool>),
+    /// Window stacking level: `-1` = always on bottom, `0` = normal, `1` = always on top.
+    SetLevel(i8),
+    /// Unminimize (if minimized) and raise/focus the local OS window.
+    Activate,
+    /// Request taskbar/dock user attention (`true` = critical, `false` = informational).
+    RequestAttention(bool),
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum S2C {
     ServerHello {
@@ -191,6 +207,10 @@ pub enum S2C {
         /// EWMH `_NET_WM_MOVERESIZE` direction (0=NW, 1=N, 2=NE, 3=E, 4=SE, 5=S, 6=SW, 7=W).
         direction: u8,
     },
+    WindowState {
+        win_id: u32,
+        action: WindowStateAction,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -266,6 +286,14 @@ pub enum C2S {
     },
     Ping {
         seq: u64,
+    },
+    /// Client notifies server when the local OS window's maximized or fullscreen state changes
+    /// (e.g. via OS shortcuts like Win+Up/Down, Aero Snap, or native titlebar double-click),
+    /// so the remote WM's `_NET_WM_STATE` stays in sync with the client.
+    WindowStateSync {
+        win_id: u32,
+        maximized: bool,
+        fullscreen: bool,
     },
 }
 

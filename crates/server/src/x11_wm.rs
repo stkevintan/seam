@@ -32,6 +32,10 @@ const XEMBED_VERSION: u32 = 0;
 const TRAY_ICON_SIZE: u16 = 32;
 const TRAY_MAX_SLOTS: usize = 16;
 
+const NET_WM_STATE_REMOVE: u32 = 0;
+const NET_WM_STATE_ADD: u32 = 1;
+const NET_WM_STATE_TOGGLE: u32 = 2;
+
 #[derive(Debug, Clone, Copy)]
 struct WmAtoms {
     net_wm_name: Atom,
@@ -44,6 +48,27 @@ struct WmAtoms {
     net_moveresize_window: Atom,
     net_wm_moveresize: Atom,
     net_wm_state: Atom,
+    net_wm_state_maximized_horz: Atom,
+    net_wm_state_maximized_vert: Atom,
+    net_wm_state_fullscreen: Atom,
+    net_wm_state_hidden: Atom,
+    net_wm_state_above: Atom,
+    net_wm_state_below: Atom,
+    net_wm_state_demands_attention: Atom,
+    net_wm_state_skip_taskbar: Atom,
+    net_wm_state_skip_pager: Atom,
+    net_wm_allowed_actions: Atom,
+    net_wm_action_move: Atom,
+    net_wm_action_resize: Atom,
+    net_wm_action_minimize: Atom,
+    net_wm_action_maximize_horz: Atom,
+    net_wm_action_maximize_vert: Atom,
+    net_wm_action_fullscreen: Atom,
+    net_wm_action_above: Atom,
+    net_wm_action_below: Atom,
+    net_wm_action_close: Atom,
+    net_request_frame_extents: Atom,
+    net_frame_extents: Atom,
     net_wm_window_type: Atom,
     type_normal: Atom,
     type_dialog: Atom,
@@ -89,6 +114,27 @@ impl WmAtoms {
             net_moveresize_window: intern(b"_NET_MOVERESIZE_WINDOW")?,
             net_wm_moveresize: intern(b"_NET_WM_MOVERESIZE")?,
             net_wm_state: intern(b"_NET_WM_STATE")?,
+            net_wm_state_maximized_horz: intern(b"_NET_WM_STATE_MAXIMIZED_HORZ")?,
+            net_wm_state_maximized_vert: intern(b"_NET_WM_STATE_MAXIMIZED_VERT")?,
+            net_wm_state_fullscreen: intern(b"_NET_WM_STATE_FULLSCREEN")?,
+            net_wm_state_hidden: intern(b"_NET_WM_STATE_HIDDEN")?,
+            net_wm_state_above: intern(b"_NET_WM_STATE_ABOVE")?,
+            net_wm_state_below: intern(b"_NET_WM_STATE_BELOW")?,
+            net_wm_state_demands_attention: intern(b"_NET_WM_STATE_DEMANDS_ATTENTION")?,
+            net_wm_state_skip_taskbar: intern(b"_NET_WM_STATE_SKIP_TASKBAR")?,
+            net_wm_state_skip_pager: intern(b"_NET_WM_STATE_SKIP_PAGER")?,
+            net_wm_allowed_actions: intern(b"_NET_WM_ALLOWED_ACTIONS")?,
+            net_wm_action_move: intern(b"_NET_WM_ACTION_MOVE")?,
+            net_wm_action_resize: intern(b"_NET_WM_ACTION_RESIZE")?,
+            net_wm_action_minimize: intern(b"_NET_WM_ACTION_MINIMIZE")?,
+            net_wm_action_maximize_horz: intern(b"_NET_WM_ACTION_MAXIMIZE_HORZ")?,
+            net_wm_action_maximize_vert: intern(b"_NET_WM_ACTION_MAXIMIZE_VERT")?,
+            net_wm_action_fullscreen: intern(b"_NET_WM_ACTION_FULLSCREEN")?,
+            net_wm_action_above: intern(b"_NET_WM_ACTION_ABOVE")?,
+            net_wm_action_below: intern(b"_NET_WM_ACTION_BELOW")?,
+            net_wm_action_close: intern(b"_NET_WM_ACTION_CLOSE")?,
+            net_request_frame_extents: intern(b"_NET_REQUEST_FRAME_EXTENTS")?,
+            net_frame_extents: intern(b"_NET_FRAME_EXTENTS")?,
             net_wm_window_type: intern(b"_NET_WM_WINDOW_TYPE")?,
             type_normal: intern(b"_NET_WM_WINDOW_TYPE_NORMAL")?,
             type_dialog: intern(b"_NET_WM_WINDOW_TYPE_DIALOG")?,
@@ -205,6 +251,27 @@ impl RootlessWm {
             atoms.type_popup_menu,
             atoms.type_tooltip,
             atoms.net_wm_state,
+            atoms.net_wm_state_maximized_horz,
+            atoms.net_wm_state_maximized_vert,
+            atoms.net_wm_state_fullscreen,
+            atoms.net_wm_state_hidden,
+            atoms.net_wm_state_above,
+            atoms.net_wm_state_below,
+            atoms.net_wm_state_demands_attention,
+            atoms.net_wm_state_skip_taskbar,
+            atoms.net_wm_state_skip_pager,
+            atoms.net_wm_allowed_actions,
+            atoms.net_wm_action_move,
+            atoms.net_wm_action_resize,
+            atoms.net_wm_action_minimize,
+            atoms.net_wm_action_maximize_horz,
+            atoms.net_wm_action_maximize_vert,
+            atoms.net_wm_action_fullscreen,
+            atoms.net_wm_action_above,
+            atoms.net_wm_action_below,
+            atoms.net_wm_action_close,
+            atoms.net_request_frame_extents,
+            atoms.net_frame_extents,
             atoms.net_close_window,
             atoms.net_moveresize_window,
             atoms.net_wm_moveresize,
@@ -442,6 +509,8 @@ impl RootlessWm {
             self.set_wm_state(xwin, 1);
             self.managed.insert(xwin);
             if !self.is_dock_or_desktop(xwin) {
+                self.publish_allowed_actions(xwin);
+                self.publish_frame_extents(xwin);
                 last_top = Some(xwin);
             }
         }
@@ -496,6 +565,8 @@ impl RootlessWm {
                 self.managed.insert(e.window);
                 self.publish_client_list();
                 if !self.is_dock_or_desktop(e.window) {
+                    self.publish_allowed_actions(e.window);
+                    self.publish_frame_extents(e.window);
                     self.activate_window(e.window);
                 }
                 tracing::debug!("seam-wm mapped window 0x{:x}", e.window);
@@ -580,11 +651,96 @@ impl RootlessWm {
                 }
                 let _ = self.conn.configure_window(ev.window, &aux);
             }
+        } else if ev.type_ == self.atoms.net_wm_state {
+            if ev.window != 0 && ev.window != self.root {
+                let data = ev.data.as_data32();
+                self.handle_net_wm_state(ev.window, data[0], data[1], data[2]);
+            }
+        } else if ev.type_ == self.atoms.net_request_frame_extents {
+            if ev.window != 0 && ev.window != self.root {
+                self.publish_frame_extents(ev.window);
+            }
+        }
+    }
+
+    fn publish_allowed_actions(&self, xwin: Window) {
+        let actions = [
+            self.atoms.net_wm_action_move,
+            self.atoms.net_wm_action_resize,
+            self.atoms.net_wm_action_minimize,
+            self.atoms.net_wm_action_maximize_horz,
+            self.atoms.net_wm_action_maximize_vert,
+            self.atoms.net_wm_action_fullscreen,
+            self.atoms.net_wm_action_above,
+            self.atoms.net_wm_action_below,
+            self.atoms.net_wm_action_close,
+        ];
+        let _ = self.conn.change_property32(
+            PropMode::REPLACE,
+            xwin,
+            self.atoms.net_wm_allowed_actions,
+            AtomEnum::ATOM,
+            &actions,
+        );
+    }
+
+    fn publish_frame_extents(&self, xwin: Window) {
+        let _ = self.conn.change_property32(
+            PropMode::REPLACE,
+            xwin,
+            self.atoms.net_frame_extents,
+            AtomEnum::CARDINAL,
+            &[0, 0, 0, 0],
+        );
+    }
+
+    fn handle_net_wm_state(&self, xwin: Window, action: u32, prop1: Atom, prop2: Atom) {
+        // Intentionally omit _NET_WM_STATE_HIDDEN: in Seam rootless mode, keeping the X11 window
+        // mapped while minimizing the local OS window prevents UnmapNotify from tearing down the
+        // local window and keeps it paint-ready on restore.
+        let supported = [
+            self.atoms.net_wm_state_maximized_horz,
+            self.atoms.net_wm_state_maximized_vert,
+            self.atoms.net_wm_state_fullscreen,
+            self.atoms.net_wm_state_above,
+            self.atoms.net_wm_state_below,
+            self.atoms.net_wm_state_demands_attention,
+            self.atoms.net_wm_state_skip_taskbar,
+            self.atoms.net_wm_state_skip_pager,
+        ];
+        let mut states: Vec<Atom> = self
+            .conn
+            .get_property(false, xwin, self.atoms.net_wm_state, AtomEnum::ATOM, 0, 32)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().map(|it| it.collect()))
+            .unwrap_or_default();
+        if apply_net_wm_state_action(
+            &mut states,
+            action,
+            prop1,
+            prop2,
+            &supported,
+            (self.atoms.net_wm_state_above, self.atoms.net_wm_state_below),
+        ) {
+            let _ = self.conn.change_property32(
+                PropMode::REPLACE,
+                xwin,
+                self.atoms.net_wm_state,
+                AtomEnum::ATOM,
+                &states,
+            );
         }
     }
 
     fn activate_window(&mut self, xwin: Window) {
         self.active = Some(xwin);
+        self.handle_net_wm_state(
+            xwin,
+            NET_WM_STATE_REMOVE,
+            self.atoms.net_wm_state_demands_attention,
+            0,
+        );
         let _ = self.conn.configure_window(
             xwin,
             &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
@@ -826,6 +982,69 @@ fn tray_slot_x(slot: usize) -> i16 {
     (slot as i16).saturating_mul(TRAY_ICON_SIZE as i16)
 }
 
+fn apply_net_wm_state_action(
+    states: &mut Vec<Atom>,
+    action: u32,
+    prop1: Atom,
+    prop2: Atom,
+    supported: &[Atom],
+    above_below: (Atom, Atom),
+) -> bool {
+    let (above, below) = above_below;
+    let mut changed = false;
+    for prop in [prop1, prop2] {
+        if prop == 0 || !supported.contains(&prop) {
+            continue;
+        }
+        let present = states.contains(&prop);
+        let added = match action {
+            NET_WM_STATE_REMOVE => {
+                if present {
+                    states.retain(|&a| a != prop);
+                    changed = true;
+                }
+                false
+            }
+            NET_WM_STATE_ADD => {
+                if !present {
+                    states.push(prop);
+                    changed = true;
+                }
+                true
+            }
+            NET_WM_STATE_TOGGLE => {
+                if present {
+                    states.retain(|&a| a != prop);
+                    changed = true;
+                    false
+                } else {
+                    states.push(prop);
+                    changed = true;
+                    true
+                }
+            }
+            _ => false,
+        };
+        if added {
+            // _NET_WM_STATE_ABOVE and _NET_WM_STATE_BELOW are mutually exclusive per EWMH.
+            let opposite = if prop == above && below != 0 {
+                Some(below)
+            } else if prop == below && above != 0 {
+                Some(above)
+            } else {
+                None
+            };
+            if let Some(opp) = opposite {
+                if states.contains(&opp) {
+                    states.retain(|&a| a != opp);
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
 fn build_configure_aux_from_request(ev: &ConfigureRequestEvent) -> ConfigureWindowAux {
     build_configure_aux(
         ev.value_mask,
@@ -894,7 +1113,10 @@ pub fn spawn_rootless_wm(
 
 #[cfg(test)]
 mod tests {
-    use super::{build_configure_aux, compute_tray_dock_geometry, tray_slot_x};
+    use super::{
+        apply_net_wm_state_action, build_configure_aux, compute_tray_dock_geometry, tray_slot_x,
+        NET_WM_STATE_ADD, NET_WM_STATE_REMOVE, NET_WM_STATE_TOGGLE,
+    };
     use x11rb::protocol::xproto::{ConfigWindow, StackMode};
 
     #[test]
@@ -920,5 +1142,77 @@ mod tests {
         assert_eq!(compute_tray_dock_geometry(320, 240), (0, 208, 320, 32));
         assert_eq!(tray_slot_x(0), 0);
         assert_eq!(tray_slot_x(3), 96);
+    }
+
+    #[test]
+    fn net_wm_state_action_adds_toggles_removes_and_keeps_above_below_exclusive() {
+        let supported = [10, 11, 12, 13, 14];
+        let above_below = (13, 14);
+        let mut states = Vec::new();
+        assert!(apply_net_wm_state_action(
+            &mut states,
+            NET_WM_STATE_ADD,
+            10,
+            11,
+            &supported,
+            above_below,
+        ));
+        assert_eq!(states, vec![10, 11]);
+        // Unsupported or zero atoms are ignored.
+        assert!(!apply_net_wm_state_action(
+            &mut states,
+            NET_WM_STATE_ADD,
+            99,
+            0,
+            &supported,
+            above_below,
+        ));
+        // Toggle removes both maximized atoms.
+        assert!(apply_net_wm_state_action(
+            &mut states,
+            NET_WM_STATE_TOGGLE,
+            10,
+            11,
+            &supported,
+            above_below,
+        ));
+        assert!(states.is_empty());
+        // Toggle adds them back, then REMOVE clears one.
+        assert!(apply_net_wm_state_action(
+            &mut states,
+            NET_WM_STATE_TOGGLE,
+            10,
+            11,
+            &supported,
+            above_below,
+        ));
+        assert!(apply_net_wm_state_action(
+            &mut states,
+            NET_WM_STATE_REMOVE,
+            10,
+            0,
+            &supported,
+            above_below,
+        ));
+        assert_eq!(states, vec![11]);
+        // ABOVE and BELOW are mutually exclusive.
+        assert!(apply_net_wm_state_action(
+            &mut states,
+            NET_WM_STATE_ADD,
+            13,
+            0,
+            &supported,
+            above_below,
+        ));
+        assert_eq!(states, vec![11, 13]);
+        assert!(apply_net_wm_state_action(
+            &mut states,
+            NET_WM_STATE_ADD,
+            14,
+            0,
+            &supported,
+            above_below,
+        ));
+        assert_eq!(states, vec![11, 14]);
     }
 }
