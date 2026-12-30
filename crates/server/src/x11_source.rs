@@ -1756,6 +1756,8 @@ impl WindowSource for X11CompositeSource {
                 if clamped_w == scaled_w && clamped_h == scaled_h {
                     self.client_resize_until
                         .insert(win_id, Instant::now() + Duration::from_millis(600));
+                } else {
+                    self.client_resize_until.remove(&win_id);
                 }
                 let mut aux = ConfigureWindowAux::new().width(w).height(h);
                 if let Some(tw) = self.windows.get(&win_id) {
