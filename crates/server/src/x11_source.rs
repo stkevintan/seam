@@ -763,6 +763,30 @@ impl X11CompositeSource {
         parse_net_wm_icon(&words)
     }
 
+    fn read_wm_size_limits(&self, xwin: Window) -> WmSizeLimits {
+        let Ok(cookie) = self.conn.get_property(
+            false,
+            xwin,
+            AtomEnum::WM_NORMAL_HINTS,
+            AtomEnum::WM_SIZE_HINTS,
+            0,
+            18,
+        ) else {
+            return WmSizeLimits::default();
+        };
+        let Ok(reply) = cookie.reply() else {
+            return WmSizeLimits::default();
+        };
+        if reply.format != 32 {
+            return WmSizeLimits::default();
+        }
+        let Some(iter) = reply.value32() else {
+            return WmSizeLimits::default();
+        };
+        let words: Vec<u32> = iter.collect();
+        parse_wm_normal_hints(&words)
+    }
+
     fn has_xembed_info(&self, xwin: Window) -> bool {
         let Ok(cookie) = self.conn.get_property(
             false,
@@ -1695,18 +1719,44 @@ impl WindowSource for X11CompositeSource {
                 let max_h = ah.min(self.screen_h).max(48);
                 let scaled_w = (req_w as f32 * self.scale).round().clamp(1.0, u16::MAX as f32) as u16;
                 let scaled_h = (req_h as f32 * self.scale).round().clamp(1.0, u16::MAX as f32) as u16;
-                let w = scaled_w.clamp(64, max_w) as u32;
-                let h = scaled_h.clamp(48, max_h) as u32;
+                let client_win = self
+                    .windows
+                    .get(&win_id)
+                    .map(|tw| tw.client_win)
+                    .unwrap_or(win_id);
+                let limits = self.read_wm_size_limits(client_win);
+                let (clamped_w, clamped_h) =
+                    clamp_resize_to_hints(scaled_w, scaled_h, max_w, max_h, limits);
+                let w = clamped_w as u32;
+                let h = clamped_h as u32;
                 tracing::info!(
-                    "C2S::WindowResize win=0x{:x} req={}x{} -> clamp={}x{}",
+                    "C2S::WindowResize win=0x{:x} req={}x{} -> clamp={}x{} (limits={:?})",
                     win_id,
                     req_w,
                     req_h,
                     w,
-                    h
+                    h,
+                    limits
                 );
-                self.client_resize_until
-                    .insert(win_id, Instant::now() + Duration::from_millis(600));
+                let cur_dims = self.windows.get(&win_id).map(|tw| (tw.meta.w, tw.meta.h));
+                if cur_dims == Some((clamped_w, clamped_h)) {
+                    if clamped_w != scaled_w || clamped_h != scaled_h {
+                        return vec![S2C::WindowUpdate(WindowMetaPatch {
+                            win_id,
+                            rel_x: None,
+                            rel_y: None,
+                            w: Some(clamped_w),
+                            h: Some(clamped_h),
+                            scale: None,
+                            title: None,
+                        })];
+                    }
+                    return Vec::new();
+                }
+                if clamped_w == scaled_w && clamped_h == scaled_h {
+                    self.client_resize_until
+                        .insert(win_id, Instant::now() + Duration::from_millis(600));
+                }
                 let mut aux = ConfigureWindowAux::new().width(w).height(h);
                 if let Some(tw) = self.windows.get(&win_id) {
                     if !tw.override_redirect {
@@ -2496,9 +2546,9 @@ fn lookup_desktop_icon(wm_class: &str) -> Option<(u16, u16, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        downscale_rgba, is_xembed_tray_dimensions, parse_desktop_icon_entry,
-        parse_motif_wm_hints_decorated, parse_net_wm_icon, percent_encode_file_uri,
-        scale_x11_offset,
+        clamp_resize_to_hints, downscale_rgba, is_xembed_tray_dimensions,
+        parse_desktop_icon_entry, parse_motif_wm_hints_decorated, parse_net_wm_icon,
+        parse_wm_normal_hints, percent_encode_file_uri, scale_x11_offset, WmSizeLimits,
     };
     use std::path::Path;
 
@@ -2585,6 +2635,107 @@ mod tests {
         assert!(!is_xembed_tray_dimensions(75, 36));
         assert!(!is_xembed_tray_dimensions(1376, 1000));
     }
+
+    #[test]
+    fn wm_normal_hints_clamps_fixed_and_min_size_windows() {
+        // Fixed-size WeChat login dialog: PMinSize | PMaxSize = 438x594
+        let words = [0x30, 0, 0, 0, 0, 438, 594, 438, 594];
+        let limits = parse_wm_normal_hints(&words);
+        assert_eq!(
+            limits,
+            WmSizeLimits {
+                min_w: Some(438),
+                min_h: Some(594),
+                max_w: Some(438),
+                max_h: Some(594),
+            }
+        );
+        // Transient minimize resize (161x48) must snap back to 438x594
+        assert_eq!(
+            clamp_resize_to_hints(161, 48, 3840, 2160, limits),
+            (438, 594)
+        );
+        // Oversized request also stays at 438x594
+        assert_eq!(
+            clamp_resize_to_hints(1920, 1080, 3840, 2160, limits),
+            (438, 594)
+        );
+        // Resizable window without hints uses fallback 64x48..max bounds
+        assert_eq!(
+            clamp_resize_to_hints(20, 10, 3840, 2160, WmSizeLimits::default()),
+            (64, 48)
+        );
+        // Malformed hints where max < min never panic and honor min
+        let bad = WmSizeLimits {
+            min_w: Some(500),
+            min_h: Some(400),
+            max_w: Some(300),
+            max_h: Some(200),
+        };
+        assert_eq!(clamp_resize_to_hints(100, 100, 3840, 2160, bad), (500, 400));
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct WmSizeLimits {
+    min_w: Option<u16>,
+    min_h: Option<u16>,
+    max_w: Option<u16>,
+    max_h: Option<u16>,
+}
+
+/// Parse ICCCM `WM_NORMAL_HINTS` (`WM_SIZE_HINTS` 32-bit array) for `PMinSize` / `PMaxSize`.
+fn parse_wm_normal_hints(words: &[u32]) -> WmSizeLimits {
+    const P_MIN_SIZE: u32 = 1 << 4;
+    const P_MAX_SIZE: u32 = 1 << 5;
+    let Some(&flags) = words.first() else {
+        return WmSizeLimits::default();
+    };
+    let mut limits = WmSizeLimits::default();
+    if (flags & P_MIN_SIZE) != 0 && words.len() >= 7 {
+        let mw = words[5] as i32;
+        let mh = words[6] as i32;
+        if mw > 0 {
+            limits.min_w = Some(mw.min(u16::MAX as i32) as u16);
+        }
+        if mh > 0 {
+            limits.min_h = Some(mh.min(u16::MAX as i32) as u16);
+        }
+    }
+    if (flags & P_MAX_SIZE) != 0 && words.len() >= 9 {
+        let mw = words[7] as i32;
+        let mh = words[8] as i32;
+        if mw > 0 {
+            limits.max_w = Some(mw.min(u16::MAX as i32) as u16);
+        }
+        if mh > 0 {
+            limits.max_h = Some(mh.min(u16::MAX as i32) as u16);
+        }
+    }
+    limits
+}
+
+/// Clamp a client resize request to both atlas/screen bounds and the window's `WM_NORMAL_HINTS`.
+fn clamp_resize_to_hints(
+    req_w: u16,
+    req_h: u16,
+    max_bound_w: u16,
+    max_bound_h: u16,
+    limits: WmSizeLimits,
+) -> (u16, u16) {
+    let min_w = limits.min_w.unwrap_or(64).clamp(1, max_bound_w);
+    let min_h = limits.min_h.unwrap_or(48).clamp(1, max_bound_h);
+    let max_w = limits
+        .max_w
+        .map(|m| m.min(max_bound_w))
+        .unwrap_or(max_bound_w)
+        .max(min_w);
+    let max_h = limits
+        .max_h
+        .map(|m| m.min(max_bound_h))
+        .unwrap_or(max_bound_h)
+        .max(min_h);
+    (req_w.clamp(min_w, max_w), req_h.clamp(min_h, max_h))
 }
 
 /// Real XEmbed system tray icons are small (typically 16..64px); filter out 1x1 helpers

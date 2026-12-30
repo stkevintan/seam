@@ -307,7 +307,7 @@ impl SeamApp {
                     self.update_toplevel_max_size(patch.win_id);
                 }
                 if let Some(win) = self.windows_by_remote.get(&patch.win_id) {
-                    if size_or_scale_changed {
+                    if size_or_scale_changed && win.is_minimized() != Some(true) {
                         if let Some(target) = target_size {
                             let recently_dragged = self
                                 .last_local_resize
@@ -988,6 +988,11 @@ impl ApplicationHandler for SeamApp {
                     }
                 }
                 if let Some(win) = self.windows_by_remote.get(&remote_id) {
+                    // Windows emits a small transient WM_SIZE (e.g. 160x28) when minimizing a
+                    // window; never forward minimized sizes to the remote X11/Wayland server.
+                    if win.is_minimized() == Some(true) {
+                        return;
+                    }
                     let scale = win.scale_factor();
                     let native_px = self
                         .meta_by_remote
