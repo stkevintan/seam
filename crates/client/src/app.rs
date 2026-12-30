@@ -1422,7 +1422,7 @@ impl SeamApp {
                 let item = MenuItem::new(&app.name, !self.disconnected, None);
                 actions.insert(
                     item.id().clone(),
-                    ManagerMenuAction::LaunchApp(app.desktop_id.clone()),
+                    ManagerMenuAction::LaunchApp(app.id.clone()),
                 );
                 let _ = launch_sub.append(&item);
             }
@@ -1508,9 +1508,9 @@ impl SeamApp {
                             .send_reliable(C2S::WindowForceClose { win_id: wid });
                     }
                 }
-                ManagerMenuAction::LaunchApp(desktop_id) => {
-                    tracing::info!("launching remote app via Seam tray: {desktop_id}");
-                    self.conn.send_reliable(C2S::LaunchApp { desktop_id });
+                ManagerMenuAction::LaunchApp(app_id) => {
+                    tracing::info!("launching remote app via Seam tray: {app_id}");
+                    self.conn.send_reliable(C2S::LaunchApp { id: app_id });
                 }
                 ManagerMenuAction::RefreshApps => {
                     self.conn.send_reliable(C2S::RequestAppList);
