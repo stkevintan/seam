@@ -69,6 +69,10 @@ struct SeamApp {
     last_cursor: HashMap<u32, (f32, f32)>,
     /// Last left-click logical position per window so the OS IME candidate box stays anchored.
     last_click_pos: HashMap<u32, (f32, f32)>,
+    /// Remote windows where the primary (left) mouse button is currently held down.
+    /// Guards OS `drag_window` / `drag_resize_window` so late async `WindowStartMove`
+    /// messages after a quick click release never trap Windows in a modal move loop.
+    left_button_down: HashSet<u32>,
     /// Server-reported IME caret rectangle per window (takes precedence over `last_click_pos`).
     ime_cursor_rect: HashMap<u32, Rect>,
     /// True while the OS IME has an active preedit composition string (suppresses raw pinyin KeyEvents).
@@ -117,6 +121,7 @@ impl SeamApp {
             last_resize_flush: Instant::now() - Duration::from_secs(1),
             last_cursor: HashMap::new(),
             last_click_pos: HashMap::new(),
+            left_button_down: HashSet::new(),
             ime_cursor_rect: HashMap::new(),
             ime_composing: false,
             suppressed_keys: HashSet::new(),
@@ -344,6 +349,7 @@ impl SeamApp {
                 self.pending_resize.remove(&win_id);
                 self.last_cursor.remove(&win_id);
                 self.last_click_pos.remove(&win_id);
+                self.left_button_down.remove(&win_id);
                 self.ime_cursor_rect.remove(&win_id);
                 if let Some(win) = self.windows_by_remote.remove(&win_id) {
                     self.remote_by_winit.remove(&win.id());
@@ -490,19 +496,24 @@ impl SeamApp {
                 }
             }
             S2C::WindowStartMove { win_id } => {
-                if let Some(win) = self.windows_by_remote.get(&win_id) {
-                    if let Err(e) = win.drag_window() {
-                        tracing::debug!("drag_window(0x{win_id:x}) failed: {e}");
+                if self.left_button_down.remove(&win_id) {
+                    if let Some(win) = self.windows_by_remote.get(&win_id) {
+                        if let Err(e) = win.drag_window() {
+                            tracing::debug!("drag_window(0x{win_id:x}) failed: {e}");
+                        }
                     }
                 }
             }
             S2C::WindowStartResize { win_id, direction } => {
-                if let (Some(win), Some(dir)) = (
-                    self.windows_by_remote.get(&win_id),
-                    ewmh_resize_direction(direction),
-                ) {
-                    if let Err(e) = win.drag_resize_window(dir) {
-                        tracing::debug!("drag_resize_window(0x{win_id:x}, {dir:?}) failed: {e}");
+                if let Some(dir) = ewmh_resize_direction(direction) {
+                    if self.left_button_down.remove(&win_id) {
+                        if let Some(win) = self.windows_by_remote.get(&win_id) {
+                            if let Err(e) = win.drag_resize_window(dir) {
+                                tracing::debug!(
+                                    "drag_resize_window(0x{win_id:x}, {dir:?}) failed: {e}"
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -767,6 +778,7 @@ impl SeamApp {
         self.ime_composing = false;
         self.ime_cursor_rect.clear();
         self.last_click_pos.clear();
+        self.left_button_down.clear();
         #[cfg(windows)]
         {
             self.tray_icons.clear();
@@ -1103,6 +1115,16 @@ impl ApplicationHandler for SeamApp {
                 });
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if button == MouseButton::Left {
+                    match state {
+                        ElementState::Pressed => {
+                            self.left_button_down.insert(remote_id);
+                        }
+                        ElementState::Released => {
+                            self.left_button_down.remove(&remote_id);
+                        }
+                    }
+                }
                 let btn = match button {
                     MouseButton::Left => 1,
                     MouseButton::Right => 2,
@@ -1184,6 +1206,7 @@ impl ApplicationHandler for SeamApp {
                     self.ime_composing = false;
                     self.suppressed_keys.clear();
                     self.modifiers = ModifiersState::empty();
+                    self.left_button_down.remove(&remote_id);
                 }
                 self.conn.send(C2S::WindowFocus {
                     win_id: remote_id,

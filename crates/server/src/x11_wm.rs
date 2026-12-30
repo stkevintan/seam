@@ -34,6 +34,7 @@ struct WmAtoms {
     net_client_list_stacking: Atom,
     net_close_window: Atom,
     net_moveresize_window: Atom,
+    net_wm_moveresize: Atom,
     net_wm_state: Atom,
     net_wm_window_type: Atom,
     type_normal: Atom,
@@ -71,6 +72,7 @@ impl WmAtoms {
             net_client_list_stacking: intern(b"_NET_CLIENT_LIST_STACKING")?,
             net_close_window: intern(b"_NET_CLOSE_WINDOW")?,
             net_moveresize_window: intern(b"_NET_MOVERESIZE_WINDOW")?,
+            net_wm_moveresize: intern(b"_NET_WM_MOVERESIZE")?,
             net_wm_state: intern(b"_NET_WM_STATE")?,
             net_wm_window_type: intern(b"_NET_WM_WINDOW_TYPE")?,
             type_normal: intern(b"_NET_WM_WINDOW_TYPE_NORMAL")?,
@@ -181,6 +183,7 @@ impl RootlessWm {
             atoms.net_wm_state,
             atoms.net_close_window,
             atoms.net_moveresize_window,
+            atoms.net_wm_moveresize,
         ];
         let _ = conn.change_property32(
             PropMode::REPLACE,
