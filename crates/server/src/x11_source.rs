@@ -2619,7 +2619,7 @@ fn percent_encode_file_uri(path: &std::path::Path) -> String {
 /// Parse an EWMH `_NET_WM_ICON` CARDINAL array (`[w, h, ARGB...]...`) into `(width, height, RGBA)`.
 /// Prefers the largest icon within `64x64` (keeps control-channel messages well under the 64 KiB
 /// SCTP limit); if all candidates exceed `64x64`, downscales the smallest candidate `<= 512x512`.
-fn parse_net_wm_icon(words: &[u32]) -> Option<(u16, u16, Vec<u8>)> {
+pub(crate) fn parse_net_wm_icon(words: &[u32]) -> Option<(u16, u16, Vec<u8>)> {
     const MAX_OUT: usize = 64;
     const MAX_IN: usize = 512;
 
