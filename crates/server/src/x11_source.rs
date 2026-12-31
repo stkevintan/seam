@@ -8,8 +8,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use seam_atlas::{AtlasSnapshot, SlackShelfAtlas};
-use seam_proto::{
+use wlcast_atlas::{AtlasSnapshot, SlackShelfAtlas};
+use wlcast_proto::{
     fnv1a64, split_bulk_s2c, AtlasSlot, BulkAssembler, BulkKind, C2S, S2C, WindowKind, WindowMeta,
     WindowMetaPatch, WindowStateAction,
 };

@@ -3,8 +3,9 @@ resolver = "2"
 members = [
     "crates/proto",
     "crates/atlas",
+    "crates/core",
     "crates/server",
-    "crates/client",
+    "crates/cli",
 ]
 
 [workspace.package]

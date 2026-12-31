@@ -1,6 +1,6 @@
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
-use seam_proto::AtlasSlot;
+use wlcast_proto::AtlasSlot;
 
 /// Owned I420 (YUV 4:2:0) frame decoded from an H.264 Access Unit.
 #[derive(Debug, Clone)]

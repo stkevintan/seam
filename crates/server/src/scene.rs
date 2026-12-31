@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use seam_atlas::{AtlasSnapshot, SlackShelfAtlas};
-use seam_proto::{AtlasSlot, C2S, S2C, WindowKind, WindowMeta, WindowMetaPatch};
+use wlcast_atlas::{AtlasSnapshot, SlackShelfAtlas};
+use wlcast_proto::{AtlasSlot, C2S, S2C, WindowKind, WindowMeta, WindowMetaPatch};
 
 use crate::source::WindowSource;
 

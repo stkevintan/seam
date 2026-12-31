@@ -12,10 +12,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Once};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use seam_client::webrtc::{ClientConnection, ClientEvent};
-use seam_proto::{AtlasSlot, WindowStateAction, C2S, S2C};
-use seam_server::url_router::{cli_open_url, UrlRoutingConfig};
-use seam_server::{spawn_server, CaptureMode, ServerConfig};
+use wlcast_core::webrtc::{ClientConnection, ClientEvent};
+use wlcast_proto::{AtlasSlot, WindowStateAction, C2S, S2C};
+use wlcast_server::url_router::{cli_open_url, UrlRoutingConfig};
+use wlcast_server::{spawn_server, CaptureMode, ServerConfig};
 
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,

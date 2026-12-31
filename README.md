@@ -1,34 +1,33 @@
-# seam
+# wlcast
 
-Seamless WebRTC rootless multi-window forwarding in pure Rust (`smithay` + `str0m` + `winit` + `wgpu`/`softbuffer`).
+Seamless WebRTC rootless Wayland/XWayland/X11 multi-window streaming in pure Rust (`str0m` + `wayland-server` + `winit` + `wgpu`/`softbuffer`).
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the full architecture, protocol design, GPU/CPU dual-backend renderer, and M0–M4 milestones.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the full architecture, protocol design, and GPU/CPU dual-backend renderer.
 
-## Status: M0 Complete
+## Workspace Crates
 
-M0 implements the full end-to-end WebRTC Atlas + frame-accurate `layout_epoch` sync + dual-backend multi-window client closed loop using synthetic animated windows:
+- `crates/proto` (`wlcast-proto`): Binary `S2C`/`C2S` protocol (`postcard`) + H.264 `user_data_unregistered` SEI `layout_epoch` builder/extractor with RBSP emulation-prevention escaping.
+- `crates/atlas` (`wlcast-atlas`): `SlackShelfAtlas` allocator (64px slack alignment, 16px guard padding, 5s TTL hidden-slot retention, repack + `layout_epoch` bump).
+- `crates/core` (`wlcast-core`): Headless, zero-GUI client engine (`str0m` WebRTC transport, TLS/Bearer signaling, optional `audio` feature, H.264 decoders + `VideoOutputMode::EncodedAnnexB` zero-copy passthrough, and `SessionState` window/epoch state machine) shared by the CLI and native platform apps.
+- `crates/server` (`wlcast-server`): Headless Wayland / XWayland / X11 / Demo server, NVENC / OpenH264 H.264 encoder, `str0m` WebRTC session, and HTTP/HTTPS `POST /offer` signaling.
+- `crates/cli` (`wlcast-cli`, binary `wlcast`): Lightweight cross-platform desktop CLI built on `wlcast-core` + `winit` + `wgpu`/`softbuffer`.
 
-- `crates/proto`: Binary `S2C`/`C2S` protocol (`postcard`) + H.264 `user_data_unregistered` SEI `layout_epoch` builder/extractor with RBSP emulation-prevention escaping.
-- `crates/atlas`: `SlackShelfAtlas` allocator (64px slack alignment, 16px guard padding, 5s TTL hidden-slot retention, repack + `layout_epoch` bump).
-- `crates/server`: Synthetic multi-window animated `DemoScene` (main blue window with click ripple, green resizing window, periodic plum popup), `OpenH264Encoder`, `str0m` WebRTC session, and HTTP `POST /offer` signaling.
-- `crates/client`: `str0m` WebRTC client (4 isolated DataChannels), `OpenH264Decoder`, `winit` multi-window host with 8-slot `epoch` layout ring buffer, and dual renderer backends (`WgpuRenderer` with BT.709 WGSL shader + automatic `SoftbufferRenderer` CPU fallback).
-
-## Quick Start (M0)
+## Quick Start
 
 ```bash
-# Run all unit tests + real WebRTC E2E integration test (no GPU/display required)
-cargo test --no-default-features --workspace
+# Run all unit tests + real WebRTC E2E integration tests
+cargo test --workspace
 
-# Typecheck full workspace including GPU (wgpu) renderer
-cargo check --workspace
+# Verify headless wlcast-core without system audio dependencies
+cargo check -p wlcast-core --no-default-features
 
-# Terminal 1: start the synthetic multi-window server
-cargo run -p seam-server -- --listen 0.0.0.0:8080 --fps 30
+# Terminal 1: start the server
+cargo run -p wlcast-server -- --listen 0.0.0.0:8080 --fps 30
 
-# Terminal 2: launch the native multi-window client (auto GPU -> CPU fallback)
-cargo run -p seam-client -- --server http://127.0.0.1:8080
+# Terminal 2: launch the desktop CLI client (auto GPU -> CPU fallback)
+cargo run -p wlcast-cli -- --server http://127.0.0.1:8080
 
 # Or force CPU software rendering (no GPU required)
-cargo run -p seam-client -- --server http://127.0.0.1:8080 --software
+cargo run -p wlcast-cli -- --server http://127.0.0.1:8080 --software
 ```
 

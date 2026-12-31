@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use seam_proto::AtlasSlot;
+use wlcast_proto::AtlasSlot;
 
 const SLOT_ALIGN: u16 = 64;
 const SLOT_PADDING: u16 = 16;

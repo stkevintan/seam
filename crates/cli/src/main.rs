@@ -1,9 +1,9 @@
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 
-use seam_client::app::{run_gui, ClientUiConfig, ConnectConfig};
-use seam_client::decoder::DecoderKind;
-use seam_client::webrtc::{ClientConnection, ConnectOptions, TlsClientConfig};
+use wlcast_cli::app::{run_gui, ClientUiConfig, ConnectConfig};
+use wlcast_core::decoder::DecoderKind;
+use wlcast_core::webrtc::{ClientConnection, ConnectOptions, TlsClientConfig};
 
 fn main() {
     tracing_subscriber::fmt()
@@ -17,7 +17,10 @@ fn main() {
 
     let mut server_arg = "127.0.0.1:9000".to_string();
     let mut local_ip: Option<IpAddr> = None;
-    let mut auth_token: Option<String> = std::env::var("SEAM_TOKEN").ok().filter(|s| !s.is_empty());
+    let mut auth_token: Option<String> = std::env::var("WLCAST_TOKEN")
+        .or_else(|_| std::env::var("SEAM_TOKEN"))
+        .ok()
+        .filter(|s| !s.is_empty());
     let mut force_software = false;
     let mut use_tls = false;
     let mut tls_ca: Option<PathBuf> = None;
@@ -27,7 +30,9 @@ fn main() {
     let mut exit_when_empty = false;
     let mut local_url_open = true;
     let mut remote_url_domains: Vec<String> = Vec::new();
-    if let Ok(domains) = std::env::var("SEAM_REMOTE_URL_DOMAINS") {
+    if let Ok(domains) = std::env::var("WLCAST_REMOTE_URL_DOMAINS")
+        .or_else(|_| std::env::var("SEAM_REMOTE_URL_DOMAINS"))
+    {
         for d in domains.split(',') {
             let d = d.trim();
             if !d.is_empty() {
@@ -107,11 +112,12 @@ fn main() {
         tls,
         mic_enabled,
         decoder,
+        ..ConnectOptions::default()
     };
 
     let local_ip = local_ip.unwrap_or_else(|| detect_outbound_ip(server));
     tracing::info!(
-        "seam-client {} (m4) connecting to seam-server at {server} from local IP {local_ip} (tls={} mic={}) ...",
+        "wlcast {} connecting to wlcast-server at {server} from local IP {local_ip} (tls={} mic={}) ...",
         env!("CARGO_PKG_VERSION"),
         tls_enabled,
         mic_enabled

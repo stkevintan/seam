@@ -4,7 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use seam_proto::{
+use wlcast_proto::{
     fnv1a64, split_bulk_c2s, AppEntry, AtlasSlot, BulkAssembler, BulkKind, C2S, CursorShape,
     MAX_BULK_BYTES, Rect, S2C, WindowKind, WindowMeta, WindowStateAction,
 };
@@ -20,9 +20,10 @@ use winit::window::{
     WindowLevel,
 };
 
+use wlcast_core::webrtc::{ClientConnection, ClientEvent, ConnectOptions};
+
 use crate::keymap::winit_keycode_to_evdev;
 use crate::renderer::{create_renderer, Renderer};
-use crate::webrtc::{ClientConnection, ClientEvent, ConnectOptions};
 
 #[derive(Debug, Clone)]
 pub struct ConnectConfig {
@@ -1040,6 +1041,7 @@ impl SeamApp {
                 Ok(ClientEvent::VideoFrame { epoch, frame }) => {
                     latest_frame = Some((epoch, frame));
                 }
+                Ok(ClientEvent::EncodedVideo { .. }) | Ok(ClientEvent::AudioPcmu(_)) => {}
                 Ok(ClientEvent::Disconnected) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.handle_disconnect();
                     return;

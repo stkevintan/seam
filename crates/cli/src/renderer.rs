@@ -2,10 +2,9 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use seam_proto::AtlasSlot;
+use wlcast_core::decoder::{blit_slot_to_xrgb8888, DecodedFrame};
+use wlcast_proto::AtlasSlot;
 use winit::window::Window;
-
-use crate::decoder::{blit_slot_to_xrgb8888, DecodedFrame};
 
 /// Abstract renderer supporting both GPU (`WgpuRenderer`) and zero-GPU CPU (`SoftbufferRenderer`).
 pub trait Renderer {

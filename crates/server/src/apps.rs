@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use seam_proto::AppEntry;
+use wlcast_proto::AppEntry;
 
 #[derive(Debug, Clone)]
 pub struct DesktopApp {

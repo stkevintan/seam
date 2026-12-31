@@ -3,7 +3,7 @@
 //!
 //! Runs as a persistent server-lifetime compositor thread (so Wayland clients stay
 //! alive across WebRTC reconnects) and exposes a `WindowSource` adapter (`WaylandWindowSource`)
-//! that packs every mapped `xdg_toplevel` / `xdg_popup` surface into `seam_atlas::Atlas`.
+//! that packs every mapped `xdg_toplevel` / `xdg_popup` surface into `wlcast_atlas::Atlas`.
 
 #[cfg(not(target_os = "linux"))]
 mod imp {
@@ -11,8 +11,8 @@ mod imp {
     use std::sync::Arc;
     use std::thread::JoinHandle;
 
-    use seam_atlas::AtlasSnapshot;
-    use seam_proto::{C2S, S2C};
+    use wlcast_atlas::AtlasSnapshot;
+    use wlcast_proto::{C2S, S2C};
 
     use crate::source::WindowSource;
 
@@ -81,8 +81,8 @@ mod imp {
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
-    use seam_atlas::{AtlasSnapshot, SlackShelfAtlas};
-    use seam_proto::{
+    use wlcast_atlas::{AtlasSnapshot, SlackShelfAtlas};
+    use wlcast_proto::{
         BulkAssembler, BulkKind, C2S, CursorShape, MAX_BULK_BYTES, Rect, S2C, WindowKind,
         WindowMeta, WindowMetaPatch, WindowStateAction, split_bulk_s2c,
     };
@@ -232,7 +232,7 @@ mod imp {
         icon_seq: u64,
         /// Per-window `WindowStateAction`s deferred until `S2C::WindowCreate` has been
         /// emitted for `win_id`, preventing initial `MapNotify` states from being dropped.
-        pending_window_states: HashMap<u32, Vec<seam_proto::WindowStateAction>>,
+        pending_window_states: HashMap<u32, Vec<wlcast_proto::WindowStateAction>>,
         outbound_events: Vec<S2C>,
         /// Latest clipboard bulk transfer chunks (stored separately so a >8 MiB PNG
         /// split into up to 2048 chunks is never partially evicted by control events).
@@ -262,7 +262,7 @@ mod imp {
             );
         }
 
-        fn push_window_state(&mut self, win_id: u32, action: seam_proto::WindowStateAction) {
+        fn push_window_state(&mut self, win_id: u32, action: wlcast_proto::WindowStateAction) {
             let entry = self.pending_window_states.entry(win_id).or_default();
             if entry.len() >= 64 {
                 entry.remove(0);
@@ -746,7 +746,7 @@ mod imp {
         }
     }
 
-    /// Map `wp_cursor_shape_device_v1::Shape` to `seam_proto::CursorShape`.
+    /// Map `wp_cursor_shape_device_v1::Shape` to `wlcast_proto::CursorShape`.
     fn wp_cursor_shape_to_proto(shape: WpCursorShape) -> CursorShape {
         match shape {
             WpCursorShape::Default => CursorShape::Default,
@@ -4895,7 +4895,7 @@ xkb_symbols "(unnamed)" {
             }
         }
 
-        fn blit_to_atlas(&mut self, slot: seam_proto::AtlasSlot, src_rgba: &[u8]) {
+        fn blit_to_atlas(&mut self, slot: wlcast_proto::AtlasSlot, src_rgba: &[u8]) {
             let (aw, ah) = self.atlas.dimensions();
             let aw = aw as usize;
             let ah = ah as usize;
@@ -4921,7 +4921,7 @@ xkb_symbols "(unnamed)" {
             let (snapshots, icons, pending_states, outbound): (
                 Vec<WindowSnapshot>,
                 HashMap<u32, WindowIconSnapshot>,
-                HashMap<u32, Vec<seam_proto::WindowStateAction>>,
+                HashMap<u32, Vec<wlcast_proto::WindowStateAction>>,
                 Vec<S2C>,
             ) = self
                 .handle

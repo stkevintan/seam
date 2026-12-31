@@ -1,8 +1,8 @@
 [package]
-name = "seam-atlas"
+name = "wlcast-atlas"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-seam-proto = { path = "../proto" }
+wlcast-proto = { path = "../proto" }
