@@ -107,7 +107,7 @@ impl OpenH264Encoder {
             .max_frame_rate(FrameRate::from_hz(fps as f32))
             .rate_control_mode(RateControlMode::Bitrate)
             .usage_type(UsageType::ScreenContentRealTime)
-            .complexity(Complexity::Low)
+            .complexity(Complexity::Medium)
             .intra_frame_period(IntraFramePeriod::from_num_frames(fps.max(1) * 3))
             .num_threads(threads)
             .skip_frames(false);

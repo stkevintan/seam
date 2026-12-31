@@ -970,10 +970,17 @@ impl SeamApp {
                     });
                 }
                 if !is_transient_overlay && (local_scale - remote_scale).abs() > 0.05 {
-                    self.conn.send(C2S::WindowResize {
+                    let inner_logical = self
+                        .windows_by_remote
+                        .get(&win_id)
+                        .map(|w| w.inner_size().to_logical::<u32>(local_scale as f64));
+                    let (req_w, req_h) = inner_logical
+                        .map(|s| (s.width.max(1), s.height.max(1)))
+                        .unwrap_or((logical_w.max(1), logical_h.max(1)));
+                    self.conn.send_reliable(C2S::WindowResize {
                         win_id,
-                        w: logical_w.min(u16::MAX as u32) as u16,
-                        h: logical_h.min(u16::MAX as u32) as u16,
+                        w: req_w.min(u16::MAX as u32) as u16,
+                        h: req_h.min(u16::MAX as u32) as u16,
                         scale: local_scale,
                     });
                 }
@@ -1595,7 +1602,7 @@ impl SeamApp {
         }
         self.last_resize_flush = Instant::now();
         for (win_id, (w, h, scale)) in self.pending_resize.drain() {
-            self.conn.send(C2S::WindowResize {
+            self.conn.send_reliable(C2S::WindowResize {
                 win_id,
                 w,
                 h,

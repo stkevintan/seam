@@ -671,6 +671,59 @@ mod imp {
         surface_id: ObjectId,
         resource: XdgSurface,
         role: XdgRole,
+        /// Double-buffered `xdg_surface.set_window_geometry` (logical surface coords).
+        pending_geometry: Option<(i32, i32, i32, i32)>,
+        geometry: Option<(i32, i32, i32, i32)>,
+        /// Logical `(x, y)` origin of the currently committed crop inside `wl_surface`.
+        effective_geom_origin: (i32, i32),
+    }
+
+    /// Crop a decoded RGBA buffer to the client's `xdg_surface.set_window_geometry`
+    /// rectangle (in logical surface coordinates), removing transparent CSD drop-shadow
+    /// margins that would otherwise show up as solid black borders on the opaque atlas.
+    ///
+    /// Returns `(cropped_w, cropped_h, cropped_rgba, logical_origin)` with zero copies
+    /// when no cropping is needed.
+    fn crop_rgba_to_window_geometry(
+        rgba: Vec<u8>,
+        buf_w: u16,
+        buf_h: u16,
+        scale: i32,
+        geometry: Option<(i32, i32, i32, i32)>,
+    ) -> (u16, u16, Vec<u8>, (i32, i32)) {
+        let Some((gx, gy, gw, gh)) = geometry else {
+            return (buf_w, buf_h, rgba, (0, 0));
+        };
+        if gw <= 0 || gh <= 0 || buf_w == 0 || buf_h == 0 {
+            return (buf_w, buf_h, rgba, (0, 0));
+        }
+        let s = scale.max(1);
+        let bw = buf_w as i32;
+        let bh = buf_h as i32;
+        let x0 = gx.saturating_mul(s).clamp(0, bw) as usize;
+        let y0 = gy.saturating_mul(s).clamp(0, bh) as usize;
+        let x1 = gx.saturating_add(gw).saturating_mul(s).clamp(x0 as i32, bw) as usize;
+        let y1 = gy.saturating_add(gh).saturating_mul(s).clamp(y0 as i32, bh) as usize;
+        let cw = x1 - x0;
+        let ch = y1 - y0;
+        if cw == 0 || ch == 0 || (x0 == 0 && y0 == 0 && cw == buf_w as usize && ch == buf_h as usize)
+        {
+            return (buf_w, buf_h, rgba, (0, 0));
+        }
+        let src_stride = (buf_w as usize) * 4;
+        let dst_stride = cw * 4;
+        if rgba.len() < src_stride * (buf_h as usize) {
+            return (buf_w, buf_h, rgba, (0, 0));
+        }
+        let mut out = vec![0u8; dst_stride * ch];
+        for row in 0..ch {
+            let src_off = (y0 + row) * src_stride + x0 * 4;
+            let dst_off = row * dst_stride;
+            out[dst_off..dst_off + dst_stride].copy_from_slice(&rgba[src_off..src_off + dst_stride]);
+        }
+        let origin_x = (x0 as i32) / s;
+        let origin_y = (y0 as i32) / s;
+        (cw as u16, ch as u16, out, (origin_x, origin_y))
     }
 
     struct CompositorState {
@@ -686,6 +739,7 @@ mod imp {
         xdg_surfaces: HashMap<ObjectId, XdgSurfaceState>,
         win_to_xdg: HashMap<u32, ObjectId>,
         toplevel_to_xdg: HashMap<ObjectId, ObjectId>,
+        dec_to_xdg: HashMap<ObjectId, ObjectId>,
         popup_to_xdg: HashMap<ObjectId, ObjectId>,
         xwayland_client_id: Option<ClientId>,
         xwayland_windows: HashMap<u32, XWaylandWindowState>,
@@ -725,6 +779,7 @@ mod imp {
                 xdg_surfaces: HashMap::new(),
                 win_to_xdg: HashMap::new(),
                 toplevel_to_xdg: HashMap::new(),
+                dec_to_xdg: HashMap::new(),
                 popup_to_xdg: HashMap::new(),
                 xwayland_client_id: None,
                 xwayland_windows: HashMap::new(),
@@ -784,7 +839,58 @@ mod imp {
                     output.done();
                 }
             }
-            tracing::info!("wayland virtual wl_output scale updated to {want}x");
+            for surf in self.surfaces.values() {
+                if surf.resource.is_alive() && surf.resource.version() >= 6 {
+                    surf.resource.preferred_buffer_scale(want);
+                }
+            }
+            tracing::info!(
+                "wayland virtual wl_output scale updated to {want}x (client scale={scale:.2})"
+            );
+        }
+
+        fn window_geometry_origin(&self, win_id: u32) -> (i32, i32) {
+            self.win_to_xdg
+                .get(&win_id)
+                .and_then(|xid| self.xdg_surfaces.get(xid))
+                .map(|xs| xs.effective_geom_origin)
+                .unwrap_or((0, 0))
+        }
+
+        fn configure_toplevel_decoration(
+            &mut self,
+            dec: &ZxdgToplevelDecorationV1,
+            xdg_id: Option<&ObjectId>,
+        ) {
+            // Tell clients to use server-side decoration so they don't draw duplicate titlebars.
+            dec.configure(DecorationMode::ServerSide);
+            let Some(xid) = xdg_id else {
+                return;
+            };
+            let serial = self.next_serial();
+            if let Some(xs) = self.xdg_surfaces.get_mut(xid) {
+                if let XdgRole::Toplevel {
+                    resource,
+                    initial_configured,
+                    last_w,
+                    last_h,
+                    maximized,
+                    fullscreen,
+                    ..
+                } = &mut xs.role
+                {
+                    if *initial_configured {
+                        let states = build_toplevel_states(*maximized, *fullscreen);
+                        let (cw, ch) = if *last_w > 0 && *last_h > 0 {
+                            (*last_w as i32, *last_h as i32)
+                        } else {
+                            (0, 0)
+                        };
+                        resource.configure(cw, ch, states);
+                        xs.resource.configure(serial);
+                    }
+                }
+            }
         }
 
         fn push_outbound(&self, ev: S2C) {
@@ -1069,6 +1175,16 @@ mod imp {
                 return;
             };
 
+            // Latch double-buffered xdg_surface.set_window_geometry on commit.
+            let active_geometry = if let Some(xs) = self.xdg_surfaces.get_mut(&xdg_id) {
+                if let Some(pg) = xs.pending_geometry.take() {
+                    xs.geometry = Some(pg);
+                }
+                xs.geometry
+            } else {
+                None
+            };
+
             // Send initial configure on the first commit before a buffer is attached.
             let need_initial_configure = match self.xdg_surfaces.get(&xdg_id) {
                 Some(xs) => match &xs.role {
@@ -1136,12 +1252,27 @@ mod imp {
             let decoded = self.decode_buffer_rgba(&buf);
             // Release immediately because we copied the pixels into our snapshot.
             buf.release();
-            let Some((w, h, rgba)) = decoded else {
+            let Some((raw_w, raw_h, raw_rgba)) = decoded else {
                 return;
             };
-            if w == 0 || h == 0 {
+            if raw_w == 0 || raw_h == 0 {
                 self.remove_window(win_id);
                 return;
+            }
+            let buf_scale_i32 = if scale.is_finite() && scale >= 1.0 {
+                scale.round() as i32
+            } else {
+                1
+            };
+            let (w, h, rgba, geom_origin) = crop_rgba_to_window_geometry(
+                raw_rgba,
+                raw_w,
+                raw_h,
+                buf_scale_i32,
+                active_geometry,
+            );
+            if let Some(xs) = self.xdg_surfaces.get_mut(&xdg_id) {
+                xs.effective_geom_origin = geom_origin;
             }
 
             let meta = {
@@ -1851,7 +1982,8 @@ mod imp {
         fn handle_c2s(&mut self, msg: C2S, dh: &DisplayHandle) {
             match msg {
                 C2S::PointerMove { win_id, x, y } => {
-                    let (fx, fy) = (x as f64, y as f64);
+                    let (gx, gy) = self.window_geometry_origin(win_id);
+                    let (fx, fy) = (x as f64 + gx as f64, y as f64 + gy as f64);
                     self.last_pointer_pos = (fx, fy);
                     self.ensure_pointer_enter(win_id, fx, fy);
                     let time = self.now_ms();
@@ -2430,6 +2562,9 @@ xkb_symbols "(unnamed)" {
                         if output.client().as_ref().map(|c| c.id()) == Some(client.id()) {
                             surf.enter(output);
                         }
+                    }
+                    if surf.version() >= 6 {
+                        surf.preferred_buffer_scale(state.output_scale.max(1));
                     }
                     state.surfaces.insert(
                         sid.clone(),
@@ -3525,6 +3660,9 @@ xkb_symbols "(unnamed)" {
                             surface_id: sid,
                             resource: xs,
                             role: XdgRole::None,
+                            pending_geometry: None,
+                            geometry: None,
+                            effective_geom_origin: (0, 0),
                         },
                     );
                     state.win_to_xdg.insert(win_id, xid);
@@ -3656,9 +3794,22 @@ xkb_symbols "(unnamed)" {
                         state.popup_to_xdg.insert(pop_id, xid);
                     }
                 }
+                xdg_surface::Request::SetWindowGeometry {
+                    x,
+                    y,
+                    width,
+                    height,
+                } => {
+                    if let Some(xs) = state.xdg_surfaces.get_mut(&xid) {
+                        if width > 0 && height > 0 {
+                            xs.pending_geometry = Some((x, y, width, height));
+                        }
+                    }
+                }
                 xdg_surface::Request::Destroy => {
                     if let Some(xs) = state.xdg_surfaces.remove(&xid) {
                         state.win_to_xdg.remove(&xs.win_id);
+                        state.dec_to_xdg.retain(|_, v| v != &xid);
                         state.remove_window(xs.win_id);
                     }
                 }
@@ -3915,7 +4066,7 @@ xkb_symbols "(unnamed)" {
 
     impl Dispatch<ZxdgDecorationManagerV1, ()> for CompositorState {
         fn request(
-            _state: &mut Self,
+            state: &mut Self,
             _client: &Client,
             _resource: &ZxdgDecorationManagerV1,
             request: zxdg_decoration_manager_v1::Request,
@@ -3923,17 +4074,22 @@ xkb_symbols "(unnamed)" {
             _dhandle: &DisplayHandle,
             data_init: &mut DataInit<'_, Self>,
         ) {
-            if let zxdg_decoration_manager_v1::Request::GetToplevelDecoration { id, .. } = request {
+            if let zxdg_decoration_manager_v1::Request::GetToplevelDecoration { id, toplevel } =
+                request
+            {
                 let dec = data_init.init(id, ());
-                // Tell clients to use server-side decoration so they don't draw duplicate titlebars.
-                dec.configure(DecorationMode::ServerSide);
+                let xdg_id = state.toplevel_to_xdg.get(&toplevel.id()).cloned();
+                if let Some(ref xid) = xdg_id {
+                    state.dec_to_xdg.insert(dec.id(), xid.clone());
+                }
+                state.configure_toplevel_decoration(&dec, xdg_id.as_ref());
             }
         }
     }
 
     impl Dispatch<ZxdgToplevelDecorationV1, ()> for CompositorState {
         fn request(
-            _state: &mut Self,
+            state: &mut Self,
             _client: &Client,
             resource: &ZxdgToplevelDecorationV1,
             request: zxdg_toplevel_decoration_v1::Request,
@@ -3941,11 +4097,26 @@ xkb_symbols "(unnamed)" {
             _dhandle: &DisplayHandle,
             _data_init: &mut DataInit<'_, Self>,
         ) {
-            if let zxdg_toplevel_decoration_v1::Request::SetMode { .. }
-            | zxdg_toplevel_decoration_v1::Request::UnsetMode = request
-            {
-                resource.configure(DecorationMode::ServerSide);
+            match request {
+                zxdg_toplevel_decoration_v1::Request::SetMode { .. }
+                | zxdg_toplevel_decoration_v1::Request::UnsetMode => {
+                    let xdg_id = state.dec_to_xdg.get(&resource.id()).cloned();
+                    state.configure_toplevel_decoration(resource, xdg_id.as_ref());
+                }
+                zxdg_toplevel_decoration_v1::Request::Destroy => {
+                    state.dec_to_xdg.remove(&resource.id());
+                }
+                _ => {}
             }
+        }
+
+        fn destroyed(
+            state: &mut Self,
+            _client: ClientId,
+            resource: &ZxdgToplevelDecorationV1,
+            _data: &(),
+        ) {
+            state.dec_to_xdg.remove(&resource.id());
         }
     }
 
@@ -4029,7 +4200,7 @@ xkb_symbols "(unnamed)" {
                 let mut state = CompositorState::new(shared_w);
 
                 let mut dh = display.handle();
-                dh.create_global::<CompositorState, WlCompositor, _>(4, ());
+                dh.create_global::<CompositorState, WlCompositor, _>(6, ());
                 dh.create_global::<CompositorState, WlSubcompositor, _>(1, ());
                 dh.create_global::<CompositorState, WlShm, _>(1, ());
                 if let Some(dmabuf_version) = state.dmabuf.advertised_version() {
@@ -4494,6 +4665,41 @@ xkb_symbols "(unnamed)" {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn crop_rgba_to_window_geometry_strips_csd_shadow_margins_at_1x_and_2x() {
+            // 6x4 buffer with distinct (x, y) pixel tags.
+            let mut rgba = Vec::with_capacity(6 * 4 * 4);
+            for y in 0..4u8 {
+                for x in 0..6u8 {
+                    rgba.extend_from_slice(&[x, y, 0xAA, 0xFF]);
+                }
+            }
+            // At 1x, crop (1, 1, 4, 2) -> pixels x=1..5, y=1..3.
+            let (cw, ch, out, origin) =
+                crop_rgba_to_window_geometry(rgba.clone(), 6, 4, 1, Some((1, 1, 4, 2)));
+            assert_eq!((cw, ch, origin), (4, 2, (1, 1)));
+            assert_eq!(out.len(), 4 * 2 * 4);
+            assert_eq!(&out[0..4], &[1, 1, 0xAA, 0xFF]);
+            assert_eq!(&out[12..16], &[4, 1, 0xAA, 0xFF]);
+            assert_eq!(&out[16..20], &[1, 2, 0xAA, 0xFF]);
+
+            // At 2x, logical (1, 1, 2, 1) -> physical (2, 2, 4, 2), logical origin (1, 1).
+            let (cw2, ch2, out2, origin2) =
+                crop_rgba_to_window_geometry(rgba.clone(), 6, 4, 2, Some((1, 1, 2, 1)));
+            assert_eq!((cw2, ch2, origin2), (4, 2, (1, 1)));
+            assert_eq!(&out2[0..4], &[2, 2, 0xAA, 0xFF]);
+            assert_eq!(&out2[28..32], &[5, 3, 0xAA, 0xFF]);
+
+            // Clamping negative / oversized geometry never panics.
+            let (cw3, ch3, _out3, origin3) =
+                crop_rgba_to_window_geometry(rgba.clone(), 6, 4, 1, Some((-5, -2, 20, 20)));
+            assert_eq!((cw3, ch3, origin3), (6, 4, (0, 0)));
+
+            // None geometry is a zero-copy pass-through.
+            let (cw4, ch4, out4, origin4) = crop_rgba_to_window_geometry(rgba, 6, 4, 1, None);
+            assert_eq!((cw4, ch4, origin4, out4.len()), (6, 4, (0, 0), 6 * 4 * 4));
+        }
 
         #[test]
         fn xdg_positioner_computes_popup_geometry() {
