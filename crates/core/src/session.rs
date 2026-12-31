@@ -129,13 +129,15 @@ impl SessionState {
     /// encoded into that video frame.
     pub fn select_layout_for_epoch(&mut self, epoch: Option<u32>) -> Option<&LayoutSnapshot> {
         if let Some(ep) = epoch {
-            if let Some(pos) = self.layouts.iter().position(|l| l.epoch == ep) {
+            if let Some(pos) = self.layouts.iter().rposition(|l| l.epoch == ep) {
                 let chosen = self.layouts[pos].clone();
                 if pos > 0 {
                     self.layouts.drain(..pos);
                 }
                 self.active_layout = Some(chosen);
             }
+        } else if let Some(latest) = self.layouts.back().cloned() {
+            self.active_layout = Some(latest);
         }
         self.active_layout.as_ref()
     }
@@ -421,6 +423,25 @@ mod tests {
         assert_eq!(st.active_layout().unwrap().epoch, 1);
         assert_eq!(st.select_layout_for_epoch(Some(2)).unwrap().epoch, 2);
         assert_eq!(st.active_layout().unwrap().atlas_w, 1280);
+
+        // When epoch is None (e.g., SEI missing), fall back to the newest layout snapshot.
+        st.apply_control(S2C::AtlasLayout {
+            epoch: 3,
+            atlas_w: 1920,
+            atlas_h: 1080,
+            slots: vec![],
+        });
+        assert_eq!(st.select_layout_for_epoch(None).unwrap().epoch, 3);
+        assert_eq!(st.active_layout().unwrap().atlas_w, 1920);
+
+        // Duplicate epoch picks the newest snapshot via rposition.
+        st.apply_control(S2C::AtlasLayout {
+            epoch: 3,
+            atlas_w: 2560,
+            atlas_h: 1440,
+            slots: vec![],
+        });
+        assert_eq!(st.select_layout_for_epoch(Some(3)).unwrap().atlas_w, 2560);
 
         st.apply_control(S2C::WindowDestroy { win_id: 1 });
         assert!(st.windows.is_empty());
