@@ -975,9 +975,10 @@ impl SeamApp {
                         .get(&win_id)
                         .map(|w| w.inner_size().to_logical::<u32>(local_scale as f64));
                     let (req_w, req_h) = inner_logical
-                        .map(|s| (s.width.max(1), s.height.max(1)))
+                        .filter(|s| s.width > 0 && s.height > 0)
+                        .map(|s| (s.width, s.height))
                         .unwrap_or((logical_w.max(1), logical_h.max(1)));
-                    self.conn.send_reliable(C2S::WindowResize {
+                    self.conn.send(C2S::WindowResize {
                         win_id,
                         w: req_w.min(u16::MAX as u32) as u16,
                         h: req_h.min(u16::MAX as u32) as u16,
@@ -1602,7 +1603,7 @@ impl SeamApp {
         }
         self.last_resize_flush = Instant::now();
         for (win_id, (w, h, scale)) in self.pending_resize.drain() {
-            self.conn.send_reliable(C2S::WindowResize {
+            self.conn.send(C2S::WindowResize {
                 win_id,
                 w,
                 h,

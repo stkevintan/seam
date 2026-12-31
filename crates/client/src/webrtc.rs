@@ -261,7 +261,9 @@ fn run_client_loop(
             } else {
                 match &cmd {
                     C2S::PointerMove { .. } => pointer_id,
-                    C2S::Ping { .. } | C2S::ClientHello { .. } => ctrl_id,
+                    C2S::Ping { .. }
+                    | C2S::ClientHello { .. }
+                    | C2S::WindowResize { .. } => ctrl_id,
                     C2S::ClipboardUpdate { .. } | C2S::BulkChunk { .. } => bulk_id,
                     _ => input_id,
                 }
