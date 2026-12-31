@@ -414,6 +414,7 @@ mod imp {
 
     struct WmAtoms {
         wl_surface_id: Atom,
+        wm_s0: Atom,
         wm_protocols: Atom,
         wm_delete_window: Atom,
         wm_change_state: Atom,
@@ -451,6 +452,7 @@ mod imp {
             };
             Ok(Self {
                 wl_surface_id: get(b"WL_SURFACE_ID")?,
+                wm_s0: get(b"WM_S0")?,
                 wm_protocols: get(b"WM_PROTOCOLS")?,
                 wm_delete_window: get(b"WM_DELETE_WINDOW")?,
                 wm_change_state: get(b"WM_CHANGE_STATE")?,
@@ -863,6 +865,10 @@ mod imp {
                 "seam-xwayland-wm".len() as u32,
                 b"seam-xwayland-wm",
             );
+            // Acquire the ICCCM WM_S0 selection. When Xwayland is launched with
+            // both `-wm` and `-listenfd`, it defers accepting clients on the
+            // `-listenfd` sockets until the WM takes ownership of `WM_S0`.
+            let _ = conn.set_selection_owner(wm_win, atoms.wm_s0, x11rb::CURRENT_TIME);
             let supported: [u32; 13] = [
                 atoms.net_supporting_wm_check,
                 atoms.net_wm_name,
@@ -1512,6 +1518,7 @@ mod imp {
         fn dummy_atoms() -> WmAtoms {
             WmAtoms {
                 wl_surface_id: 1,
+                wm_s0: 27,
                 net_wm_name: 2,
                 utf8_string: 3,
                 wm_protocols: 4,
