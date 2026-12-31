@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use seam_proto::{
-    fnv1a64, split_bulk_c2s, AppEntry, AtlasSlot, BulkAssembler, BulkKind, C2S, MAX_BULK_BYTES,
-    Rect, S2C, WindowKind, WindowMeta, WindowStateAction,
+    fnv1a64, split_bulk_c2s, AppEntry, AtlasSlot, BulkAssembler, BulkKind, C2S, CursorShape,
+    MAX_BULK_BYTES, Rect, S2C, WindowKind, WindowMeta, WindowStateAction,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Position, Size};
@@ -16,7 +16,8 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 #[cfg(target_os = "windows")]
 use winit::platform::windows::{WindowAttributesExtWindows, WindowExtWindows};
 use winit::window::{
-    Fullscreen, ResizeDirection, UserAttentionType, Window, WindowAttributes, WindowId, WindowLevel,
+    CursorIcon, Fullscreen, ResizeDirection, UserAttentionType, Window, WindowAttributes, WindowId,
+    WindowLevel,
 };
 
 use crate::keymap::winit_keycode_to_evdev;
@@ -868,6 +869,11 @@ impl SeamApp {
                         );
                         self.conn.send_reliable(C2S::OpenUrlRemote { url });
                     }
+                }
+            }
+            S2C::CursorShape { win_id, shape } => {
+                if let Some(win) = self.windows_by_remote.get(&win_id) {
+                    win.set_cursor(cursor_shape_to_winit(shape));
                 }
             }
             _ => {}
@@ -2220,6 +2226,46 @@ fn atlas_max_logical_size(atlas_w: u16, atlas_h: u16, remote_scale: f32) -> (f64
     )
 }
 
+/// Map protocol `CursorShape` to winit `CursorIcon`.
+fn cursor_shape_to_winit(shape: CursorShape) -> CursorIcon {
+    match shape {
+        CursorShape::Default => CursorIcon::Default,
+        CursorShape::ContextMenu => CursorIcon::ContextMenu,
+        CursorShape::Help => CursorIcon::Help,
+        CursorShape::Pointer => CursorIcon::Pointer,
+        CursorShape::Progress => CursorIcon::Progress,
+        CursorShape::Wait => CursorIcon::Wait,
+        CursorShape::Cell => CursorIcon::Cell,
+        CursorShape::Crosshair => CursorIcon::Crosshair,
+        CursorShape::Text => CursorIcon::Text,
+        CursorShape::VerticalText => CursorIcon::VerticalText,
+        CursorShape::Alias => CursorIcon::Alias,
+        CursorShape::Copy => CursorIcon::Copy,
+        CursorShape::Move => CursorIcon::Move,
+        CursorShape::NoDrop => CursorIcon::NoDrop,
+        CursorShape::NotAllowed => CursorIcon::NotAllowed,
+        CursorShape::Grab => CursorIcon::Grab,
+        CursorShape::Grabbing => CursorIcon::Grabbing,
+        CursorShape::EResize => CursorIcon::EResize,
+        CursorShape::NResize => CursorIcon::NResize,
+        CursorShape::NeResize => CursorIcon::NeResize,
+        CursorShape::NwResize => CursorIcon::NwResize,
+        CursorShape::SResize => CursorIcon::SResize,
+        CursorShape::SeResize => CursorIcon::SeResize,
+        CursorShape::SwResize => CursorIcon::SwResize,
+        CursorShape::WResize => CursorIcon::WResize,
+        CursorShape::EwResize => CursorIcon::EwResize,
+        CursorShape::NsResize => CursorIcon::NsResize,
+        CursorShape::NeswResize => CursorIcon::NeswResize,
+        CursorShape::NwseResize => CursorIcon::NwseResize,
+        CursorShape::ColResize => CursorIcon::ColResize,
+        CursorShape::RowResize => CursorIcon::RowResize,
+        CursorShape::AllScroll => CursorIcon::AllScroll,
+        CursorShape::ZoomIn => CursorIcon::ZoomIn,
+        CursorShape::ZoomOut => CursorIcon::ZoomOut,
+    }
+}
+
 /// Map EWMH `_NET_WM_MOVERESIZE` direction (0..=7) to winit `ResizeDirection`.
 fn ewmh_resize_direction(direction: u8) -> Option<ResizeDirection> {
     match direction {
@@ -2483,6 +2529,9 @@ mod tests {
         assert_eq!(ewmh_resize_direction(3), Some(ResizeDirection::East));
         assert_eq!(ewmh_resize_direction(4), Some(ResizeDirection::SouthEast));
         assert_eq!(ewmh_resize_direction(7), Some(ResizeDirection::West));
+        assert_eq!(cursor_shape_to_winit(CursorShape::Pointer), CursorIcon::Pointer);
+        assert_eq!(cursor_shape_to_winit(CursorShape::Text), CursorIcon::Text);
+        assert_eq!(cursor_shape_to_winit(CursorShape::EwResize), CursorIcon::EwResize);
         assert_eq!(ewmh_resize_direction(8), None);
     }
 

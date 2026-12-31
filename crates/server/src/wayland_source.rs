@@ -83,8 +83,16 @@ mod imp {
 
     use seam_atlas::{AtlasSnapshot, SlackShelfAtlas};
     use seam_proto::{
-        BulkAssembler, BulkKind, C2S, MAX_BULK_BYTES, Rect, S2C, WindowKind, WindowMeta,
-        WindowMetaPatch, WindowStateAction, split_bulk_s2c,
+        BulkAssembler, BulkKind, C2S, CursorShape, MAX_BULK_BYTES, Rect, S2C, WindowKind,
+        WindowMeta, WindowMetaPatch, WindowStateAction, split_bulk_s2c,
+    };
+    use wayland_protocols::wp::cursor_shape::v1::server::{
+        wp_cursor_shape_device_v1::{self, Shape as WpCursorShape, WpCursorShapeDeviceV1},
+        wp_cursor_shape_manager_v1::{self, WpCursorShapeManagerV1},
+    };
+    use wayland_protocols::wp::fractional_scale::v1::server::{
+        wp_fractional_scale_manager_v1::{self, WpFractionalScaleManagerV1},
+        wp_fractional_scale_v1::{self, WpFractionalScaleV1},
     };
     use wayland_protocols::wp::linux_dmabuf::zv1::server::{
         zwp_linux_buffer_params_v1::{self, Error as DmabufParamsError, Flags as DmabufFlags, ZwpLinuxBufferParamsV1},
@@ -95,6 +103,10 @@ mod imp {
         zwp_text_input_manager_v3::{self, ZwpTextInputManagerV3},
         zwp_text_input_v3::{self, ZwpTextInputV3},
     };
+    use wayland_protocols::wp::viewporter::server::{
+        wp_viewport::{self, WpViewport},
+        wp_viewporter::{self, WpViewporter},
+    };
     use wayland_protocols::xdg::decoration::zv1::server::{
         zxdg_decoration_manager_v1::{self, ZxdgDecorationManagerV1},
         zxdg_toplevel_decoration_v1::{self, Mode as DecorationMode, ZxdgToplevelDecorationV1},
@@ -103,7 +115,7 @@ mod imp {
         xdg_popup::{self, XdgPopup},
         xdg_positioner::{self, Anchor, Gravity, XdgPositioner},
         xdg_surface::{self, XdgSurface},
-        xdg_toplevel::{self, State as ToplevelState, XdgToplevel},
+        xdg_toplevel::{self, ResizeEdge, State as ToplevelState, XdgToplevel},
         xdg_wm_base::{self, XdgWmBase},
     };
     use wayland_server::backend::{ClientData, ClientId, DisconnectReason, ObjectId};
@@ -614,6 +626,9 @@ mod imp {
         pending_unpaired_frame: Option<(u16, u16, Arc<Vec<u8>>)>,
         frame_callbacks: Vec<WlCallback>,
         buffer_scale: i32,
+        /// Double-buffered `wp_viewport.set_destination(w, h)` (`Some(None)` = unset via -1,-1).
+        pending_viewport_dst: Option<Option<(i32, i32)>>,
+        viewport_dst: Option<(i32, i32)>,
         win_id: Option<u32>,
     }
 
@@ -678,9 +693,79 @@ mod imp {
         effective_geom_origin: (i32, i32),
     }
 
+    /// Convert a floating-point HiDPI scale factor into the `wp_fractional_scale_v1`
+    /// fixed-denominator (1/120th) wire value.
+    fn fractional_scale_to_v120(scale: f32) -> u32 {
+        let clamped = if scale.is_finite() {
+            scale.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        (clamped * 120.0).round().max(60.0) as u32
+    }
+
+    /// Map `xdg_toplevel::ResizeEdge` to EWMH `_NET_WM_MOVERESIZE` direction (0..=7).
+    fn xdg_resize_edge_to_ewmh(edges: ResizeEdge) -> Option<u8> {
+        match edges {
+            ResizeEdge::TopLeft => Some(0),
+            ResizeEdge::Top => Some(1),
+            ResizeEdge::TopRight => Some(2),
+            ResizeEdge::Right => Some(3),
+            ResizeEdge::BottomRight => Some(4),
+            ResizeEdge::Bottom => Some(5),
+            ResizeEdge::BottomLeft => Some(6),
+            ResizeEdge::Left => Some(7),
+            _ => None,
+        }
+    }
+
+    /// Map `wp_cursor_shape_device_v1::Shape` to `seam_proto::CursorShape`.
+    fn wp_cursor_shape_to_proto(shape: WpCursorShape) -> CursorShape {
+        match shape {
+            WpCursorShape::Default => CursorShape::Default,
+            WpCursorShape::ContextMenu => CursorShape::ContextMenu,
+            WpCursorShape::Help => CursorShape::Help,
+            WpCursorShape::Pointer => CursorShape::Pointer,
+            WpCursorShape::Progress => CursorShape::Progress,
+            WpCursorShape::Wait => CursorShape::Wait,
+            WpCursorShape::Cell => CursorShape::Cell,
+            WpCursorShape::Crosshair => CursorShape::Crosshair,
+            WpCursorShape::Text => CursorShape::Text,
+            WpCursorShape::VerticalText => CursorShape::VerticalText,
+            WpCursorShape::Alias => CursorShape::Alias,
+            WpCursorShape::Copy => CursorShape::Copy,
+            WpCursorShape::Move => CursorShape::Move,
+            WpCursorShape::NoDrop => CursorShape::NoDrop,
+            WpCursorShape::NotAllowed => CursorShape::NotAllowed,
+            WpCursorShape::Grab => CursorShape::Grab,
+            WpCursorShape::Grabbing => CursorShape::Grabbing,
+            WpCursorShape::EResize => CursorShape::EResize,
+            WpCursorShape::NResize => CursorShape::NResize,
+            WpCursorShape::NeResize => CursorShape::NeResize,
+            WpCursorShape::NwResize => CursorShape::NwResize,
+            WpCursorShape::SResize => CursorShape::SResize,
+            WpCursorShape::SeResize => CursorShape::SeResize,
+            WpCursorShape::SwResize => CursorShape::SwResize,
+            WpCursorShape::WResize => CursorShape::WResize,
+            WpCursorShape::EwResize => CursorShape::EwResize,
+            WpCursorShape::NsResize => CursorShape::NsResize,
+            WpCursorShape::NeswResize => CursorShape::NeswResize,
+            WpCursorShape::NwseResize => CursorShape::NwseResize,
+            WpCursorShape::ColResize => CursorShape::ColResize,
+            WpCursorShape::RowResize => CursorShape::RowResize,
+            WpCursorShape::AllScroll => CursorShape::AllScroll,
+            WpCursorShape::ZoomIn => CursorShape::ZoomIn,
+            WpCursorShape::ZoomOut => CursorShape::ZoomOut,
+            _ => CursorShape::Default,
+        }
+    }
+
     /// Crop a decoded RGBA buffer to the client's `xdg_surface.set_window_geometry`
     /// rectangle (in logical surface coordinates), removing transparent CSD drop-shadow
     /// margins that would otherwise show up as solid black borders on the opaque atlas.
+    ///
+    /// Supports both integer `wl_surface.set_buffer_scale` and fractional `wp_viewport`
+    /// scaling via `(scale_x, scale_y)`.
     ///
     /// Returns `(cropped_w, cropped_h, cropped_rgba, logical_origin)` with zero copies
     /// when no cropping is needed.
@@ -688,7 +773,8 @@ mod imp {
         rgba: Vec<u8>,
         buf_w: u16,
         buf_h: u16,
-        scale: i32,
+        scale_x: f32,
+        scale_y: f32,
         geometry: Option<(i32, i32, i32, i32)>,
     ) -> (u16, u16, Vec<u8>, (i32, i32)) {
         let Some((gx, gy, gw, gh)) = geometry else {
@@ -697,13 +783,26 @@ mod imp {
         if gw <= 0 || gh <= 0 || buf_w == 0 || buf_h == 0 {
             return (buf_w, buf_h, rgba, (0, 0));
         }
-        let s = scale.max(1);
-        let bw = buf_w as i32;
-        let bh = buf_h as i32;
-        let x0 = gx.saturating_mul(s).clamp(0, bw) as usize;
-        let y0 = gy.saturating_mul(s).clamp(0, bh) as usize;
-        let x1 = gx.saturating_add(gw).saturating_mul(s).clamp(x0 as i32, bw) as usize;
-        let y1 = gy.saturating_add(gh).saturating_mul(s).clamp(y0 as i32, bh) as usize;
+        let sx = if scale_x.is_finite() && scale_x > 0.0 {
+            scale_x
+        } else {
+            1.0
+        };
+        let sy = if scale_y.is_finite() && scale_y > 0.0 {
+            scale_y
+        } else {
+            1.0
+        };
+        let bw = buf_w as f32;
+        let bh = buf_h as f32;
+        let x0 = ((gx as f32) * sx).round().clamp(0.0, bw) as usize;
+        let y0 = ((gy as f32) * sy).round().clamp(0.0, bh) as usize;
+        let x1 = (((gx.saturating_add(gw)) as f32) * sx)
+            .round()
+            .clamp(x0 as f32, bw) as usize;
+        let y1 = (((gy.saturating_add(gh)) as f32) * sy)
+            .round()
+            .clamp(y0 as f32, bh) as usize;
         let cw = x1 - x0;
         let ch = y1 - y0;
         if cw == 0 || ch == 0 || (x0 == 0 && y0 == 0 && cw == buf_w as usize && ch == buf_h as usize)
@@ -721,8 +820,8 @@ mod imp {
             let dst_off = row * dst_stride;
             out[dst_off..dst_off + dst_stride].copy_from_slice(&rgba[src_off..src_off + dst_stride]);
         }
-        let origin_x = (x0 as i32) / s;
-        let origin_y = (y0 as i32) / s;
+        let origin_x = ((x0 as f32) / sx).round() as i32;
+        let origin_y = ((y0 as f32) / sy).round() as i32;
         (cw as u16, ch as u16, out, (origin_x, origin_y))
     }
 
@@ -750,6 +849,9 @@ mod imp {
         positioners: HashMap<ObjectId, PositionerData>,
         outputs: Vec<WlOutput>,
         output_scale: i32,
+        output_scale_f32: f32,
+        fractional_scales: Vec<WpFractionalScaleV1>,
+        viewports: HashMap<ObjectId, ObjectId>,
         pointers: Vec<WlPointer>,
         keyboards: Vec<WlKeyboard>,
         text_inputs: HashMap<ObjectId, TextInputState>,
@@ -789,6 +891,9 @@ mod imp {
                 positioners: HashMap::new(),
                 outputs: Vec::new(),
                 output_scale: 1,
+                output_scale_f32: 1.0,
+                fractional_scales: Vec::new(),
+                viewports: HashMap::new(),
                 pointers: Vec::new(),
                 keyboards: Vec::new(),
                 text_inputs: HashMap::new(),
@@ -821,31 +926,49 @@ mod imp {
             if !scale.is_finite() || scale < 0.5 {
                 return;
             }
-            let want = (scale.round() as i32).clamp(1, 4);
-            if want == self.output_scale {
+            let clamped = scale.clamp(0.5, 4.0);
+            let want_v120 = fractional_scale_to_v120(clamped);
+            let prev_v120 = fractional_scale_to_v120(self.output_scale_f32);
+            let want_int = if clamped <= 1.05 {
+                1
+            } else {
+                clamped.ceil().clamp(1.0, 4.0) as i32
+            };
+            let int_changed = want_int != self.output_scale;
+            let frac_changed = want_v120 != prev_v120;
+            if !int_changed && !frac_changed {
                 return;
             }
-            self.output_scale = want;
-            self.outputs.retain(|o| o.is_alive());
-            for output in &self.outputs {
-                output.mode(
-                    wl_output::Mode::Current | wl_output::Mode::Preferred,
-                    1920 * want,
-                    1080 * want,
-                    60_000,
-                );
-                if output.version() >= 2 {
-                    output.scale(want);
-                    output.done();
+            self.output_scale_f32 = clamped;
+            if int_changed {
+                self.output_scale = want_int;
+                self.outputs.retain(|o| o.is_alive());
+                for output in &self.outputs {
+                    output.mode(
+                        wl_output::Mode::Current | wl_output::Mode::Preferred,
+                        1920 * want_int,
+                        1080 * want_int,
+                        60_000,
+                    );
+                    if output.version() >= 2 {
+                        output.scale(want_int);
+                        output.done();
+                    }
+                }
+                for surf in self.surfaces.values() {
+                    if surf.resource.is_alive() && surf.resource.version() >= 6 {
+                        surf.resource.preferred_buffer_scale(want_int);
+                    }
                 }
             }
-            for surf in self.surfaces.values() {
-                if surf.resource.is_alive() && surf.resource.version() >= 6 {
-                    surf.resource.preferred_buffer_scale(want);
+            if frac_changed {
+                self.fractional_scales.retain(|fs| fs.is_alive());
+                for fs in &self.fractional_scales {
+                    fs.preferred_scale(want_v120);
                 }
             }
             tracing::info!(
-                "wayland virtual wl_output scale updated to {want}x (client scale={scale:.2})"
+                "wayland virtual output scale updated: int={want_int}x fractional={want_v120}/120 (client={clamped:.2})"
             );
         }
 
@@ -1175,6 +1298,16 @@ mod imp {
                 return;
             };
 
+            // Latch double-buffered wp_viewport.set_destination on commit.
+            let active_viewport_dst = if let Some(surf) = self.surfaces.get_mut(surf_id) {
+                if let Some(pending) = surf.pending_viewport_dst.take() {
+                    surf.viewport_dst = pending;
+                }
+                surf.viewport_dst
+            } else {
+                None
+            };
+
             // Latch double-buffered xdg_surface.set_window_geometry on commit.
             let active_geometry = if let Some(xs) = self.xdg_surfaces.get_mut(&xdg_id) {
                 if let Some(pg) = xs.pending_geometry.take() {
@@ -1259,16 +1392,27 @@ mod imp {
                 self.remove_window(win_id);
                 return;
             }
-            let buf_scale_i32 = if scale.is_finite() && scale >= 1.0 {
-                scale.round() as i32
-            } else {
-                1
+            let (scale_x, scale_y, effective_scale) = match active_viewport_dst {
+                Some((dw, dh)) if dw > 0 && dh > 0 => {
+                    let sx = (raw_w as f32) / (dw as f32);
+                    let sy = (raw_h as f32) / (dh as f32);
+                    (sx, sy, sx)
+                }
+                _ => {
+                    let s = if scale.is_finite() && scale > 0.0 {
+                        scale
+                    } else {
+                        1.0
+                    };
+                    (s, s, s)
+                }
             };
             let (w, h, rgba, geom_origin) = crop_rgba_to_window_geometry(
                 raw_rgba,
                 raw_w,
                 raw_h,
-                buf_scale_i32,
+                scale_x,
+                scale_y,
                 active_geometry,
             );
             if let Some(xs) = self.xdg_surfaces.get_mut(&xdg_id) {
@@ -1287,15 +1431,10 @@ mod imp {
                         last_h,
                         ..
                     } => {
-                        let logical_scale = if scale.is_finite() && scale > 0.0 {
-                            scale
-                        } else {
-                            1.0
-                        };
-                        *last_w = ((w as f32) / logical_scale)
+                        *last_w = ((w as f32) / scale_x)
                             .round()
                             .clamp(1.0, u16::MAX as f32) as u16;
-                        *last_h = ((h as f32) / logical_scale)
+                        *last_h = ((h as f32) / scale_y)
                             .round()
                             .clamp(1.0, u16::MAX as f32) as u16;
                         WindowMeta {
@@ -1306,7 +1445,7 @@ mod imp {
                             rel_y: 0,
                             w,
                             h,
-                            scale,
+                            scale: effective_scale,
                             title: if title.is_empty() {
                                 if app_id.is_empty() {
                                     format!("Wayland Window {win_id}")
@@ -1344,7 +1483,7 @@ mod imp {
                             rel_y: *rel_y,
                             w,
                             h,
-                            scale,
+                            scale: effective_scale,
                             title: String::new(),
                             app_id: "wayland-popup".into(),
                             accept_focus: false,
@@ -1976,6 +2115,10 @@ mod imp {
                     }
                 }
                 self.pointer_win = Some(win_id);
+                self.push_outbound(S2C::CursorShape {
+                    win_id,
+                    shape: CursorShape::Default,
+                });
             }
         }
 
@@ -2575,6 +2718,8 @@ xkb_symbols "(unnamed)" {
                             pending_unpaired_frame: None,
                             frame_callbacks: Vec::new(),
                             buffer_scale: 1,
+                            pending_viewport_dst: None,
+                            viewport_dst: None,
                             win_id: None,
                         },
                     );
@@ -4015,6 +4160,24 @@ xkb_symbols "(unnamed)" {
                         }
                     }
                 }
+                xdg_toplevel::Request::Move { .. } => {
+                    if let Some(wid) = state.xdg_surfaces.get(&xid).map(|xs| xs.win_id) {
+                        state.push_outbound(S2C::WindowStartMove { win_id: wid });
+                    }
+                }
+                xdg_toplevel::Request::Resize { edges, .. } => {
+                    if let (Some(wid), WEnum::Value(edge)) = (
+                        state.xdg_surfaces.get(&xid).map(|xs| xs.win_id),
+                        edges,
+                    ) {
+                        if let Some(direction) = xdg_resize_edge_to_ewmh(edge) {
+                            state.push_outbound(S2C::WindowStartResize {
+                                win_id: wid,
+                                direction,
+                            });
+                        }
+                    }
+                }
                 xdg_toplevel::Request::Destroy => {
                     state.toplevel_to_xdg.remove(&tid);
                     if let Some(xs) = state.xdg_surfaces.get_mut(&xid) {
@@ -4120,6 +4283,207 @@ xkb_symbols "(unnamed)" {
         }
     }
 
+    impl GlobalDispatch<WpViewporter, ()> for CompositorState {
+        fn bind(
+            _state: &mut Self,
+            _handle: &DisplayHandle,
+            _client: &Client,
+            resource: New<WpViewporter>,
+            _global_data: &(),
+            data_init: &mut DataInit<'_, Self>,
+        ) {
+            data_init.init(resource, ());
+        }
+    }
+
+    impl Dispatch<WpViewporter, ()> for CompositorState {
+        fn request(
+            state: &mut Self,
+            _client: &Client,
+            _resource: &WpViewporter,
+            request: wp_viewporter::Request,
+            _data: &(),
+            _dhandle: &DisplayHandle,
+            data_init: &mut DataInit<'_, Self>,
+        ) {
+            if let wp_viewporter::Request::GetViewport { id, surface } = request {
+                let vp = data_init.init(id, ());
+                state.viewports.insert(vp.id(), surface.id());
+            }
+        }
+    }
+
+    impl Dispatch<WpViewport, ()> for CompositorState {
+        fn request(
+            state: &mut Self,
+            _client: &Client,
+            resource: &WpViewport,
+            request: wp_viewport::Request,
+            _data: &(),
+            _dhandle: &DisplayHandle,
+            _data_init: &mut DataInit<'_, Self>,
+        ) {
+            match request {
+                wp_viewport::Request::SetDestination { width, height } => {
+                    if let Some(sid) = state.viewports.get(&resource.id()).cloned() {
+                        if let Some(surf) = state.surfaces.get_mut(&sid) {
+                            if width == -1 && height == -1 {
+                                surf.pending_viewport_dst = Some(None);
+                            } else if width > 0 && height > 0 {
+                                surf.pending_viewport_dst = Some(Some((width, height)));
+                            }
+                        }
+                    }
+                }
+                wp_viewport::Request::Destroy => {
+                    if let Some(sid) = state.viewports.remove(&resource.id()) {
+                        if let Some(surf) = state.surfaces.get_mut(&sid) {
+                            surf.pending_viewport_dst = Some(None);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn destroyed(
+            state: &mut Self,
+            _client: ClientId,
+            resource: &WpViewport,
+            _data: &(),
+        ) {
+            state.viewports.remove(&resource.id());
+        }
+    }
+
+    impl GlobalDispatch<WpFractionalScaleManagerV1, ()> for CompositorState {
+        fn bind(
+            _state: &mut Self,
+            _handle: &DisplayHandle,
+            _client: &Client,
+            resource: New<WpFractionalScaleManagerV1>,
+            _global_data: &(),
+            data_init: &mut DataInit<'_, Self>,
+        ) {
+            data_init.init(resource, ());
+        }
+    }
+
+    impl Dispatch<WpFractionalScaleManagerV1, ()> for CompositorState {
+        fn request(
+            state: &mut Self,
+            _client: &Client,
+            _resource: &WpFractionalScaleManagerV1,
+            request: wp_fractional_scale_manager_v1::Request,
+            _data: &(),
+            _dhandle: &DisplayHandle,
+            data_init: &mut DataInit<'_, Self>,
+        ) {
+            if let wp_fractional_scale_manager_v1::Request::GetFractionalScale { id, .. } = request
+            {
+                let fs = data_init.init(id, ());
+                fs.preferred_scale(fractional_scale_to_v120(state.output_scale_f32));
+                state.fractional_scales.retain(|o| o.is_alive());
+                state.fractional_scales.push(fs);
+            }
+        }
+    }
+
+    impl Dispatch<WpFractionalScaleV1, ()> for CompositorState {
+        fn request(
+            state: &mut Self,
+            _client: &Client,
+            resource: &WpFractionalScaleV1,
+            request: wp_fractional_scale_v1::Request,
+            _data: &(),
+            _dhandle: &DisplayHandle,
+            _data_init: &mut DataInit<'_, Self>,
+        ) {
+            if let wp_fractional_scale_v1::Request::Destroy = request {
+                state.fractional_scales.retain(|fs| fs.id() != resource.id());
+            }
+        }
+
+        fn destroyed(
+            state: &mut Self,
+            _client: ClientId,
+            resource: &WpFractionalScaleV1,
+            _data: &(),
+        ) {
+            state.fractional_scales.retain(|fs| fs.id() != resource.id());
+        }
+    }
+
+    impl GlobalDispatch<WpCursorShapeManagerV1, ()> for CompositorState {
+        fn bind(
+            _state: &mut Self,
+            _handle: &DisplayHandle,
+            _client: &Client,
+            resource: New<WpCursorShapeManagerV1>,
+            _global_data: &(),
+            data_init: &mut DataInit<'_, Self>,
+        ) {
+            data_init.init(resource, ());
+        }
+    }
+
+    impl Dispatch<WpCursorShapeManagerV1, ()> for CompositorState {
+        fn request(
+            _state: &mut Self,
+            _client: &Client,
+            _resource: &WpCursorShapeManagerV1,
+            request: wp_cursor_shape_manager_v1::Request,
+            _data: &(),
+            _dhandle: &DisplayHandle,
+            data_init: &mut DataInit<'_, Self>,
+        ) {
+            match request {
+                wp_cursor_shape_manager_v1::Request::GetPointer {
+                    cursor_shape_device,
+                    ..
+                }
+                | wp_cursor_shape_manager_v1::Request::GetTabletToolV2 {
+                    cursor_shape_device,
+                    ..
+                } => {
+                    data_init.init(cursor_shape_device, ());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    impl Dispatch<WpCursorShapeDeviceV1, ()> for CompositorState {
+        fn request(
+            state: &mut Self,
+            client: &Client,
+            _resource: &WpCursorShapeDeviceV1,
+            request: wp_cursor_shape_device_v1::Request,
+            _data: &(),
+            _dhandle: &DisplayHandle,
+            _data_init: &mut DataInit<'_, Self>,
+        ) {
+            if let wp_cursor_shape_device_v1::Request::SetShape { shape, .. } = request {
+                let Some(win_id) = state.pointer_win else {
+                    return;
+                };
+                let belongs = state
+                    .surface_for_win(win_id)
+                    .and_then(|s| s.client())
+                    .map(|c| c.id() == client.id())
+                    .unwrap_or(false);
+                if belongs {
+                    if let WEnum::Value(s) = shape {
+                        state.push_outbound(S2C::CursorShape {
+                            win_id,
+                            shape: wp_cursor_shape_to_proto(s),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     fn ensure_xdg_runtime_dir() -> std::io::Result<String> {
         if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
             if !dir.is_empty() {
@@ -4212,6 +4576,9 @@ xkb_symbols "(unnamed)" {
                 dh.create_global::<CompositorState, ZwpTextInputManagerV3, _>(1, ());
                 dh.create_global::<CompositorState, XdgWmBase, _>(3, ());
                 dh.create_global::<CompositorState, ZxdgDecorationManagerV1, _>(1, ());
+                dh.create_global::<CompositorState, WpViewporter, _>(1, ());
+                dh.create_global::<CompositorState, WpFractionalScaleManagerV1, _>(1, ());
+                dh.create_global::<CompositorState, WpCursorShapeManagerV1, _>(1, ());
 
                 // Wire XWayland WM command channel now; the Xwayland Wayland client
                 // itself is inserted lazily on `XWaylandEvent::Connected` when an
@@ -4667,7 +5034,7 @@ xkb_symbols "(unnamed)" {
         use super::*;
 
         #[test]
-        fn crop_rgba_to_window_geometry_strips_csd_shadow_margins_at_1x_and_2x() {
+        fn crop_rgba_to_window_geometry_strips_csd_shadow_margins_at_1x_1_5x_and_2x() {
             // 6x4 buffer with distinct (x, y) pixel tags.
             let mut rgba = Vec::with_capacity(6 * 4 * 4);
             for y in 0..4u8 {
@@ -4677,28 +5044,55 @@ xkb_symbols "(unnamed)" {
             }
             // At 1x, crop (1, 1, 4, 2) -> pixels x=1..5, y=1..3.
             let (cw, ch, out, origin) =
-                crop_rgba_to_window_geometry(rgba.clone(), 6, 4, 1, Some((1, 1, 4, 2)));
+                crop_rgba_to_window_geometry(rgba.clone(), 6, 4, 1.0, 1.0, Some((1, 1, 4, 2)));
             assert_eq!((cw, ch, origin), (4, 2, (1, 1)));
             assert_eq!(out.len(), 4 * 2 * 4);
             assert_eq!(&out[0..4], &[1, 1, 0xAA, 0xFF]);
             assert_eq!(&out[12..16], &[4, 1, 0xAA, 0xFF]);
             assert_eq!(&out[16..20], &[1, 2, 0xAA, 0xFF]);
 
+            // At 1.5x fractional scale, logical (2, 0, 2, 2) -> physical (3, 0, 3, 3), origin (2, 0).
+            let (cw15, ch15, out15, origin15) =
+                crop_rgba_to_window_geometry(rgba.clone(), 6, 4, 1.5, 1.5, Some((2, 0, 2, 2)));
+            assert_eq!((cw15, ch15, origin15), (3, 3, (2, 0)));
+            assert_eq!(&out15[0..4], &[3, 0, 0xAA, 0xFF]);
+
             // At 2x, logical (1, 1, 2, 1) -> physical (2, 2, 4, 2), logical origin (1, 1).
             let (cw2, ch2, out2, origin2) =
-                crop_rgba_to_window_geometry(rgba.clone(), 6, 4, 2, Some((1, 1, 2, 1)));
+                crop_rgba_to_window_geometry(rgba.clone(), 6, 4, 2.0, 2.0, Some((1, 1, 2, 1)));
             assert_eq!((cw2, ch2, origin2), (4, 2, (1, 1)));
             assert_eq!(&out2[0..4], &[2, 2, 0xAA, 0xFF]);
             assert_eq!(&out2[28..32], &[5, 3, 0xAA, 0xFF]);
 
             // Clamping negative / oversized geometry never panics.
             let (cw3, ch3, _out3, origin3) =
-                crop_rgba_to_window_geometry(rgba.clone(), 6, 4, 1, Some((-5, -2, 20, 20)));
+                crop_rgba_to_window_geometry(rgba.clone(), 6, 4, 1.0, 1.0, Some((-5, -2, 20, 20)));
             assert_eq!((cw3, ch3, origin3), (6, 4, (0, 0)));
 
             // None geometry is a zero-copy pass-through.
-            let (cw4, ch4, out4, origin4) = crop_rgba_to_window_geometry(rgba, 6, 4, 1, None);
+            let (cw4, ch4, out4, origin4) =
+                crop_rgba_to_window_geometry(rgba, 6, 4, 1.0, 1.0, None);
             assert_eq!((cw4, ch4, origin4, out4.len()), (6, 4, (0, 0), 6 * 4 * 4));
+        }
+
+        #[test]
+        fn fractional_scale_and_resize_edge_and_cursor_helpers() {
+            assert_eq!(fractional_scale_to_v120(1.0), 120);
+            assert_eq!(fractional_scale_to_v120(1.25), 150);
+            assert_eq!(fractional_scale_to_v120(1.5), 180);
+            assert_eq!(fractional_scale_to_v120(1.75), 210);
+            assert_eq!(fractional_scale_to_v120(2.0), 240);
+            assert_eq!(fractional_scale_to_v120(f32::NAN), 120);
+
+            assert_eq!(xdg_resize_edge_to_ewmh(ResizeEdge::TopLeft), Some(0));
+            assert_eq!(xdg_resize_edge_to_ewmh(ResizeEdge::Right), Some(3));
+            assert_eq!(xdg_resize_edge_to_ewmh(ResizeEdge::BottomRight), Some(4));
+            assert_eq!(xdg_resize_edge_to_ewmh(ResizeEdge::Left), Some(7));
+            assert_eq!(xdg_resize_edge_to_ewmh(ResizeEdge::None), None);
+
+            assert_eq!(wp_cursor_shape_to_proto(WpCursorShape::Pointer), CursorShape::Pointer);
+            assert_eq!(wp_cursor_shape_to_proto(WpCursorShape::Text), CursorShape::Text);
+            assert_eq!(wp_cursor_shape_to_proto(WpCursorShape::EwResize), CursorShape::EwResize);
         }
 
         #[test]
