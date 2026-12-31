@@ -622,6 +622,8 @@ mod imp {
         resource: WlSurface,
         pending_buffer: Option<Option<WlBuffer>>,
         current_buffer: Option<WlBuffer>,
+        /// True when `wl_surface.damage` or `wl_surface.damage_buffer` arrived since the last commit.
+        pending_damage: bool,
         /// Cached RGBA frame for an XWayland surface that committed before `WL_SURFACE_ID` arrived.
         pending_unpaired_frame: Option<(u16, u16, Arc<Vec<u8>>)>,
         frame_callbacks: Vec<WlCallback>,
@@ -657,6 +659,8 @@ mod imp {
             last_h: u16,
             maximized: bool,
             fullscreen: bool,
+            /// Negotiated `zxdg_toplevel_decoration_v1` mode (`None` = client did not bind decoration -> CSD).
+            decoration_mode: Option<DecorationMode>,
         },
         Popup {
             resource: XdgPopup,
@@ -667,6 +671,13 @@ mod imp {
             last_w: u16,
             last_h: u16,
         },
+    }
+
+    /// Whether a Wayland `xdg_toplevel` should receive native OS window decorations on the client.
+    /// Per `xdg-decoration-unstable-v1`, a toplevel without a bound decoration object or with
+    /// `ClientSide` draws its own CSD frame, so only `ServerSide` uses native OS decorations.
+    fn toplevel_is_decorated(mode: Option<DecorationMode>) -> bool {
+        matches!(mode, Some(DecorationMode::ServerSide))
     }
 
     fn build_toplevel_states(activated: bool, maximized: bool, fullscreen: bool) -> Vec<u8> {
@@ -1039,9 +1050,23 @@ mod imp {
             &mut self,
             dec: &ZxdgToplevelDecorationV1,
             xdg_id: Option<&ObjectId>,
+            requested: Option<DecorationMode>,
         ) {
-            // Tell clients to use server-side decoration so they don't draw duplicate titlebars.
-            dec.configure(DecorationMode::ServerSide);
+            let mode = match requested {
+                Some(DecorationMode::ClientSide) => DecorationMode::ClientSide,
+                _ => DecorationMode::ServerSide,
+            };
+            if let Some(xid) = xdg_id {
+                if let Some(xs) = self.xdg_surfaces.get_mut(xid) {
+                    if let XdgRole::Toplevel {
+                        decoration_mode, ..
+                    } = &mut xs.role
+                    {
+                        *decoration_mode = Some(mode);
+                    }
+                }
+            }
+            dec.configure(mode);
             if let Some(xid) = xdg_id {
                 self.reconfigure_xdg_toplevel(xid);
             }
@@ -1285,9 +1310,12 @@ mod imp {
                 return;
             };
             let attached = surf.pending_buffer.take();
+            let has_damage = surf.pending_damage;
+            surf.pending_damage = false;
             if let Some(ref pending) = attached {
                 surf.current_buffer = pending.clone();
             }
+            let current_buffer = surf.current_buffer.clone();
             let callbacks: Vec<WlCallback> = surf.frame_callbacks.drain(..).collect();
             let scale = surf.buffer_scale.max(1) as f32;
             let win_id = surf.win_id;
@@ -1322,13 +1350,31 @@ mod imp {
                                 surf.pending_unpaired_frame = None;
                             }
                         }
+                        None if has_damage => {
+                            if let Some(buf) = current_buffer {
+                                let decoded = self
+                                    .decode_buffer_rgba(&buf)
+                                    .map(|(w, h, rgba)| (w, h, Arc::new(rgba)));
+                                if let Some(surf) = self.surfaces.get_mut(surf_id) {
+                                    surf.pending_unpaired_frame = decoded;
+                                }
+                            }
+                        }
                         None => {}
                     }
                 }
                 return;
             };
             if let Some(&xid) = self.win_to_xid.get(&win_id) {
-                self.commit_xwayland_surface(xid, win_id, attached, scale, dh);
+                self.commit_xwayland_surface(
+                    xid,
+                    win_id,
+                    attached,
+                    has_damage,
+                    current_buffer,
+                    scale,
+                    dh,
+                );
                 return;
             }
             let Some(xdg_id) = self.win_to_xdg.get(&win_id).cloned() else {
@@ -1336,8 +1382,12 @@ mod imp {
             };
 
             // Latch double-buffered wp_viewport.set_destination on commit.
+            let mut layout_prop_changed = false;
             let active_viewport_dst = if let Some(surf) = self.surfaces.get_mut(surf_id) {
                 if let Some(pending) = surf.pending_viewport_dst.take() {
+                    if surf.viewport_dst != pending {
+                        layout_prop_changed = true;
+                    }
                     surf.viewport_dst = pending;
                 }
                 surf.viewport_dst
@@ -1348,6 +1398,9 @@ mod imp {
             // Latch double-buffered xdg_surface.set_window_geometry on commit.
             let active_geometry = if let Some(xs) = self.xdg_surfaces.get_mut(&xdg_id) {
                 if let Some(pg) = xs.pending_geometry.take() {
+                    if xs.geometry != Some(pg) {
+                        layout_prop_changed = true;
+                    }
                     xs.geometry = Some(pg);
                 }
                 xs.geometry
@@ -1409,21 +1462,31 @@ mod imp {
                 }
             }
 
-            let buf = match attached {
-                // Commit without a new wl_surface.attach: do not re-read or re-release
-                // a buffer that was already copied and released on an earlier commit.
-                None => return,
+            let (buf, should_release) = match attached {
+                // In-place partial update: client rewrote the already-released current buffer
+                // and committed with wl_surface.damage / damage_buffer (or updated viewport/geometry).
+                None => {
+                    if !(has_damage || layout_prop_changed) {
+                        return;
+                    }
+                    let Some(cur) = current_buffer else {
+                        return;
+                    };
+                    (cur, false)
+                }
                 // Client explicitly attached a null buffer -> unmapped.
                 Some(None) => {
                     self.remove_window(win_id);
                     return;
                 }
-                Some(Some(buf)) => buf,
+                Some(Some(buf)) => (buf, true),
             };
 
             let decoded = self.decode_buffer_rgba(&buf);
-            // Release immediately because we copied the pixels into our snapshot.
-            buf.release();
+            // Release newly attached buffers immediately because we copied the pixels into our snapshot.
+            if should_release {
+                buf.release();
+            }
             let Some((raw_w, raw_h, raw_rgba)) = decoded else {
                 return;
             };
@@ -1468,6 +1531,7 @@ mod imp {
                         app_id,
                         last_w,
                         last_h,
+                        decoration_mode,
                         ..
                     } => {
                         *last_w = ((w as f32) / scale_x)
@@ -1476,6 +1540,7 @@ mod imp {
                         *last_h = ((h as f32) / scale_y)
                             .round()
                             .clamp(1.0, u16::MAX as f32) as u16;
+                        let decorated = toplevel_is_decorated(*decoration_mode);
                         WindowMeta {
                             win_id,
                             kind: WindowKind::Toplevel,
@@ -1501,7 +1566,7 @@ mod imp {
                             },
                             accept_focus: true,
                             input_region: None,
-                            decorated: true,
+                            decorated,
                         }
                     }
                     XdgRole::Popup {
@@ -1587,21 +1652,33 @@ mod imp {
             xid: u32,
             win_id: u32,
             attached: Option<Option<WlBuffer>>,
+            has_damage: bool,
+            current_buffer: Option<WlBuffer>,
             scale: f32,
             dh: &DisplayHandle,
         ) {
-            let buf = match attached {
-                None => return,
+            let (buf, should_release) = match attached {
+                None => {
+                    if !has_damage {
+                        return;
+                    }
+                    let Some(cur) = current_buffer else {
+                        return;
+                    };
+                    (cur, false)
+                }
                 Some(None) => {
                     self.remove_window(win_id);
                     return;
                 }
-                Some(Some(buf)) => buf,
+                Some(Some(buf)) => (buf, true),
             };
             let decoded = self
                 .decode_buffer_rgba(&buf)
                 .map(|(w, h, rgba)| (w, h, Arc::new(rgba)));
-            buf.release();
+            if should_release {
+                buf.release();
+            }
             let Some((w, h, rgba)) = decoded else {
                 return;
             };
@@ -2790,6 +2867,7 @@ xkb_symbols "(unnamed)" {
                             resource: surf,
                             pending_buffer: None,
                             current_buffer: None,
+                            pending_damage: false,
                             pending_unpaired_frame: None,
                             frame_callbacks: Vec::new(),
                             buffer_scale: 1,
@@ -3326,6 +3404,11 @@ xkb_symbols "(unnamed)" {
                 wl_surface::Request::Attach { buffer, .. } => {
                     if let Some(s) = state.surfaces.get_mut(&sid) {
                         s.pending_buffer = Some(buffer);
+                    }
+                }
+                wl_surface::Request::Damage { .. } | wl_surface::Request::DamageBuffer { .. } => {
+                    if let Some(s) = state.surfaces.get_mut(&sid) {
+                        s.pending_damage = true;
                     }
                 }
                 wl_surface::Request::Frame { callback } => {
@@ -3981,6 +4064,7 @@ xkb_symbols "(unnamed)" {
                             last_h: 0,
                             maximized: false,
                             fullscreen: false,
+                            decoration_mode: None,
                         };
                         state.toplevel_to_xdg.insert(tid, xid);
                     }
@@ -4255,7 +4339,7 @@ xkb_symbols "(unnamed)" {
                 if let Some(ref xid) = xdg_id {
                     state.dec_to_xdg.insert(dec.id(), xid.clone());
                 }
-                state.configure_toplevel_decoration(&dec, xdg_id.as_ref());
+                state.configure_toplevel_decoration(&dec, xdg_id.as_ref(), None);
             }
         }
     }
@@ -4271,13 +4355,29 @@ xkb_symbols "(unnamed)" {
             _data_init: &mut DataInit<'_, Self>,
         ) {
             match request {
-                zxdg_toplevel_decoration_v1::Request::SetMode { .. }
-                | zxdg_toplevel_decoration_v1::Request::UnsetMode => {
+                zxdg_toplevel_decoration_v1::Request::SetMode { mode } => {
                     let xdg_id = state.dec_to_xdg.get(&resource.id()).cloned();
-                    state.configure_toplevel_decoration(resource, xdg_id.as_ref());
+                    let requested = match mode {
+                        WEnum::Value(m) => Some(m),
+                        _ => None,
+                    };
+                    state.configure_toplevel_decoration(resource, xdg_id.as_ref(), requested);
+                }
+                zxdg_toplevel_decoration_v1::Request::UnsetMode => {
+                    let xdg_id = state.dec_to_xdg.get(&resource.id()).cloned();
+                    state.configure_toplevel_decoration(resource, xdg_id.as_ref(), None);
                 }
                 zxdg_toplevel_decoration_v1::Request::Destroy => {
-                    state.dec_to_xdg.remove(&resource.id());
+                    if let Some(xid) = state.dec_to_xdg.remove(&resource.id()) {
+                        if let Some(xs) = state.xdg_surfaces.get_mut(&xid) {
+                            if let XdgRole::Toplevel {
+                                decoration_mode, ..
+                            } = &mut xs.role
+                            {
+                                *decoration_mode = None;
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -4289,7 +4389,16 @@ xkb_symbols "(unnamed)" {
             resource: &ZxdgToplevelDecorationV1,
             _data: &(),
         ) {
-            state.dec_to_xdg.remove(&resource.id());
+            if let Some(xid) = state.dec_to_xdg.remove(&resource.id()) {
+                if let Some(xs) = state.xdg_surfaces.get_mut(&xid) {
+                    if let XdgRole::Toplevel {
+                        decoration_mode, ..
+                    } = &mut xs.role
+                    {
+                        *decoration_mode = None;
+                    }
+                }
+            }
         }
     }
 
@@ -5141,6 +5250,10 @@ xkb_symbols "(unnamed)" {
             assert_eq!(scroll_delta_to_v120(-0.25), Some(-30));
             assert_eq!(scroll_delta_to_v120(0.001), Some(1));
             assert_eq!(scroll_delta_to_v120(-0.001), Some(-1));
+
+            assert!(!toplevel_is_decorated(None));
+            assert!(!toplevel_is_decorated(Some(DecorationMode::ClientSide)));
+            assert!(toplevel_is_decorated(Some(DecorationMode::ServerSide)));
         }
 
         #[test]
