@@ -3999,7 +3999,7 @@ xkb_symbols "(unnamed)" {
         let shared = Arc::new(Mutex::new(SharedState::default()));
         let (input_tx, input_rx) = mpsc::channel::<C2S>();
 
-        let mut xwl_bridge = if xwayland {
+        let xwl_bridge = if xwayland {
             Some(spawn_xwayland_bridge(socket_name.clone(), stop.clone())?)
         } else {
             None

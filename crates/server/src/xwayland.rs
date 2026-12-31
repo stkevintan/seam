@@ -1184,7 +1184,7 @@ mod imp {
                         let _ = event_tx.send(XWaylandEvent::Disconnected);
                         let _ = child.kill();
                         let _ = child.wait();
-                        return;
+                        return true;
                     }
                 }
             }
