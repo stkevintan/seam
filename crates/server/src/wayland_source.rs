@@ -1672,7 +1672,11 @@ mod imp {
                         self.remove_window(xw.win_id);
                     }
                 }
+                XWaylandEvent::Connected(_) => {
+                    // Handled in the compositor loop before handle_xwayland_event.
+                }
                 XWaylandEvent::Disconnected => {
+                    self.xwayland_client_id = None;
                     self.pending_xwl_pairs.clear();
                     let all_xwl: Vec<XWaylandWindowState> =
                         self.xwayland_windows.drain().map(|(_, xw)| xw).collect();
@@ -3995,7 +3999,7 @@ xkb_symbols "(unnamed)" {
         let shared = Arc::new(Mutex::new(SharedState::default()));
         let (input_tx, input_rx) = mpsc::channel::<C2S>();
 
-        let mut xwl_bridge = if xwayland {
+        let xwl_bridge = if xwayland {
             Some(spawn_xwayland_bridge(socket_name.clone(), stop.clone())?)
         } else {
             None
@@ -4038,23 +4042,11 @@ xkb_symbols "(unnamed)" {
                 dh.create_global::<CompositorState, XdgWmBase, _>(3, ());
                 dh.create_global::<CompositorState, ZxdgDecorationManagerV1, _>(1, ());
 
-                // Register Xwayland's pre-connected Wayland client socket immediately so
-                // Xwayland can complete its registry handshake and emit its DISPLAY number.
-                if let Some(ref mut bridge) = xwl_bridge {
-                    if let Some(stream) = bridge.wl_client_stream.take() {
-                        let data = Arc::new(SeamClientData {
-                            disconnected: client_disconnected.clone(),
-                        });
-                        match dh.insert_client(stream, data) {
-                            Ok(client) => {
-                                state.xwayland_client_id = Some(client.id());
-                                state.xwl_cmd_tx = Some(bridge.cmd_tx.clone());
-                            }
-                            Err(e) => {
-                                tracing::error!("insert Xwayland client failed: {e}");
-                            }
-                        }
-                    }
+                // Wire XWayland WM command channel now; the Xwayland Wayland client
+                // itself is inserted lazily on `XWaylandEvent::Connected` when an
+                // X11 client first connects to DISPLAY.
+                if let Some(ref bridge) = xwl_bridge {
+                    state.xwl_cmd_tx = Some(bridge.cmd_tx.clone());
                 }
 
                 while !stop.load(Ordering::SeqCst) {
@@ -4072,10 +4064,25 @@ xkb_symbols "(unnamed)" {
                     if let Err(e) = display.dispatch_clients(&mut state) {
                         tracing::warn!("Wayland dispatch_clients error: {e}");
                     }
-                    // Drain XWayland WM events (window map/pair/geometry/title/unmap).
+                    // Drain XWayland WM events (lazy activation, window map/pair/geometry/title/unmap).
                     if let Some(ref bridge) = xwl_bridge {
                         while let Ok(ev) = bridge.event_rx.try_recv() {
-                            state.handle_xwayland_event(ev, &dh);
+                            match ev {
+                                XWaylandEvent::Connected(stream) => {
+                                    let data = Arc::new(SeamClientData {
+                                        disconnected: client_disconnected.clone(),
+                                    });
+                                    match dh.insert_client(stream, data) {
+                                        Ok(client) => {
+                                            state.xwayland_client_id = Some(client.id());
+                                        }
+                                        Err(e) => {
+                                            tracing::error!("insert Xwayland client failed: {e}");
+                                        }
+                                    }
+                                }
+                                other => state.handle_xwayland_event(other, &dh),
+                            }
                         }
                     }
                     // Drain C2S input from active WebRTC session.

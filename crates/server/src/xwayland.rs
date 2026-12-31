@@ -1,11 +1,14 @@
-//! Rootless XWayland bridge for `--mode wayland --xwayland` (Linux only).
+//! Lazy on-demand rootless XWayland bridge for Wayland mode (Linux only).
 //!
-//! Spawns `Xwayland -rootless` connected directly to Seam's in-process Wayland
-//! compositor via `WAYLAND_SOCKET`, runs a minimal `x11rb` X11 Window Manager
-//! over `-wm <fd>` (with `CompositeRedirectSubwindows`), and pairs each X11
-//! window (`WL_SURFACE_ID`) with its `wl_surface` so legacy X11 apps (e.g.
-//! WeChat, xterm, Electron/X11) share the exact same Wayland Atlas + WebRTC
-//! pipeline as native Wayland apps.
+//! Pre-binds `/tmp/.X11-unix/X<n>` (both filesystem and Linux abstract Unix
+//! sockets) and `/tmp/.X<n>-lock` at server startup without spawning `Xwayland`.
+//! When the first X11 client connects, spawns `Xwayland :<n> -rootless
+//! -listenfd <unix> -listenfd <abstract>` connected directly to Seam's
+//! in-process Wayland compositor via `WAYLAND_SOCKET`, runs a minimal `x11rb`
+//! X11 Window Manager over `-wm <fd>` (with `CompositeRedirectSubwindows`),
+//! and pairs each X11 window (`WL_SURFACE_ID`) with its `wl_surface` so legacy
+//! X11 apps (e.g. WeChat, xterm, Electron/X11) share the exact same Wayland
+//! Atlas + WebRTC pipeline as native Wayland apps.
 
 #[cfg(not(target_os = "linux"))]
 mod imp {
@@ -30,10 +33,12 @@ mod imp {
 #[cfg(target_os = "linux")]
 mod imp {
     use std::collections::HashMap;
-    use std::io::Read;
+    use std::ffi::CString;
+    use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt;
+    use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
@@ -54,8 +59,11 @@ mod imp {
     use crate::x11_source::parse_net_wm_icon;
 
     /// Events sent from the XWayland X11 WM thread to the Wayland compositor thread.
-    #[derive(Debug, Clone)]
+    #[derive(Debug)]
     pub enum XWaylandEvent {
+        /// A lazily-spawned `Xwayland` instance needs its Wayland client socket
+        /// registered with `DisplayHandle` (strictly ordered with `Disconnected`).
+        Connected(UnixStream),
         WindowMapped {
             xid: u32,
             override_redirect: bool,
@@ -111,7 +119,6 @@ mod imp {
     }
 
     pub struct XWaylandBridge {
-        pub wl_client_stream: Option<UnixStream>,
         pub event_rx: mpsc::Receiver<XWaylandEvent>,
         pub cmd_tx: mpsc::Sender<XWaylandCmd>,
         pub display_name: Arc<Mutex<Option<String>>>,
@@ -126,6 +133,192 @@ mod imp {
                 let _ = j.join();
             }
         }
+    }
+
+    /// Owns the pre-bound X11 listening sockets and `/tmp/.X<n>-lock` for lazy
+    /// `Xwayland -listenfd` activation. Automatically unlinks both on Drop.
+    struct X11ListenSockets {
+        display_name: String,
+        lock_path: PathBuf,
+        sock_path: PathBuf,
+        unix_fd: OwnedFd,
+        abstract_fd: OwnedFd,
+    }
+
+    impl Drop for X11ListenSockets {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.sock_path);
+            let _ = std::fs::remove_file(&self.lock_path);
+        }
+    }
+
+    fn try_create_x11_lock(lock_path: &std::path::Path) -> std::io::Result<bool> {
+        let cpath = CString::new(lock_path.as_os_str().as_encoded_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid lock path")
+        })?;
+        for attempt in 0..2 {
+            let fd = unsafe {
+                libc::open(
+                    cpath.as_ptr(),
+                    libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_CLOEXEC,
+                    0o444,
+                )
+            };
+            if fd >= 0 {
+                let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+                let mut file = std::fs::File::from(owned);
+                let line = format!("{:10}\n", std::process::id());
+                if let Err(e) = file.write_all(line.as_bytes()) {
+                    let _ = std::fs::remove_file(lock_path);
+                    return Err(e);
+                }
+                return Ok(true);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EEXIST) {
+                return Err(err);
+            }
+            if attempt == 0 {
+                // Recover stale lock left behind by a dead process.
+                if let Ok(content) = std::fs::read_to_string(lock_path) {
+                    if let Ok(pid) = content.trim().parse::<libc::pid_t>() {
+                        if pid > 0 {
+                            let alive = unsafe { libc::kill(pid, 0) };
+                            if alive == -1
+                                && std::io::Error::last_os_error().raw_os_error()
+                                    == Some(libc::ESRCH)
+                            {
+                                if std::fs::remove_file(lock_path).is_ok() {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(false);
+        }
+        Ok(false)
+    }
+
+    fn bind_unix_listen_socket(path: &str, abstract_ns: bool) -> std::io::Result<OwnedFd> {
+        let raw = unsafe {
+            libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        if raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+
+        let bytes = path.as_bytes();
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let max_len = addr.sun_path.len();
+        let addr_len = if abstract_ns {
+            if 1 + bytes.len() > max_len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "abstract socket path too long",
+                ));
+            }
+            addr.sun_path[0] = 0;
+            for (i, &b) in bytes.iter().enumerate() {
+                addr.sun_path[1 + i] = b as libc::c_char;
+            }
+            std::mem::offset_of!(libc::sockaddr_un, sun_path) + 1 + bytes.len()
+        } else {
+            if bytes.len() + 1 > max_len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "unix socket path too long",
+                ));
+            }
+            for (i, &b) in bytes.iter().enumerate() {
+                addr.sun_path[i] = b as libc::c_char;
+            }
+            addr.sun_path[bytes.len()] = 0;
+            std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1
+        };
+
+        let rc = unsafe {
+            libc::bind(
+                fd.as_raw_fd(),
+                &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+                addr_len as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let rc = unsafe { libc::listen(fd.as_raw_fd(), 128) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(fd)
+    }
+
+    fn bind_x11_listen_sockets() -> std::io::Result<X11ListenSockets> {
+        let x11_dir = PathBuf::from("/tmp/.X11-unix");
+        if !x11_dir.exists() {
+            let _ = std::fs::create_dir_all(&x11_dir);
+            unsafe {
+                let c = CString::new("/tmp/.X11-unix").unwrap();
+                libc::chmod(c.as_ptr(), 0o1777);
+            }
+        }
+
+        let mut last_err = std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            "no free X11 display number in 0..100",
+        );
+        for display_num in 0..100u32 {
+            let lock_path = PathBuf::from(format!("/tmp/.X{display_num}-lock"));
+            match try_create_x11_lock(&lock_path) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    last_err = e;
+                    continue;
+                }
+            }
+
+            let sock_str = format!("/tmp/.X11-unix/X{display_num}");
+            let sock_path = PathBuf::from(&sock_str);
+            // We hold the lock file for `display_num`, so any leftover socket file is stale.
+            let _ = std::fs::remove_file(&sock_path);
+
+            let unix_fd = match bind_unix_listen_socket(&sock_str, false) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&lock_path);
+                    last_err = e;
+                    continue;
+                }
+            };
+            let abstract_fd = match bind_unix_listen_socket(&sock_str, true) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    drop(unix_fd);
+                    let _ = std::fs::remove_file(&sock_path);
+                    let _ = std::fs::remove_file(&lock_path);
+                    last_err = e;
+                    continue;
+                }
+            };
+
+            return Ok(X11ListenSockets {
+                display_name: format!(":{display_num}"),
+                lock_path,
+                sock_path,
+                unix_fd,
+                abstract_fd,
+            });
+        }
+        Err(last_err)
     }
 
     fn socketpair_cloexec() -> std::io::Result<(OwnedFd, OwnedFd)> {
@@ -221,6 +414,7 @@ mod imp {
 
     struct WmAtoms {
         wl_surface_id: Atom,
+        wm_s0: Atom,
         wm_protocols: Atom,
         wm_delete_window: Atom,
         wm_change_state: Atom,
@@ -258,6 +452,7 @@ mod imp {
             };
             Ok(Self {
                 wl_surface_id: get(b"WL_SURFACE_ID")?,
+                wm_s0: get(b"WM_S0")?,
                 wm_protocols: get(b"WM_PROTOCOLS")?,
                 wm_delete_window: get(b"WM_DELETE_WINDOW")?,
                 wm_change_state: get(b"WM_CHANGE_STATE")?,
@@ -549,29 +744,32 @@ mod imp {
         let _ = conn.flush();
     }
 
-    fn run_xwayland_wm_thread(
+    /// Returns `true` if `Xwayland` completed startup and the WM acquired
+    /// `WM_S0` (so `Xwayland` took over accepting from `-listenfd`), or `false`
+    /// if startup/WM initialization failed before `WM_S0` was acquired.
+    fn run_xwayland_wm_session(
         mut child: Child,
         disp_r: OwnedFd,
         wm_comp: OwnedFd,
-        wayland_socket_name: String,
-        display_slot: Arc<Mutex<Option<String>>>,
-        event_tx: mpsc::Sender<XWaylandEvent>,
-        cmd_rx: mpsc::Receiver<XWaylandCmd>,
-        stop: Arc<AtomicBool>,
-        local_stop: Arc<AtomicBool>,
-    ) {
-        let display_name = match read_display_fd(disp_r, Duration::from_secs(15), &stop, &local_stop)
+        wayland_socket_name: &str,
+        event_tx: &mpsc::Sender<XWaylandEvent>,
+        cmd_rx: &mpsc::Receiver<XWaylandCmd>,
+        stop: &AtomicBool,
+        local_stop: &AtomicBool,
+    ) -> bool {
+        let display_name = match read_display_fd(disp_r, Duration::from_secs(15), stop, local_stop)
         {
             Ok(d) => d,
             Err(e) => {
                 tracing::error!("Xwayland startup failed: {e}");
+                let _ = event_tx.send(XWaylandEvent::Disconnected);
                 let _ = child.kill();
                 let _ = child.wait();
-                return;
+                return false;
             }
         };
         tracing::info!(
-            "seam-xwayland listening on DISPLAY={display_name} (rootless, bridged to WAYLAND_DISPLAY={wayland_socket_name})"
+            "seam-xwayland active on DISPLAY={display_name} (rootless, bridged to WAYLAND_DISPLAY={wayland_socket_name})"
         );
 
         let wm_stream = UnixStream::from(wm_comp);
@@ -580,9 +778,10 @@ mod imp {
             Ok(s) => s,
             Err(e) => {
                 tracing::error!("Xwayland -wm DefaultStream wrap failed: {e}");
+                let _ = event_tx.send(XWaylandEvent::Disconnected);
                 let _ = child.kill();
                 let _ = child.wait();
-                return;
+                return false;
             }
         };
         let conn =
@@ -591,9 +790,10 @@ mod imp {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::error!("Xwayland -wm X11 connection failed: {e}");
+                    let _ = event_tx.send(XWaylandEvent::Disconnected);
                     let _ = child.kill();
                     let _ = child.wait();
-                    return;
+                    return false;
                 }
             };
 
@@ -602,9 +802,10 @@ mod imp {
             Ok(a) => a,
             Err(e) => {
                 tracing::error!("Xwayland WM intern atoms failed: {e}");
+                let _ = event_tx.send(XWaylandEvent::Disconnected);
                 let _ = child.kill();
                 let _ = child.wait();
-                return;
+                return false;
             }
         };
 
@@ -664,6 +865,10 @@ mod imp {
                 "seam-xwayland-wm".len() as u32,
                 b"seam-xwayland-wm",
             );
+            // Acquire the ICCCM WM_S0 selection. When Xwayland is launched with
+            // both `-wm` and `-listenfd`, it defers accepting clients on the
+            // `-listenfd` sockets until the WM takes ownership of `WM_S0`.
+            let _ = conn.set_selection_owner(wm_win, atoms.wm_s0, x11rb::CURRENT_TIME);
             let supported: [u32; 13] = [
                 atoms.net_supporting_wm_check,
                 atoms.net_wm_name,
@@ -691,19 +896,6 @@ mod imp {
             );
         }
         let _ = conn.flush();
-
-        struct DisplaySlotGuard(Arc<Mutex<Option<String>>>);
-        impl Drop for DisplaySlotGuard {
-            fn drop(&mut self) {
-                if let Ok(mut g) = self.0.lock() {
-                    *g = None;
-                }
-            }
-        }
-        if let Ok(mut g) = display_slot.lock() {
-            *g = Some(display_name.clone());
-        }
-        let _display_guard = DisplaySlotGuard(display_slot);
 
         let mut override_redirects: HashMap<u32, bool> = HashMap::new();
         let mut tracked_states: HashMap<u32, TrackedNetState> = HashMap::new();
@@ -998,7 +1190,7 @@ mod imp {
                         let _ = event_tx.send(XWaylandEvent::Disconnected);
                         let _ = child.kill();
                         let _ = child.wait();
-                        return;
+                        return true;
                     }
                 }
             }
@@ -1010,30 +1202,70 @@ mod imp {
         let _ = child.kill();
         let _ = child.wait();
         tracing::info!("seam-xwayland stopped ({display_name})");
+        true
     }
 
-    /// Spawns `Xwayland -rootless` and its accompanying `x11rb` WM thread.
-    ///
-    /// The caller MUST immediately insert `bridge.wl_client_stream` into the
-    /// Wayland `DisplayHandle` and start dispatching clients so `Xwayland` can
-    /// complete its registry handshake and emit its `:N` display number.
-    pub fn spawn_xwayland_bridge(
-        wayland_socket_name: String,
-        stop: Arc<AtomicBool>,
-    ) -> std::io::Result<XWaylandBridge> {
+    /// Drains and closes any pending connections queued on the pre-bound X11
+    /// listening sockets when no `Xwayland` child is running (e.g. after a
+    /// spawn or pre-readiness startup failure), so stuck clients receive an
+    /// immediate EOF and `poll()` returns to idle instead of spinning.
+    fn drain_pending_connections(sockets: &X11ListenSockets) {
+        for fd in [sockets.unix_fd.as_raw_fd(), sockets.abstract_fd.as_raw_fd()] {
+            let orig_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if orig_flags < 0 {
+                continue;
+            }
+            if orig_flags & libc::O_NONBLOCK == 0 {
+                let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, orig_flags | libc::O_NONBLOCK) };
+            }
+            loop {
+                let accepted = unsafe {
+                    libc::accept4(
+                        fd,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                    )
+                };
+                if accepted >= 0 {
+                    unsafe { libc::close(accepted) };
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            if orig_flags & libc::O_NONBLOCK == 0 {
+                let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, orig_flags) };
+            }
+        }
+    }
+
+    fn spawn_xwayland_process(
+        sockets: &X11ListenSockets,
+    ) -> std::io::Result<(Child, OwnedFd, OwnedFd, OwnedFd)> {
         let (wl_comp, wl_child) = socketpair_cloexec()?;
         let (wm_comp, wm_child) = socketpair_cloexec()?;
         let (disp_r, disp_w) = pipe_cloexec()?;
 
+        let unix_raw = sockets.unix_fd.as_raw_fd();
+        let abs_raw = sockets.abstract_fd.as_raw_fd();
         let wl_child_raw = wl_child.as_raw_fd();
         let wm_child_raw = wm_child.as_raw_fd();
         let disp_w_raw = disp_w.as_raw_fd();
 
         let mut cmd = Command::new("Xwayland");
         cmd.args([
+            &sockets.display_name,
             "-rootless",
             "-noreset",
             "-terminate",
+            "-listenfd",
+            &unix_raw.to_string(),
+            "-listenfd",
+            &abs_raw.to_string(),
             "-displayfd",
             &disp_w_raw.to_string(),
             "-wm",
@@ -1045,10 +1277,10 @@ mod imp {
         .stderr(Stdio::inherit());
 
         // SAFETY: only async-signal-safe `fcntl` calls to clear FD_CLOEXEC on
-        // the three fds intentionally handed to Xwayland.
+        // the five fds intentionally inherited by Xwayland.
         unsafe {
             cmd.pre_exec(move || {
-                for fd in [wl_child_raw, wm_child_raw, disp_w_raw] {
+                for fd in [unix_raw, abs_raw, wl_child_raw, wm_child_raw, disp_w_raw] {
                     let flags = libc::fcntl(fd, libc::F_GETFD);
                     if flags < 0 {
                         return Err(std::io::Error::last_os_error());
@@ -1067,25 +1299,149 @@ mod imp {
                 format!("failed to spawn Xwayland (is xwayland installed?): {e}"),
             )
         })?;
-        // Close child-side ends in parent immediately.
+        // Close child-side ends in parent immediately; listen sockets stay open
+        // in parent so we can re-arm if Xwayland later exits.
         drop(wl_child);
         drop(wm_child);
         drop(disp_w);
 
+        Ok((child, wl_comp, wm_comp, disp_r))
+    }
+
+    fn run_lazy_xwayland_loop(
+        sockets: X11ListenSockets,
+        wayland_socket_name: String,
+        display_slot: Arc<Mutex<Option<String>>>,
+        event_tx: mpsc::Sender<XWaylandEvent>,
+        cmd_rx: mpsc::Receiver<XWaylandCmd>,
+        stop: Arc<AtomicBool>,
+        local_stop: Arc<AtomicBool>,
+    ) {
+        struct DisplaySlotGuard(Arc<Mutex<Option<String>>>);
+        impl Drop for DisplaySlotGuard {
+            fn drop(&mut self) {
+                if let Ok(mut g) = self.0.lock() {
+                    *g = None;
+                }
+            }
+        }
+        let _display_guard = DisplaySlotGuard(display_slot);
+
+        tracing::info!(
+            "seam-xwayland armed (lazy) on DISPLAY={} (bridged to WAYLAND_DISPLAY={wayland_socket_name})",
+            sockets.display_name
+        );
+
+        let unix_raw = sockets.unix_fd.as_raw_fd();
+        let abs_raw = sockets.abstract_fd.as_raw_fd();
+
+        while !stop.load(Ordering::SeqCst) && !local_stop.load(Ordering::SeqCst) {
+            // Drain stale WM commands while Xwayland is dormant.
+            while cmd_rx.try_recv().is_ok() {}
+
+            let mut pfds = [
+                libc::pollfd {
+                    fd: unix_raw,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: abs_raw,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 50) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                tracing::warn!("Xwayland lazy poll error: {err}");
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            if rc == 0 {
+                continue;
+            }
+            if (pfds[0].revents | pfds[1].revents) & libc::POLLIN == 0 {
+                continue;
+            }
+
+            tracing::info!(
+                "X11 client connected to DISPLAY={}; lazily spawning Xwayland",
+                sockets.display_name
+            );
+            let started = Instant::now();
+            match spawn_xwayland_process(&sockets) {
+                Ok((child, wl_comp, wm_comp, disp_r)) => {
+                    if event_tx
+                        .send(XWaylandEvent::Connected(UnixStream::from(wl_comp)))
+                        .is_err()
+                    {
+                        let mut child = child;
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    let became_ready = run_xwayland_wm_session(
+                        child,
+                        disp_r,
+                        wm_comp,
+                        &wayland_socket_name,
+                        &event_tx,
+                        &cmd_rx,
+                        &stop,
+                        &local_stop,
+                    );
+                    if !became_ready {
+                        drain_pending_connections(&sockets);
+                    }
+                    if !stop.load(Ordering::SeqCst)
+                        && !local_stop.load(Ordering::SeqCst)
+                        && started.elapsed() < Duration::from_secs(1)
+                    {
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                }
+                Err(e) => {
+                    tracing::error!("lazy Xwayland spawn failed: {e}");
+                    drain_pending_connections(&sockets);
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(500));
+                }
+            }
+        }
+    }
+
+    /// Arms lazy on-demand `Xwayland -rootless` activation by pre-binding
+    /// `/tmp/.X11-unix/X<n>` (filesystem + abstract) and spawning the background
+    /// activator / X11 WM thread.
+    ///
+    /// No `Xwayland` process is launched until an X11 client actually connects
+    /// to the allocated `DISPLAY=:<n>`. When activated, an
+    /// `XWaylandEvent::Connected(UnixStream)` event is emitted on `event_rx`
+    /// (strictly ordered with `WindowMapped` / `Disconnected`) so the Wayland
+    /// compositor loop inserts the client into `DisplayHandle`.
+    pub fn spawn_xwayland_bridge(
+        wayland_socket_name: String,
+        stop: Arc<AtomicBool>,
+    ) -> std::io::Result<XWaylandBridge> {
+        let sockets = bind_x11_listen_sockets()?;
+        let display_name = Arc::new(Mutex::new(Some(sockets.display_name.clone())));
+        let display_slot = display_name.clone();
         let (event_tx, event_rx) = mpsc::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel();
-        let display_name = Arc::new(Mutex::new(None));
-        let display_slot = display_name.clone();
         let local_stop = Arc::new(AtomicBool::new(false));
         let local_stop_w = local_stop.clone();
 
         let wm_join = thread::Builder::new()
             .name("seam-xwayland-wm".into())
             .spawn(move || {
-                run_xwayland_wm_thread(
-                    child,
-                    disp_r,
-                    wm_comp,
+                run_lazy_xwayland_loop(
+                    sockets,
                     wayland_socket_name,
                     display_slot,
                     event_tx,
@@ -1096,7 +1452,6 @@ mod imp {
             })?;
 
         Ok(XWaylandBridge {
-            wl_client_stream: Some(UnixStream::from(wl_comp)),
             event_rx,
             cmd_tx,
             display_name,
@@ -1118,9 +1473,52 @@ mod imp {
             assert_eq!(parse_display_fd_output(b"abc\n"), None);
         }
 
+        #[test]
+        fn bind_x11_listen_sockets_allocates_distinct_displays_and_cleans_up() {
+            let s1 = bind_x11_listen_sockets().expect("bind first lazy X11 socket");
+            assert!(s1.display_name.starts_with(':'));
+            assert!(s1.lock_path.exists());
+            assert!(s1.sock_path.exists());
+
+            let s2 = bind_x11_listen_sockets().expect("bind second lazy X11 socket");
+            assert_ne!(s1.display_name, s2.display_name);
+            assert!(s2.lock_path.exists());
+            assert!(s2.sock_path.exists());
+
+            // Connecting an X11 client must wake poll(POLLIN) on unix_fd without
+            // needing accept() yet.
+            let mut client =
+                UnixStream::connect(&s1.sock_path).expect("connect to pre-bound X11 socket");
+            let mut pfd = libc::pollfd {
+                fd: s1.unix_fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
+            assert_eq!(rc, 1);
+            assert_ne!(pfd.revents & libc::POLLIN, 0);
+
+            // Draining pending connections on startup failure must clear POLLIN
+            // and deliver EOF to the queued client.
+            drain_pending_connections(&s1);
+            pfd.revents = 0;
+            let rc = unsafe { libc::poll(&mut pfd, 1, 10) };
+            assert_eq!(rc, 0);
+            let mut buf = [0u8; 8];
+            assert_eq!(std::io::Read::read(&mut client, &mut buf).unwrap(), 0);
+
+            let lock1 = s1.lock_path.clone();
+            let sock1 = s1.sock_path.clone();
+            drop(s1);
+            drop(s2);
+            assert!(!lock1.exists());
+            assert!(!sock1.exists());
+        }
+
         fn dummy_atoms() -> WmAtoms {
             WmAtoms {
                 wl_surface_id: 1,
+                wm_s0: 27,
                 net_wm_name: 2,
                 utf8_string: 3,
                 wm_protocols: 4,
