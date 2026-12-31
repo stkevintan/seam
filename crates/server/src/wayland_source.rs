@@ -769,6 +769,16 @@ mod imp {
     ///
     /// Returns `(cropped_w, cropped_h, cropped_rgba, logical_origin)` with zero copies
     /// when no cropping is needed.
+    /// Returns true when a `WindowMeta` update should bump `meta_seq` and emit `S2C::WindowUpdate`.
+    fn window_meta_changed(prev: &WindowMeta, next: &WindowMeta) -> bool {
+        prev.w != next.w
+            || prev.h != next.h
+            || (prev.scale - next.scale).abs() > 1e-3
+            || prev.title != next.title
+            || prev.rel_x != next.rel_x
+            || prev.rel_y != next.rel_y
+    }
+
     fn crop_rgba_to_window_geometry(
         rgba: Vec<u8>,
         buf_w: u16,
@@ -1499,11 +1509,7 @@ mod imp {
             let mut is_new_toplevel = false;
             if let Ok(mut shared) = self.shared.lock() {
                 if let Some(existing) = shared.windows.get_mut(&win_id) {
-                    let meta_changed = existing.meta.w != meta.w
-                        || existing.meta.h != meta.h
-                        || existing.meta.title != meta.title
-                        || existing.meta.rel_x != meta.rel_x
-                        || existing.meta.rel_y != meta.rel_y;
+                    let meta_changed = window_meta_changed(&existing.meta, &meta);
                     existing.meta = meta;
                     existing.rgba = rgba;
                     existing.frame_seq = existing.frame_seq.wrapping_add(1);
@@ -2086,11 +2092,8 @@ mod imp {
             }
         }
 
-        fn ensure_pointer_enter(&mut self, win_id: u32, x: f64, y: f64) {
+        fn leave_pointer_focus(&mut self) {
             self.prune_dead_seat_resources();
-            if self.pointer_win == Some(win_id) {
-                return;
-            }
             if let Some(old_id) = self.pointer_win.take() {
                 if let Some(old_surf) = self.surface_for_win(old_id) {
                     let serial = self.next_serial();
@@ -2104,6 +2107,14 @@ mod imp {
                     }
                 }
             }
+        }
+
+        fn ensure_pointer_enter(&mut self, win_id: u32, x: f64, y: f64) {
+            self.prune_dead_seat_resources();
+            if self.pointer_win == Some(win_id) {
+                return;
+            }
+            self.leave_pointer_focus();
             if let Some(new_surf) = self.surface_for_win(win_id) {
                 let serial = self.next_serial();
                 for p in &self.pointers {
@@ -4162,6 +4173,9 @@ xkb_symbols "(unnamed)" {
                 }
                 xdg_toplevel::Request::Move { .. } => {
                     if let Some(wid) = state.xdg_surfaces.get(&xid).map(|xs| xs.win_id) {
+                        if state.pointer_win == Some(wid) {
+                            state.leave_pointer_focus();
+                        }
                         state.push_outbound(S2C::WindowStartMove { win_id: wid });
                     }
                 }
@@ -4171,6 +4185,9 @@ xkb_symbols "(unnamed)" {
                         edges,
                     ) {
                         if let Some(direction) = xdg_resize_edge_to_ewmh(edge) {
+                            if state.pointer_win == Some(wid) {
+                                state.leave_pointer_focus();
+                            }
                             state.push_outbound(S2C::WindowStartResize {
                                 win_id: wid,
                                 direction,
@@ -5093,6 +5110,30 @@ xkb_symbols "(unnamed)" {
             assert_eq!(wp_cursor_shape_to_proto(WpCursorShape::Pointer), CursorShape::Pointer);
             assert_eq!(wp_cursor_shape_to_proto(WpCursorShape::Text), CursorShape::Text);
             assert_eq!(wp_cursor_shape_to_proto(WpCursorShape::EwResize), CursorShape::EwResize);
+
+            let base = WindowMeta {
+                win_id: 1,
+                kind: WindowKind::Toplevel,
+                parent: None,
+                rel_x: 0,
+                rel_y: 0,
+                w: 1200,
+                h: 900,
+                scale: 1.0,
+                title: "demo".into(),
+                app_id: None,
+                wm_class: None,
+                min_w: None,
+                min_h: None,
+                max_w: None,
+                max_h: None,
+                input_region: None,
+                decorated: false,
+            };
+            assert!(!window_meta_changed(&base, &base));
+            let mut scaled = base.clone();
+            scaled.scale = 1.5;
+            assert!(window_meta_changed(&base, &scaled));
         }
 
         #[test]
