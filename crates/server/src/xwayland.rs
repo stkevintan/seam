@@ -744,9 +744,9 @@ mod imp {
         let _ = conn.flush();
     }
 
-    /// Returns `true` if `Xwayland` completed startup (`read_display_fd` succeeded
-    /// and it took over accepting from `-listenfd`), or `false` if startup failed
-    /// before `Xwayland` became ready.
+    /// Returns `true` if `Xwayland` completed startup and the WM acquired
+    /// `WM_S0` (so `Xwayland` took over accepting from `-listenfd`), or `false`
+    /// if startup/WM initialization failed before `WM_S0` was acquired.
     fn run_xwayland_wm_session(
         mut child: Child,
         disp_r: OwnedFd,
@@ -781,7 +781,7 @@ mod imp {
                 let _ = event_tx.send(XWaylandEvent::Disconnected);
                 let _ = child.kill();
                 let _ = child.wait();
-                return true;
+                return false;
             }
         };
         let conn =
@@ -793,7 +793,7 @@ mod imp {
                     let _ = event_tx.send(XWaylandEvent::Disconnected);
                     let _ = child.kill();
                     let _ = child.wait();
-                    return true;
+                    return false;
                 }
             };
 
@@ -805,7 +805,7 @@ mod imp {
                 let _ = event_tx.send(XWaylandEvent::Disconnected);
                 let _ = child.kill();
                 let _ = child.wait();
-                return true;
+                return false;
             }
         };
 
