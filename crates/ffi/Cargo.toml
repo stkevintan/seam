@@ -1,0 +1,29 @@
+[package]
+name = "wlcast-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "UniFFI bindings for wlcast-core (Swift / Kotlin / native desktop & mobile apps)"
+
+[lib]
+name = "wlcast_ffi"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+default = []
+# Enable the `uniffi-bindgen` CLI binary for generating Swift/Kotlin bindings.
+bindgen-cli = ["uniffi/cli"]
+
+[dependencies]
+wlcast-proto = { path = "../proto" }
+wlcast-core = { path = "../core", default-features = false }
+uniffi = "0.29"
+thiserror = "2"
+
+[dev-dependencies]
+wlcast-server = { path = "../server" }

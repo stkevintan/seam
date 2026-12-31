@@ -8,6 +8,6 @@ pub mod webrtc;
 pub use decoder::{DecodedFrame, DecoderKind};
 pub use session::{LayoutSnapshot, SessionEffect, SessionState};
 pub use webrtc::{
-    AudioOutputMode, ClientConnection, ClientEvent, ConnectOptions, TlsClientConfig,
+    AudioOutputMode, ClientConnection, ClientEvent, ClientHandle, ConnectOptions, TlsClientConfig,
     VideoOutputMode,
 };
