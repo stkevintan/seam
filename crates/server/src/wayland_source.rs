@@ -129,7 +129,7 @@ mod imp {
         wl_data_source::{self, WlDataSource},
         wl_keyboard::{self, KeyState, KeymapFormat, WlKeyboard},
         wl_output::{self, Subpixel, Transform, WlOutput},
-        wl_pointer::{self, Axis, ButtonState, WlPointer},
+        wl_pointer::{self, Axis, AxisSource, ButtonState, WlPointer},
         wl_region::{self, WlRegion},
         wl_seat::{self, Capability, WlSeat},
         wl_shm::{self, Format as ShmFormat, WlShm},
@@ -669,9 +669,11 @@ mod imp {
         },
     }
 
-    fn build_toplevel_states(maximized: bool, fullscreen: bool) -> Vec<u8> {
+    fn build_toplevel_states(activated: bool, maximized: bool, fullscreen: bool) -> Vec<u8> {
         let mut states = Vec::with_capacity(12);
-        states.extend_from_slice(&(ToplevelState::Activated as u32).to_ne_bytes());
+        if activated {
+            states.extend_from_slice(&(ToplevelState::Activated as u32).to_ne_bytes());
+        }
         if maximized {
             states.extend_from_slice(&(ToplevelState::Maximized as u32).to_ne_bytes());
         }
@@ -679,6 +681,20 @@ mod imp {
             states.extend_from_slice(&(ToplevelState::Fullscreen as u32).to_ne_bytes());
         }
         states
+    }
+
+    /// Convert a wheel scroll delta (in wheel detents, Wayland sign convention) to `wl_pointer::axis_value120`.
+    /// Returns `None` when the delta is effectively zero (Wayland forbids sending 0 in `axis_value120`).
+    fn scroll_delta_to_v120(wayland_detents: f64) -> Option<i32> {
+        if !wayland_detents.is_finite() || wayland_detents.abs() <= 1e-4 {
+            return None;
+        }
+        let raw = (wayland_detents * 120.0).round().clamp(-120_000.0, 120_000.0) as i32;
+        if raw == 0 {
+            Some(if wayland_detents > 0.0 { 1 } else { -1 })
+        } else {
+            Some(raw)
+        }
     }
 
     struct XdgSurfaceState {
@@ -990,18 +1006,11 @@ mod imp {
                 .unwrap_or((0, 0))
         }
 
-        fn configure_toplevel_decoration(
-            &mut self,
-            dec: &ZxdgToplevelDecorationV1,
-            xdg_id: Option<&ObjectId>,
-        ) {
-            // Tell clients to use server-side decoration so they don't draw duplicate titlebars.
-            dec.configure(DecorationMode::ServerSide);
-            let Some(xid) = xdg_id else {
-                return;
-            };
+        fn reconfigure_xdg_toplevel(&mut self, xdg_id: &ObjectId) {
             let serial = self.next_serial();
-            if let Some(xs) = self.xdg_surfaces.get_mut(xid) {
+            if let Some(xs) = self.xdg_surfaces.get_mut(xdg_id) {
+                let wid = xs.win_id;
+                let activated = self.focused_win == Some(wid);
                 if let XdgRole::Toplevel {
                     resource,
                     initial_configured,
@@ -1013,7 +1022,7 @@ mod imp {
                 } = &mut xs.role
                 {
                     if *initial_configured {
-                        let states = build_toplevel_states(*maximized, *fullscreen);
+                        let states = build_toplevel_states(activated, *maximized, *fullscreen);
                         let (cw, ch) = if *last_w > 0 && *last_h > 0 {
                             (*last_w as i32, *last_h as i32)
                         } else {
@@ -1023,6 +1032,24 @@ mod imp {
                         xs.resource.configure(serial);
                     }
                 }
+            }
+        }
+
+        fn configure_toplevel_decoration(
+            &mut self,
+            dec: &ZxdgToplevelDecorationV1,
+            xdg_id: Option<&ObjectId>,
+        ) {
+            // Tell clients to use server-side decoration so they don't draw duplicate titlebars.
+            dec.configure(DecorationMode::ServerSide);
+            if let Some(xid) = xdg_id {
+                self.reconfigure_xdg_toplevel(xid);
+            }
+        }
+
+        fn configure_toplevel_by_win_id(&mut self, win_id: u32) {
+            if let Some(xdg_id) = self.win_to_xdg.get(&win_id).cloned() {
+                self.reconfigure_xdg_toplevel(&xdg_id);
             }
         }
 
@@ -1353,7 +1380,9 @@ mod imp {
                             ..
                         } => {
                             *initial_configured = true;
-                            let states = build_toplevel_states(*maximized, *fullscreen);
+                            let activated =
+                                self.focused_win.is_none() || self.focused_win == Some(xs.win_id);
+                            let states = build_toplevel_states(activated, *maximized, *fullscreen);
                             resource.configure(0, 0, states);
                             xs.resource.configure(serial);
                         }
@@ -2090,6 +2119,12 @@ mod imp {
                     }
                 }
             }
+            if let Some(old_id) = old {
+                self.configure_toplevel_by_win_id(old_id);
+            }
+            if let Some(new_id) = self.focused_win {
+                self.configure_toplevel_by_win_id(new_id);
+            }
         }
 
         fn leave_pointer_focus(&mut self) {
@@ -2190,17 +2225,44 @@ mod imp {
                     let (fx, fy) = self.last_pointer_pos;
                     self.ensure_pointer_enter(win_id, fx, fy);
                     let time = self.now_ms();
+                    // Wayland VerticalScroll positive = down; Seam dy > 0 = wheel up.
+                    let wy = -(dy as f64);
+                    let wx = dx as f64;
+                    let v120_y = scroll_delta_to_v120(wy);
+                    let v120_x = scroll_delta_to_v120(wx);
+                    if v120_y.is_none() && v120_x.is_none() {
+                        return;
+                    }
                     if let Some(surf) = self.surface_for_win(win_id) {
                         for p in &self.pointers {
                             if p.client() == surf.client() {
-                                if dy.abs() > 0.01 {
-                                    // Wayland VerticalScroll positive = down; Seam dy > 0 = wheel up.
-                                    p.axis(time, Axis::VerticalScroll, (-dy as f64) * 15.0);
+                                let ver = p.version();
+                                if ver >= 5 {
+                                    p.axis_source(AxisSource::Wheel);
                                 }
-                                if dx.abs() > 0.01 {
-                                    p.axis(time, Axis::HorizontalScroll, (dx as f64) * 15.0);
+                                if let Some(v) = v120_y {
+                                    if ver >= 8 {
+                                        p.axis_value120(Axis::VerticalScroll, v);
+                                    } else if ver >= 5 {
+                                        let steps = wy.round() as i32;
+                                        if steps != 0 {
+                                            p.axis_discrete(Axis::VerticalScroll, steps);
+                                        }
+                                    }
+                                    p.axis(time, Axis::VerticalScroll, wy * 15.0);
                                 }
-                                if p.version() >= 5 {
+                                if let Some(v) = v120_x {
+                                    if ver >= 8 {
+                                        p.axis_value120(Axis::HorizontalScroll, v);
+                                    } else if ver >= 5 {
+                                        let steps = wx.round() as i32;
+                                        if steps != 0 {
+                                            p.axis_discrete(Axis::HorizontalScroll, steps);
+                                        }
+                                    }
+                                    p.axis(time, Axis::HorizontalScroll, wx * 15.0);
+                                }
+                                if ver >= 5 {
                                     p.frame();
                                 }
                             }
@@ -2287,7 +2349,8 @@ mod imp {
                         {
                             *last_w = w.max(1);
                             *last_h = h.max(1);
-                            let states = build_toplevel_states(*maximized, *fullscreen);
+                            let activated = self.focused_win == Some(win_id);
+                            let states = build_toplevel_states(activated, *maximized, *fullscreen);
                             resource.configure(*last_w as i32, *last_h as i32, states);
                             xs.resource.configure(serial);
                         }
@@ -2369,7 +2432,8 @@ mod imp {
                         {
                             *cur_max = maximized;
                             *cur_fs = fullscreen;
-                            let states = build_toplevel_states(*cur_max, *cur_fs);
+                            let activated = self.focused_win == Some(win_id);
+                            let states = build_toplevel_states(activated, *cur_max, *cur_fs);
                             let (cw, ch) = if *last_w > 0 && *last_h > 0 {
                                 (*last_w as i32, *last_h as i32)
                             } else {
@@ -4028,146 +4092,75 @@ xkb_symbols "(unnamed)" {
                 xdg_toplevel::Request::SetMinimized => {
                     if let Some(wid) = state.xdg_surfaces.get(&xid).map(|xs| xs.win_id) {
                         if let Ok(mut shared) = state.shared.lock() {
-                            shared.outbound_events.push(S2C::WindowState {
-                                win_id: wid,
-                                action: WindowStateAction::SetMinimized(true),
-                            });
+                            shared.push_window_state(wid, WindowStateAction::SetMinimized(true));
                         }
                     }
                 }
                 xdg_toplevel::Request::SetMaximized => {
-                    let serial = state.next_serial();
-                    if let Some(xs) = state.xdg_surfaces.get_mut(&xid) {
-                        let wid = xs.win_id;
-                        if let XdgRole::Toplevel {
-                            resource,
-                            initial_configured,
-                            last_w,
-                            last_h,
-                            maximized,
-                            fullscreen,
-                            ..
-                        } = &mut xs.role
-                        {
+                    let wid = state.xdg_surfaces.get_mut(&xid).map(|xs| {
+                        if let XdgRole::Toplevel { maximized, .. } = &mut xs.role {
                             *maximized = true;
-                            if *initial_configured {
-                                let states = build_toplevel_states(*maximized, *fullscreen);
-                                let (cw, ch) = if *last_w > 0 && *last_h > 0 {
-                                    (*last_w as i32, *last_h as i32)
-                                } else {
-                                    (0, 0)
-                                };
-                                resource.configure(cw, ch, states);
-                                xs.resource.configure(serial);
-                            }
                         }
+                        xs.win_id
+                    });
+                    if let Some(wid) = wid {
+                        state.reconfigure_xdg_toplevel(&xid);
                         if let Ok(mut shared) = state.shared.lock() {
-                            shared.outbound_events.push(S2C::WindowState {
-                                win_id: wid,
-                                action: WindowStateAction::SetMaximized(Some(true)),
-                            });
+                            shared.push_window_state(
+                                wid,
+                                WindowStateAction::SetMaximized(Some(true)),
+                            );
                         }
                     }
                 }
                 xdg_toplevel::Request::UnsetMaximized => {
-                    let serial = state.next_serial();
-                    if let Some(xs) = state.xdg_surfaces.get_mut(&xid) {
-                        let wid = xs.win_id;
-                        if let XdgRole::Toplevel {
-                            resource,
-                            initial_configured,
-                            last_w,
-                            last_h,
-                            maximized,
-                            fullscreen,
-                            ..
-                        } = &mut xs.role
-                        {
+                    let wid = state.xdg_surfaces.get_mut(&xid).map(|xs| {
+                        if let XdgRole::Toplevel { maximized, .. } = &mut xs.role {
                             *maximized = false;
-                            if *initial_configured {
-                                let states = build_toplevel_states(*maximized, *fullscreen);
-                                let (cw, ch) = if *last_w > 0 && *last_h > 0 {
-                                    (*last_w as i32, *last_h as i32)
-                                } else {
-                                    (0, 0)
-                                };
-                                resource.configure(cw, ch, states);
-                                xs.resource.configure(serial);
-                            }
                         }
+                        xs.win_id
+                    });
+                    if let Some(wid) = wid {
+                        state.reconfigure_xdg_toplevel(&xid);
                         if let Ok(mut shared) = state.shared.lock() {
-                            shared.outbound_events.push(S2C::WindowState {
-                                win_id: wid,
-                                action: WindowStateAction::SetMaximized(Some(false)),
-                            });
+                            shared.push_window_state(
+                                wid,
+                                WindowStateAction::SetMaximized(Some(false)),
+                            );
                         }
                     }
                 }
                 xdg_toplevel::Request::SetFullscreen { .. } => {
-                    let serial = state.next_serial();
-                    if let Some(xs) = state.xdg_surfaces.get_mut(&xid) {
-                        let wid = xs.win_id;
-                        if let XdgRole::Toplevel {
-                            resource,
-                            initial_configured,
-                            last_w,
-                            last_h,
-                            maximized,
-                            fullscreen,
-                            ..
-                        } = &mut xs.role
-                        {
+                    let wid = state.xdg_surfaces.get_mut(&xid).map(|xs| {
+                        if let XdgRole::Toplevel { fullscreen, .. } = &mut xs.role {
                             *fullscreen = true;
-                            if *initial_configured {
-                                let states = build_toplevel_states(*maximized, *fullscreen);
-                                let (cw, ch) = if *last_w > 0 && *last_h > 0 {
-                                    (*last_w as i32, *last_h as i32)
-                                } else {
-                                    (0, 0)
-                                };
-                                resource.configure(cw, ch, states);
-                                xs.resource.configure(serial);
-                            }
                         }
+                        xs.win_id
+                    });
+                    if let Some(wid) = wid {
+                        state.reconfigure_xdg_toplevel(&xid);
                         if let Ok(mut shared) = state.shared.lock() {
-                            shared.outbound_events.push(S2C::WindowState {
-                                win_id: wid,
-                                action: WindowStateAction::SetFullscreen(Some(true)),
-                            });
+                            shared.push_window_state(
+                                wid,
+                                WindowStateAction::SetFullscreen(Some(true)),
+                            );
                         }
                     }
                 }
                 xdg_toplevel::Request::UnsetFullscreen => {
-                    let serial = state.next_serial();
-                    if let Some(xs) = state.xdg_surfaces.get_mut(&xid) {
-                        let wid = xs.win_id;
-                        if let XdgRole::Toplevel {
-                            resource,
-                            initial_configured,
-                            last_w,
-                            last_h,
-                            maximized,
-                            fullscreen,
-                            ..
-                        } = &mut xs.role
-                        {
+                    let wid = state.xdg_surfaces.get_mut(&xid).map(|xs| {
+                        if let XdgRole::Toplevel { fullscreen, .. } = &mut xs.role {
                             *fullscreen = false;
-                            if *initial_configured {
-                                let states = build_toplevel_states(*maximized, *fullscreen);
-                                let (cw, ch) = if *last_w > 0 && *last_h > 0 {
-                                    (*last_w as i32, *last_h as i32)
-                                } else {
-                                    (0, 0)
-                                };
-                                resource.configure(cw, ch, states);
-                                xs.resource.configure(serial);
-                            }
                         }
+                        xs.win_id
+                    });
+                    if let Some(wid) = wid {
+                        state.reconfigure_xdg_toplevel(&xid);
                         if let Ok(mut shared) = state.shared.lock() {
-                            shared.outbound_events.push(S2C::WindowState {
-                                win_id: wid,
-                                action: WindowStateAction::SetFullscreen(Some(false)),
-                            });
+                            shared.push_window_state(
+                                wid,
+                                WindowStateAction::SetFullscreen(Some(false)),
+                            );
                         }
                     }
                 }
@@ -4588,7 +4581,7 @@ xkb_symbols "(unnamed)" {
                     dh.create_global::<CompositorState, ZwpLinuxDmabufV1, _>(dmabuf_version, ());
                 }
                 dh.create_global::<CompositorState, WlOutput, _>(3, ());
-                dh.create_global::<CompositorState, WlSeat, _>(7, ());
+                dh.create_global::<CompositorState, WlSeat, _>(8, ());
                 dh.create_global::<CompositorState, WlDataDeviceManager, _>(3, ());
                 dh.create_global::<CompositorState, ZwpTextInputManagerV3, _>(1, ());
                 dh.create_global::<CompositorState, XdgWmBase, _>(3, ());
@@ -5130,6 +5123,24 @@ xkb_symbols "(unnamed)" {
             let mut scaled = base.clone();
             scaled.scale = 1.5;
             assert!(window_meta_changed(&base, &scaled));
+
+            assert!(build_toplevel_states(false, false, false).is_empty());
+            assert_eq!(
+                build_toplevel_states(true, false, false),
+                (ToplevelState::Activated as u32).to_ne_bytes()
+            );
+            assert_eq!(build_toplevel_states(true, true, true).len(), 12);
+            assert_eq!(build_toplevel_states(false, true, false).len(), 4);
+
+            assert_eq!(scroll_delta_to_v120(0.0), None);
+            assert_eq!(scroll_delta_to_v120(f64::NAN), None);
+            assert_eq!(scroll_delta_to_v120(f64::INFINITY), None);
+            assert_eq!(scroll_delta_to_v120(f64::NEG_INFINITY), None);
+            assert_eq!(scroll_delta_to_v120(1e-5), None);
+            assert_eq!(scroll_delta_to_v120(1.0), Some(120));
+            assert_eq!(scroll_delta_to_v120(-0.25), Some(-30));
+            assert_eq!(scroll_delta_to_v120(0.001), Some(1));
+            assert_eq!(scroll_delta_to_v120(-0.001), Some(-1));
         }
 
         #[test]
