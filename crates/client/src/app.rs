@@ -970,10 +970,18 @@ impl SeamApp {
                     });
                 }
                 if !is_transient_overlay && (local_scale - remote_scale).abs() > 0.05 {
+                    let inner_logical = self
+                        .windows_by_remote
+                        .get(&win_id)
+                        .map(|w| w.inner_size().to_logical::<u32>(local_scale as f64));
+                    let (req_w, req_h) = inner_logical
+                        .filter(|s| s.width > 0 && s.height > 0)
+                        .map(|s| (s.width, s.height))
+                        .unwrap_or((logical_w.max(1), logical_h.max(1)));
                     self.conn.send(C2S::WindowResize {
                         win_id,
-                        w: logical_w.min(u16::MAX as u32) as u16,
-                        h: logical_h.min(u16::MAX as u32) as u16,
+                        w: req_w.min(u16::MAX as u32) as u16,
+                        h: req_h.min(u16::MAX as u32) as u16,
                         scale: local_scale,
                     });
                 }
