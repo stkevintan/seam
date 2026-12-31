@@ -32,6 +32,13 @@ jobs:
         run: cargo test --workspace
       - name: Verify headless wlcast-core without audio feature
         run: cargo check -p wlcast-core --no-default-features
+      - name: Verify UniFFI Swift & Kotlin binding generation
+        run: |
+          cargo build -p wlcast-ffi
+          cargo run -p wlcast-ffi --features bindgen-cli --bin uniffi-bindgen -- generate --library target/debug/libwlcast_ffi.so --language swift --out-dir target/uniffi-swift
+          cargo run -p wlcast-ffi --features bindgen-cli --bin uniffi-bindgen -- generate --library target/debug/libwlcast_ffi.so --language kotlin --out-dir target/uniffi-kotlin
+          test -f target/uniffi-swift/wlcast_ffi.swift
+          test -f target/uniffi-kotlin/uniffi/wlcast_ffi/wlcast_ffi.kt
 
   windows:
     name: Windows (x86_64)
@@ -44,6 +51,8 @@ jobs:
         run: cargo test -p wlcast-proto -p wlcast-atlas -p wlcast-server -p wlcast-cli --lib
       - name: Test wlcast-core & Media Foundation H.264 decoder
         run: cargo test -p wlcast-core --lib --test e2e_m0 -- --nocapture
+      - name: Test wlcast-ffi
+        run: cargo test -p wlcast-ffi
       - name: Verify headless wlcast-core without audio feature
         run: cargo check -p wlcast-core --no-default-features
 
@@ -54,8 +63,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Test wlcast-core & wlcast-cli on macOS
+      - name: Test wlcast-core, wlcast-ffi & wlcast-cli on macOS
         run: |
           cargo test -p wlcast-cli --lib
           cargo test -p wlcast-core --lib --test e2e_m0
+          cargo test -p wlcast-ffi
           cargo check -p wlcast-core --no-default-features

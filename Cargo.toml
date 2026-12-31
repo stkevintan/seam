@@ -4,6 +4,7 @@ members = [
     "crates/proto",
     "crates/atlas",
     "crates/core",
+    "crates/ffi",
     "crates/server",
     "crates/cli",
 ]

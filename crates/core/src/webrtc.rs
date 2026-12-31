@@ -91,9 +91,41 @@ enum ClientCommand {
     RequestKeyframe,
 }
 
+/// Thread-safe, cloneable handle for sending commands to a running [`ClientConnection`]
+/// or requesting shutdown from another thread (e.g., an FFI callback/UI thread).
+#[derive(Clone)]
+pub struct ClientHandle {
+    cmd_tx: Arc<std::sync::Mutex<Sender<ClientCommand>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl ClientHandle {
+    pub fn send(&self, msg: C2S) {
+        if let Ok(tx) = self.cmd_tx.lock() {
+            let _ = tx.send(ClientCommand::Send(msg, false));
+        }
+    }
+
+    pub fn send_reliable(&self, msg: C2S) {
+        if let Ok(tx) = self.cmd_tx.lock() {
+            let _ = tx.send(ClientCommand::Send(msg, true));
+        }
+    }
+
+    pub fn request_keyframe(&self) {
+        if let Ok(tx) = self.cmd_tx.lock() {
+            let _ = tx.send(ClientCommand::RequestKeyframe);
+        }
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
 pub struct ClientConnection {
     pub events: Receiver<ClientEvent>,
-    cmd_tx: Sender<ClientCommand>,
+    cmd_tx: Arc<std::sync::Mutex<Sender<ClientCommand>>>,
     stop: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
@@ -116,6 +148,11 @@ impl ClientConnection {
         local_ip: IpAddr,
         opts: &ConnectOptions,
     ) -> Result<Self, String> {
+        static CRYPTO_INIT: std::sync::Once = std::sync::Once::new();
+        CRYPTO_INIT.call_once(|| {
+            str0m::crypto::from_feature_flags().install_process_default();
+        });
+
         if opts.video_output == VideoOutputMode::Decoded {
             #[cfg(not(target_os = "windows"))]
             if opts.decoder == DecoderKind::MediaFoundation {
@@ -209,7 +246,7 @@ impl ClientConnection {
         match init_rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 events: ev_rx,
-                cmd_tx,
+                cmd_tx: Arc::new(std::sync::Mutex::new(cmd_tx)),
                 stop,
                 join: Some(join),
             }),
@@ -224,21 +261,34 @@ impl ClientConnection {
         }
     }
 
+    pub fn handle(&self) -> ClientHandle {
+        ClientHandle {
+            cmd_tx: self.cmd_tx.clone(),
+            stop: self.stop.clone(),
+        }
+    }
+
     pub fn send(&self, msg: C2S) {
-        let _ = self.cmd_tx.send(ClientCommand::Send(msg, false));
+        if let Ok(tx) = self.cmd_tx.lock() {
+            let _ = tx.send(ClientCommand::Send(msg, false));
+        }
     }
 
     /// Sends a message over the reliable ordered `dc-input` channel (used for
     /// `PointerMove` right before `PointerButton`/`PointerScroll` so clicks never
     /// race ahead of unreliable `dc-pointer` updates over high-latency/VPN links).
     pub fn send_reliable(&self, msg: C2S) {
-        let _ = self.cmd_tx.send(ClientCommand::Send(msg, true));
+        if let Ok(tx) = self.cmd_tx.lock() {
+            let _ = tx.send(ClientCommand::Send(msg, true));
+        }
     }
 
     /// Request a fresh H.264 IDR keyframe (PLI) from the server, e.g. when a native
     /// hardware decoder in [`VideoOutputMode::EncodedAnnexB`] resets or misses a reference frame.
     pub fn request_keyframe(&self) {
-        let _ = self.cmd_tx.send(ClientCommand::RequestKeyframe);
+        if let Ok(tx) = self.cmd_tx.lock() {
+            let _ = tx.send(ClientCommand::RequestKeyframe);
+        }
     }
 
     pub fn shutdown(mut self) {
