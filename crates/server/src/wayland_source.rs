@@ -5114,7 +5114,7 @@ xkb_symbols "(unnamed)" {
             let base = WindowMeta {
                 win_id: 1,
                 kind: WindowKind::Toplevel,
-                parent_id: 0,
+                parent_id: None,
                 rel_x: 0,
                 rel_y: 0,
                 w: 1200,
