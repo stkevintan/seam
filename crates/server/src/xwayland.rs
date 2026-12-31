@@ -45,7 +45,7 @@ mod imp {
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
-    use seam_proto::WindowStateAction;
+    use wlcast_proto::WindowStateAction;
     use x11rb::connection::Connection;
     use x11rb::protocol::composite::{self, Redirect};
     use x11rb::protocol::xproto::{

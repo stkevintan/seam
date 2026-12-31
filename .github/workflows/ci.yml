@@ -30,6 +30,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Test workspace
         run: cargo test --workspace
+      - name: Verify headless wlcast-core without audio feature
+        run: cargo check -p wlcast-core --no-default-features
 
   windows:
     name: Windows (x86_64)
@@ -38,10 +40,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Test core & server crates
-        run: cargo test -p seam-proto -p seam-atlas -p seam-server --lib
-      - name: Test client & Media Foundation H.264 decoder
-        run: cargo test -p seam-client --lib --test e2e_m0 -- --nocapture
+      - name: Test proto, atlas, server & CLI crates
+        run: cargo test -p wlcast-proto -p wlcast-atlas -p wlcast-server -p wlcast-cli --lib
+      - name: Test wlcast-core & Media Foundation H.264 decoder
+        run: cargo test -p wlcast-core --lib --test e2e_m0 -- --nocapture
+      - name: Verify headless wlcast-core without audio feature
+        run: cargo check -p wlcast-core --no-default-features
 
   macos:
     name: macOS (arm64)
@@ -50,5 +54,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Test client on macOS
-        run: cargo test -p seam-client --lib --test e2e_m0
+      - name: Test wlcast-core & wlcast-cli on macOS
+        run: |
+          cargo test -p wlcast-cli --lib
+          cargo test -p wlcast-core --lib --test e2e_m0
+          cargo check -p wlcast-core --no-default-features

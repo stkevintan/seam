@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use seam_proto::{
+use wlcast_proto::{
     build_epoch_sei_nalu, decode_c2s, encode_s2c, C2S, ChromaFormat, DC_BULK, DC_CTRL, DC_INPUT,
     DC_POINTER, S2C, VideoCodec,
 };

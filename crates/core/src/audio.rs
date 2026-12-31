@@ -1,7 +1,11 @@
+#[cfg(feature = "audio")]
 use std::collections::VecDeque;
+#[cfg(feature = "audio")]
 use std::sync::mpsc::{self, Receiver};
+#[cfg(feature = "audio")]
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "audio")]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 /// Decodes one ITU-T G.711 μ-law (PCMU) byte into normalized `f32` in `[-1.0, 1.0]`.
@@ -19,6 +23,7 @@ pub fn decode_mulaw_sample(u_val: u8) -> f32 {
     (sample as f32) / 32768.0
 }
 
+#[cfg(feature = "audio")]
 pub struct AudioPlayer {
     queue: Arc<Mutex<VecDeque<f32>>>,
     dst_rate: u32,
@@ -26,6 +31,7 @@ pub struct AudioPlayer {
     frames_received: u64,
 }
 
+#[cfg(feature = "audio")]
 impl AudioPlayer {
     pub fn try_new() -> Self {
         let queue = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(16_000)));
@@ -183,10 +189,12 @@ pub fn encode_mulaw_sample(sample: f32) -> u8 {
 }
 
 /// Opt-in local microphone capture (default input device -> 8 kHz mono 20 ms PCMU frames).
+#[cfg(feature = "audio")]
 pub struct MicCapture {
     _stream: cpal::Stream,
 }
 
+#[cfg(feature = "audio")]
 impl MicCapture {
     pub fn try_new() -> Option<(Self, Receiver<Vec<u8>>)> {
         let host = cpal::default_host();

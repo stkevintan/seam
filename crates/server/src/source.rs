@@ -1,5 +1,5 @@
-use seam_atlas::AtlasSnapshot;
-use seam_proto::{C2S, S2C};
+use wlcast_atlas::AtlasSnapshot;
+use wlcast_proto::{C2S, S2C};
 
 /// Abstraction over a multi-window frame & event source (synthetic demo, X11 Composite, or Wayland/Smithay).
 pub trait WindowSource: Send {

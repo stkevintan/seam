@@ -1,7 +1,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
-use seam_server::{spawn_server, CaptureMode, EncoderKind, ServerConfig, TlsServerConfig};
+use wlcast_server::{spawn_server, CaptureMode, EncoderKind, ServerConfig, TlsServerConfig};
 
 fn main() {
     tracing_subscriber::fmt()
@@ -14,12 +14,14 @@ fn main() {
     str0m::crypto::from_feature_flags().install_process_default();
 
     let mut config = ServerConfig::default();
-    if let Ok(tok) = std::env::var("SEAM_TOKEN") {
+    if let Ok(tok) = std::env::var("WLCAST_TOKEN").or_else(|_| std::env::var("SEAM_TOKEN")) {
         if !tok.is_empty() {
             config.auth_token = Some(tok);
         }
     }
-    if let Ok(domains) = std::env::var("SEAM_REMOTE_URL_DOMAINS") {
+    if let Ok(domains) = std::env::var("WLCAST_REMOTE_URL_DOMAINS")
+        .or_else(|_| std::env::var("SEAM_REMOTE_URL_DOMAINS"))
+    {
         for d in domains.split(',') {
             let d = d.trim();
             if !d.is_empty() {
@@ -189,7 +191,7 @@ fn main() {
     }
 
     if let Some(url) = open_url_arg {
-        if let Err(e) = seam_server::url_router::cli_open_url(
+        if let Err(e) = wlcast_server::url_router::cli_open_url(
             &url,
             config.url_routing.socket_path.as_deref(),
             config.url_routing.remote_browser.as_deref(),

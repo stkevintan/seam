@@ -916,8 +916,8 @@ mod tests {
     #[test]
     fn mf_h264_live_decode_color_and_resize_roundtrip() {
         use crate::decoder::VideoDecoder;
-        use seam_proto::AtlasSlot;
-        use seam_server::encoder::{OpenH264Encoder, VideoEncoder};
+        use wlcast_proto::AtlasSlot;
+        use wlcast_server::encoder::{OpenH264Encoder, VideoEncoder};
 
         let mut dec = MfH264Decoder::new().expect("MfH264Decoder::new on Windows");
         eprintln!("MF_DECODER_BACKEND={}", dec.name());

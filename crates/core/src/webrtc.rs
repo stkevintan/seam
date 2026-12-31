@@ -10,17 +10,22 @@ use std::time::{Duration, Instant};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
-use seam_proto::{
+use wlcast_proto::{
     decode_s2c, encode_c2s, extract_epoch_from_annexb, C2S, DC_BULK, DC_CTRL, DC_INPUT, DC_POINTER,
     S2C,
 };
 use str0m::change::SdpAnswer;
 use str0m::channel::{ChannelConfig, ChannelId, Reliability};
+#[cfg(feature = "audio")]
 use str0m::format::Codec;
+#[cfg(feature = "audio")]
 use str0m::media::{Direction, Frequency, KeyframeRequestKind, MediaKind, MediaTime, Mid};
+#[cfg(not(feature = "audio"))]
+use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, RtcConfig};
 
+#[cfg(feature = "audio")]
 use crate::audio::{AudioPlayer, MicCapture};
 use crate::decoder::{create_decoder, DecodedFrame, DecoderKind};
 
@@ -34,12 +39,35 @@ pub struct TlsClientConfig {
     pub insecure_skip_verify: bool,
 }
 
+/// How received H.264 Access Units are surfaced to the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VideoOutputMode {
+    /// Decode in Rust using [`DecoderKind`] and emit [`ClientEvent::VideoFrame`].
+    #[default]
+    Decoded,
+    /// Forward raw H.264 Annex-B Access Units via [`ClientEvent::EncodedVideo`] so native
+    /// frontends can feed VideoToolbox/Metal, MediaCodec/Surface, or D3D11/MF zero-copy.
+    EncodedAnnexB,
+}
+
+/// How received G.711 μ-law (PCMU) audio packets are handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AudioOutputMode {
+    /// Play directly through the system audio output (`cpal`, requires `audio` feature).
+    #[default]
+    System,
+    /// Emit raw 8 kHz mono PCMU packets via [`ClientEvent::AudioPcmu`] for native audio engines.
+    RawPcmu,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ConnectOptions {
     pub auth_token: Option<String>,
     pub tls: Option<TlsClientConfig>,
     pub mic_enabled: bool,
     pub decoder: DecoderKind,
+    pub video_output: VideoOutputMode,
+    pub audio_output: AudioOutputMode,
 }
 
 #[derive(Debug)]
@@ -51,11 +79,21 @@ pub enum ClientEvent {
         epoch: Option<u32>,
         frame: DecodedFrame,
     },
+    EncodedVideo {
+        epoch: Option<u32>,
+        annexb: Vec<u8>,
+    },
+    AudioPcmu(Vec<u8>),
+}
+
+enum ClientCommand {
+    Send(C2S, bool),
+    RequestKeyframe,
 }
 
 pub struct ClientConnection {
     pub events: Receiver<ClientEvent>,
-    cmd_tx: Sender<(C2S, bool)>,
+    cmd_tx: Sender<ClientCommand>,
     stop: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
@@ -68,9 +106,7 @@ impl ClientConnection {
     ) -> Result<Self, String> {
         let opts = ConnectOptions {
             auth_token: auth_token.map(str::to_string),
-            tls: None,
-            mic_enabled: false,
-            decoder: DecoderKind::Auto,
+            ..ConnectOptions::default()
         };
         Self::connect_with_options(server_addr, local_ip, &opts)
     }
@@ -80,13 +116,15 @@ impl ClientConnection {
         local_ip: IpAddr,
         opts: &ConnectOptions,
     ) -> Result<Self, String> {
-        #[cfg(not(target_os = "windows"))]
-        if opts.decoder == DecoderKind::MediaFoundation {
-            return Err("mf-h264 decoder is only supported on Windows".to_string());
-        }
-        #[cfg(not(target_os = "macos"))]
-        if opts.decoder == DecoderKind::VideoToolbox {
-            return Err("vt-h264 decoder is only supported on macOS".to_string());
+        if opts.video_output == VideoOutputMode::Decoded {
+            #[cfg(not(target_os = "windows"))]
+            if opts.decoder == DecoderKind::MediaFoundation {
+                return Err("mf-h264 decoder is only supported on Windows".to_string());
+            }
+            #[cfg(not(target_os = "macos"))]
+            if opts.decoder == DecoderKind::VideoToolbox {
+                return Err("vt-h264 decoder is only supported on macOS".to_string());
+            }
         }
 
         let (ev_tx, ev_rx) = mpsc::channel();
@@ -141,9 +179,11 @@ impl ClientConnection {
 
         let mic_enabled = opts.mic_enabled;
         let decoder_kind = opts.decoder;
+        let video_output = opts.video_output;
+        let audio_output = opts.audio_output;
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let join = std::thread::Builder::new()
-            .name("seam-client-webrtc".into())
+            .name("wlcast-core-webrtc".into())
             .spawn(move || {
                 run_client_loop(
                     rtc,
@@ -156,6 +196,8 @@ impl ClientConnection {
                     bulk_id,
                     mic_enabled,
                     decoder_kind,
+                    video_output,
+                    audio_output,
                     init_tx,
                     ev_tx,
                     cmd_rx,
@@ -183,14 +225,20 @@ impl ClientConnection {
     }
 
     pub fn send(&self, msg: C2S) {
-        let _ = self.cmd_tx.send((msg, false));
+        let _ = self.cmd_tx.send(ClientCommand::Send(msg, false));
     }
 
     /// Sends a message over the reliable ordered `dc-input` channel (used for
     /// `PointerMove` right before `PointerButton`/`PointerScroll` so clicks never
     /// race ahead of unreliable `dc-pointer` updates over high-latency/VPN links).
     pub fn send_reliable(&self, msg: C2S) {
-        let _ = self.cmd_tx.send((msg, true));
+        let _ = self.cmd_tx.send(ClientCommand::Send(msg, true));
+    }
+
+    /// Request a fresh H.264 IDR keyframe (PLI) from the server, e.g. when a native
+    /// hardware decoder in [`VideoOutputMode::EncodedAnnexB`] resets or misses a reference frame.
+    pub fn request_keyframe(&self) {
+        let _ = self.cmd_tx.send(ClientCommand::RequestKeyframe);
     }
 
     pub fn shutdown(mut self) {
@@ -219,24 +267,39 @@ fn run_client_loop(
     bulk_id: ChannelId,
     mic_enabled: bool,
     decoder_kind: DecoderKind,
+    video_output: VideoOutputMode,
+    audio_output: AudioOutputMode,
     init_tx: mpsc::SyncSender<Result<(), String>>,
     ev_tx: Sender<ClientEvent>,
-    cmd_rx: Receiver<(C2S, bool)>,
+    cmd_rx: Receiver<ClientCommand>,
     stop: Arc<AtomicBool>,
 ) {
-    let mut decoder = match create_decoder(decoder_kind) {
-        Ok(d) => {
-            tracing::info!("video decoder backend: {}", d.name());
+    let mut decoder = match video_output {
+        VideoOutputMode::Decoded => match create_decoder(decoder_kind) {
+            Ok(d) => {
+                tracing::info!("video decoder backend: {}", d.name());
+                let _ = init_tx.send(Ok(()));
+                Some(d)
+            }
+            Err(e) => {
+                tracing::error!("{e}");
+                let _ = init_tx.send(Err(e));
+                return;
+            }
+        },
+        VideoOutputMode::EncodedAnnexB => {
+            tracing::info!("video output mode: encoded Annex-B passthrough");
             let _ = init_tx.send(Ok(()));
-            d
-        }
-        Err(e) => {
-            tracing::error!("{e}");
-            let _ = init_tx.send(Err(e));
-            return;
+            None
         }
     };
-    let mut audio_player = AudioPlayer::try_new();
+    #[cfg(feature = "audio")]
+    let mut audio_player = if audio_output == AudioOutputMode::System {
+        Some(AudioPlayer::try_new())
+    } else {
+        None
+    };
+    #[cfg(feature = "audio")]
     let (_mic_capture, mic_rx) = if mic_enabled {
         match MicCapture::try_new() {
             Some((cap, rx)) => (Some(cap), Some(rx)),
@@ -248,34 +311,50 @@ fn run_client_loop(
     } else {
         (None, None)
     };
+    #[cfg(not(feature = "audio"))]
+    let _ = mic_enabled;
+    #[cfg(feature = "audio")]
     let mut mic_pts: u64 = 0;
     let local_addr = socket.local_addr().unwrap();
     let mut buf = vec![0u8; 65536];
     let mut last_pli = Instant::now() - Duration::from_secs(10);
 
     while !stop.load(Ordering::SeqCst) {
-        // Flush outbound C2S commands.
-        while let Ok((cmd, force_reliable)) = cmd_rx.try_recv() {
-            let target = if force_reliable {
-                input_id
-            } else {
-                match &cmd {
-                    C2S::PointerMove { .. } => pointer_id,
-                    C2S::Ping { .. }
-                    | C2S::ClientHello { .. }
-                    | C2S::WindowResize { .. } => ctrl_id,
-                    C2S::ClipboardUpdate { .. } | C2S::BulkChunk { .. } => bulk_id,
-                    _ => input_id,
+        // Flush outbound C2S commands and PLI requests.
+        while let Ok(item) = cmd_rx.try_recv() {
+            match item {
+                ClientCommand::Send(cmd, force_reliable) => {
+                    let target = if force_reliable {
+                        input_id
+                    } else {
+                        match &cmd {
+                            C2S::PointerMove { .. } => pointer_id,
+                            C2S::Ping { .. }
+                            | C2S::ClientHello { .. }
+                            | C2S::WindowResize { .. } => ctrl_id,
+                            C2S::ClipboardUpdate { .. } | C2S::BulkChunk { .. } => bulk_id,
+                            _ => input_id,
+                        }
+                    };
+                    if let Ok(bytes) = encode_c2s(&cmd) {
+                        if let Some(mut ch) = rtc.channel(target) {
+                            let _ = ch.write(true, &bytes);
+                        }
+                    }
                 }
-            };
-            if let Ok(bytes) = encode_c2s(&cmd) {
-                if let Some(mut ch) = rtc.channel(target) {
-                    let _ = ch.write(true, &bytes);
+                ClientCommand::RequestKeyframe => {
+                    if last_pli.elapsed() >= Duration::from_millis(250) {
+                        last_pli = Instant::now();
+                        if let Some(mut writer) = rtc.writer(video_mid) {
+                            let _ = writer.request_keyframe(None, KeyframeRequestKind::Pli);
+                        }
+                    }
                 }
             }
         }
 
         // Flush opt-in microphone PCMU frames over WebRTC audio uplink.
+        #[cfg(feature = "audio")]
         if let Some(ref rx) = mic_rx {
             while let Ok(pcmu) = rx.try_recv() {
                 if let Some(writer) = rtc.writer(audio_mid) {
@@ -322,29 +401,47 @@ fn run_client_loop(
                     }
                     Event::MediaData(data) => {
                         if data.mid == audio_mid {
-                            audio_player.push_pcmu(&data.data);
+                            match audio_output {
+                                AudioOutputMode::RawPcmu => {
+                                    let _ = ev_tx.send(ClientEvent::AudioPcmu(data.data));
+                                }
+                                AudioOutputMode::System => {
+                                    #[cfg(feature = "audio")]
+                                    if let Some(ref mut player) = audio_player {
+                                        player.push_pcmu(&data.data);
+                                    }
+                                }
+                            }
                         } else {
                             let epoch = extract_epoch_from_annexb(&data.data);
-                            match decoder.decode_annexb(&data.data) {
-                                Ok(Some(frame)) => {
-                                    let _ = ev_tx.send(ClientEvent::VideoFrame { epoch, frame });
-                                }
-                                Ok(None) => {}
-                                Err(e) => {
-                                    tracing::debug!("decode error: {e}");
-                                    if last_pli.elapsed() >= Duration::from_millis(500) {
-                                        last_pli = Instant::now();
-                                        if let Some(mut writer) = rtc.writer(video_mid) {
-                                            let _ = writer.request_keyframe(
-                                                None,
-                                                KeyframeRequestKind::Pli,
-                                            );
-                                            tracing::debug!(
-                                                "requested keyframe (PLI) after decode error"
-                                            );
+                            if let Some(ref mut dec) = decoder {
+                                match dec.decode_annexb(&data.data) {
+                                    Ok(Some(frame)) => {
+                                        let _ =
+                                            ev_tx.send(ClientEvent::VideoFrame { epoch, frame });
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        tracing::debug!("decode error: {e}");
+                                        if last_pli.elapsed() >= Duration::from_millis(500) {
+                                            last_pli = Instant::now();
+                                            if let Some(mut writer) = rtc.writer(video_mid) {
+                                                let _ = writer.request_keyframe(
+                                                    None,
+                                                    KeyframeRequestKind::Pli,
+                                                );
+                                                tracing::debug!(
+                                                    "requested keyframe (PLI) after decode error"
+                                                );
+                                            }
                                         }
                                     }
                                 }
+                            } else {
+                                let _ = ev_tx.send(ClientEvent::EncodedVideo {
+                                    epoch,
+                                    annexb: data.data,
+                                });
                             }
                         }
                     }

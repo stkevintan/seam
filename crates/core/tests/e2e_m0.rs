@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use seam_client::webrtc::{ClientConnection, ClientEvent};
-use seam_proto::{AtlasSlot, C2S, S2C};
-use seam_server::{spawn_server, ServerConfig};
+use wlcast_core::webrtc::{ClientConnection, ClientEvent};
+use wlcast_proto::{AtlasSlot, C2S, S2C};
+use wlcast_server::{spawn_server, ServerConfig};
 
 /// End-to-end M0 integration test:
 /// Real signaling (HTTP POST /offer) -> Real UDP ICE/DTLS/SRTP -> OpenH264 encode/decode ->
@@ -109,6 +109,7 @@ fn m0_webrtc_atlas_epoch_and_input_roundtrip() {
                 }
             }
             Ok(ClientEvent::Connected) => {}
+            Ok(ClientEvent::EncodedVideo { .. }) | Ok(ClientEvent::AudioPcmu(_)) => {}
             Ok(ClientEvent::Disconnected) => panic!("unexpected disconnect"),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(e) => panic!("channel error: {e}"),
@@ -174,8 +175,8 @@ fn m3_bearer_token_auth_rejects_invalid_and_accepts_valid() {
 
 #[test]
 fn m4_tls_self_signed_signaling_and_auth() {
-    use seam_client::webrtc::{ConnectOptions, TlsClientConfig};
-    use seam_server::TlsServerConfig;
+    use wlcast_core::webrtc::{ConnectOptions, TlsClientConfig};
+    use wlcast_server::TlsServerConfig;
 
     str0m::crypto::from_feature_flags().install_process_default();
 
@@ -248,4 +249,71 @@ fn m4_tls_self_signed_signaling_and_auth() {
     conn.shutdown();
     server.stop();
     assert!(got_layout, "did not receive AtlasLayout over TLS-signaled WebRTC session");
+}
+
+#[test]
+fn core_encoded_annexb_passthrough_and_session_state() {
+    use wlcast_core::{AudioOutputMode, ConnectOptions, SessionState, VideoOutputMode};
+
+    str0m::crypto::from_feature_flags().install_process_default();
+
+    let server = spawn_server(ServerConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        atlas_w: 640,
+        atlas_h: 480,
+        fps: 15,
+        ..ServerConfig::default()
+    })
+    .expect("spawn_server");
+
+    let opts = ConnectOptions {
+        video_output: VideoOutputMode::EncodedAnnexB,
+        audio_output: AudioOutputMode::RawPcmu,
+        ..ConnectOptions::default()
+    };
+    let conn = ClientConnection::connect_with_options(
+        server.addr,
+        "127.0.0.1".parse().unwrap(),
+        &opts,
+    )
+    .expect("connect in EncodedAnnexB mode");
+
+    let mut session = SessionState::new();
+    let mut encoded_frames = 0usize;
+    let mut matched_layout = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    while Instant::now() < deadline {
+        match conn.events.recv_timeout(Duration::from_millis(200)) {
+            Ok(ClientEvent::Control(msg)) => {
+                session.apply_control(msg);
+            }
+            Ok(ClientEvent::EncodedVideo { epoch, annexb }) => {
+                assert!(
+                    !annexb.is_empty(),
+                    "EncodedAnnexB must forward non-empty H.264 Access Units"
+                );
+                encoded_frames += 1;
+                if let Some(layout) = session.select_layout_for_epoch(epoch) {
+                    if !layout.slots.is_empty() {
+                        matched_layout = true;
+                    }
+                }
+                if encoded_frames >= 3 && matched_layout && !session.windows.is_empty() {
+                    break;
+                }
+            }
+            Ok(ClientEvent::VideoFrame { .. }) => {
+                panic!("unexpected decoded VideoFrame in EncodedAnnexB mode");
+            }
+            Ok(ClientEvent::Disconnected) => panic!("unexpected disconnect"),
+            _ => {}
+        }
+    }
+
+    conn.shutdown();
+    server.stop();
+    assert!(encoded_frames >= 3, "expected >=3 raw Annex-B frames, got {encoded_frames}");
+    assert!(matched_layout, "expected SessionState to match layout epoch");
+    assert!(!session.windows.is_empty(), "expected SessionState to track remote windows");
 }
