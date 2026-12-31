@@ -742,6 +742,9 @@ mod imp {
         let _ = conn.flush();
     }
 
+    /// Returns `true` if `Xwayland` completed startup (`read_display_fd` succeeded
+    /// and it took over accepting from `-listenfd`), or `false` if startup failed
+    /// before `Xwayland` became ready.
     fn run_xwayland_wm_session(
         mut child: Child,
         disp_r: OwnedFd,
@@ -751,7 +754,7 @@ mod imp {
         cmd_rx: &mpsc::Receiver<XWaylandCmd>,
         stop: &AtomicBool,
         local_stop: &AtomicBool,
-    ) {
+    ) -> bool {
         let display_name = match read_display_fd(disp_r, Duration::from_secs(15), stop, local_stop)
         {
             Ok(d) => d,
@@ -760,7 +763,7 @@ mod imp {
                 let _ = event_tx.send(XWaylandEvent::Disconnected);
                 let _ = child.kill();
                 let _ = child.wait();
-                return;
+                return false;
             }
         };
         tracing::info!(
@@ -773,9 +776,10 @@ mod imp {
             Ok(s) => s,
             Err(e) => {
                 tracing::error!("Xwayland -wm DefaultStream wrap failed: {e}");
+                let _ = event_tx.send(XWaylandEvent::Disconnected);
                 let _ = child.kill();
                 let _ = child.wait();
-                return;
+                return true;
             }
         };
         let conn =
@@ -784,9 +788,10 @@ mod imp {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::error!("Xwayland -wm X11 connection failed: {e}");
+                    let _ = event_tx.send(XWaylandEvent::Disconnected);
                     let _ = child.kill();
                     let _ = child.wait();
-                    return;
+                    return true;
                 }
             };
 
@@ -795,9 +800,10 @@ mod imp {
             Ok(a) => a,
             Err(e) => {
                 tracing::error!("Xwayland WM intern atoms failed: {e}");
+                let _ = event_tx.send(XWaylandEvent::Disconnected);
                 let _ = child.kill();
                 let _ = child.wait();
-                return;
+                return true;
             }
         };
 
@@ -1190,6 +1196,45 @@ mod imp {
         let _ = child.kill();
         let _ = child.wait();
         tracing::info!("seam-xwayland stopped ({display_name})");
+        true
+    }
+
+    /// Drains and closes any pending connections queued on the pre-bound X11
+    /// listening sockets when no `Xwayland` child is running (e.g. after a
+    /// spawn or pre-readiness startup failure), so stuck clients receive an
+    /// immediate EOF and `poll()` returns to idle instead of spinning.
+    fn drain_pending_connections(sockets: &X11ListenSockets) {
+        for fd in [sockets.unix_fd.as_raw_fd(), sockets.abstract_fd.as_raw_fd()] {
+            let orig_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if orig_flags < 0 {
+                continue;
+            }
+            if orig_flags & libc::O_NONBLOCK == 0 {
+                let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, orig_flags | libc::O_NONBLOCK) };
+            }
+            loop {
+                let accepted = unsafe {
+                    libc::accept4(
+                        fd,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                    )
+                };
+                if accepted >= 0 {
+                    unsafe { libc::close(accepted) };
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            if orig_flags & libc::O_NONBLOCK == 0 {
+                let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, orig_flags) };
+            }
+        }
     }
 
     fn spawn_xwayland_process(
@@ -1333,7 +1378,7 @@ mod imp {
                         let _ = child.wait();
                         break;
                     }
-                    run_xwayland_wm_session(
+                    let became_ready = run_xwayland_wm_session(
                         child,
                         disp_r,
                         wm_comp,
@@ -1343,6 +1388,9 @@ mod imp {
                         &stop,
                         &local_stop,
                     );
+                    if !became_ready {
+                        drain_pending_connections(&sockets);
+                    }
                     if !stop.load(Ordering::SeqCst)
                         && !local_stop.load(Ordering::SeqCst)
                         && started.elapsed() < Duration::from_secs(1)
@@ -1352,6 +1400,7 @@ mod imp {
                 }
                 Err(e) => {
                     tracing::error!("lazy Xwayland spawn failed: {e}");
+                    drain_pending_connections(&sockets);
                     if e.kind() == std::io::ErrorKind::NotFound {
                         break;
                     }
@@ -1432,7 +1481,8 @@ mod imp {
 
             // Connecting an X11 client must wake poll(POLLIN) on unix_fd without
             // needing accept() yet.
-            let _client = UnixStream::connect(&s1.sock_path).expect("connect to pre-bound X11 socket");
+            let mut client =
+                UnixStream::connect(&s1.sock_path).expect("connect to pre-bound X11 socket");
             let mut pfd = libc::pollfd {
                 fd: s1.unix_fd.as_raw_fd(),
                 events: libc::POLLIN,
@@ -1441,6 +1491,15 @@ mod imp {
             let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
             assert_eq!(rc, 1);
             assert_ne!(pfd.revents & libc::POLLIN, 0);
+
+            // Draining pending connections on startup failure must clear POLLIN
+            // and deliver EOF to the queued client.
+            drain_pending_connections(&s1);
+            pfd.revents = 0;
+            let rc = unsafe { libc::poll(&mut pfd, 1, 10) };
+            assert_eq!(rc, 0);
+            let mut buf = [0u8; 8];
+            assert_eq!(std::io::Read::read(&mut client, &mut buf).unwrap(), 0);
 
             let lock1 = s1.lock_path.clone();
             let sock1 = s1.sock_path.clone();
