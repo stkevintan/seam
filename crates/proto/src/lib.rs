@@ -135,6 +135,44 @@ pub enum WindowStateAction {
     RequestAttention(bool),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CursorShape {
+    Default,
+    ContextMenu,
+    Help,
+    Pointer,
+    Progress,
+    Wait,
+    Cell,
+    Crosshair,
+    Text,
+    VerticalText,
+    Alias,
+    Copy,
+    Move,
+    NoDrop,
+    NotAllowed,
+    Grab,
+    Grabbing,
+    EResize,
+    NResize,
+    NeResize,
+    NwResize,
+    SResize,
+    SeResize,
+    SwResize,
+    WResize,
+    EwResize,
+    NsResize,
+    NeswResize,
+    NwseResize,
+    ColResize,
+    RowResize,
+    AllScroll,
+    ZoomIn,
+    ZoomOut,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum S2C {
     ServerHello {
@@ -230,6 +268,11 @@ pub enum S2C {
     /// Server requests the client to open an `http://` or `https://` URL in the local OS browser.
     OpenUrl {
         url: String,
+    },
+    /// Server notifies the client of the active pointer cursor shape for a window.
+    CursorShape {
+        win_id: u32,
+        shape: CursorShape,
     },
 }
 
