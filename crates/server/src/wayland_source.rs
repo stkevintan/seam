@@ -686,7 +686,7 @@ mod imp {
     /// Convert a wheel scroll delta (in wheel detents, Wayland sign convention) to `wl_pointer::axis_value120`.
     /// Returns `None` when the delta is effectively zero (Wayland forbids sending 0 in `axis_value120`).
     fn scroll_delta_to_v120(wayland_detents: f64) -> Option<i32> {
-        if wayland_detents.abs() <= 1e-4 {
+        if !wayland_detents.is_finite() || wayland_detents.abs() <= 1e-4 {
             return None;
         }
         let raw = (wayland_detents * 120.0).round().clamp(-120_000.0, 120_000.0) as i32;
@@ -5133,6 +5133,9 @@ xkb_symbols "(unnamed)" {
             assert_eq!(build_toplevel_states(false, true, false).len(), 4);
 
             assert_eq!(scroll_delta_to_v120(0.0), None);
+            assert_eq!(scroll_delta_to_v120(f64::NAN), None);
+            assert_eq!(scroll_delta_to_v120(f64::INFINITY), None);
+            assert_eq!(scroll_delta_to_v120(f64::NEG_INFINITY), None);
             assert_eq!(scroll_delta_to_v120(1e-5), None);
             assert_eq!(scroll_delta_to_v120(1.0), Some(120));
             assert_eq!(scroll_delta_to_v120(-0.25), Some(-30));
