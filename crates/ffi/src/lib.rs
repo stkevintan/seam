@@ -10,7 +10,7 @@ use wlcast_core::{
     AudioOutputMode, ClientConnection, ClientEvent, ClientHandle, ConnectOptions, DecoderKind,
     SessionState, TlsClientConfig, VideoOutputMode,
 };
-use wlcast_proto::{BulkKind, C2S, ChromaFormat, VideoCodec, BULK_CHUNK_SIZE, MAX_BULK_BYTES};
+use wlcast_proto::{split_bulk_c2s, BulkKind, C2S, ChromaFormat, VideoCodec, MAX_BULK_BYTES};
 
 pub use types::*;
 
@@ -369,34 +369,12 @@ impl WlcastClient {
                 max_bytes: MAX_BULK_BYTES as u64,
             });
         }
-        let transfer_id = self.next_transfer_id.fetch_add(1, Ordering::Relaxed);
-        let total_len = bytes.len() as u32;
         if bytes.is_empty() {
-            self.handle.send(C2S::BulkChunk {
-                transfer_id,
-                kind,
-                win_id,
-                name,
-                total_len: 0,
-                offset: 0,
-                data: Vec::new(),
-            });
             return Ok(());
         }
-        for (idx, chunk) in bytes.chunks(BULK_CHUNK_SIZE).enumerate() {
-            self.handle.send(C2S::BulkChunk {
-                transfer_id,
-                kind,
-                win_id,
-                name: if idx == 0 {
-                    name.clone()
-                } else {
-                    String::new()
-                },
-                total_len,
-                offset: (idx * BULK_CHUNK_SIZE) as u32,
-                data: chunk.to_vec(),
-            });
+        let transfer_id = self.next_transfer_id.fetch_add(1, Ordering::Relaxed);
+        for chunk in split_bulk_c2s(transfer_id, kind, win_id, &name, bytes) {
+            self.handle.send(chunk);
         }
         Ok(())
     }
