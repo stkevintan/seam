@@ -81,9 +81,9 @@ pub enum ClientEvent {
     },
     EncodedVideo {
         epoch: Option<u32>,
-        annexb: Vec<u8>,
+        annexb: Arc<[u8]>,
     },
-    AudioPcmu(Vec<u8>),
+    AudioPcmu(Arc<[u8]>),
 }
 
 enum ClientCommand {
