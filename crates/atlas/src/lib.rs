@@ -70,6 +70,9 @@ impl SlackShelfAtlas {
     pub fn upsert_window(&mut self, win_id: u32, w: u16, h: u16, now: Instant) -> Result<bool, AtlasError> {
         let w = w.max(1);
         let h = h.max(1);
+        if w > self.max_w || h > self.max_h {
+            return Err(AtlasError::OutOfSpace { win_id, w, h });
+        }
         self.gc_expired(now);
 
         if let Some(entry) = self.entries.get_mut(&win_id) {
@@ -158,6 +161,12 @@ impl SlackShelfAtlas {
     }
 
     fn try_place(&mut self, alloc_w: u16, alloc_h: u16) -> Option<(u16, u16)> {
+        // When the current layout came from 2D MaxRects fallback (`shelves` is empty
+        // while `entries` is non-empty), force a transactional repack instead of
+        // placing at (0, 0) on top of existing windows.
+        if !self.entries.is_empty() && self.shelves.is_empty() {
+            return None;
+        }
         // Fit on an existing shelf whose height is compatible (avoid wasting huge vertical slack).
         for shelf in &mut self.shelves {
             if alloc_h <= shelf.height
@@ -194,67 +203,281 @@ impl SlackShelfAtlas {
             .entries
             .iter()
             .filter(|(id, e)| e.hidden_since.is_none() && Some(**id) != extra_id)
-            .map(|(&id, e)| (id, e.content_w, e.content_h, e.alloc_w, e.alloc_h))
+            .map(|(&id, e)| {
+                (
+                    id,
+                    e.content_w,
+                    e.content_h,
+                    align_slot(e.content_w, self.max_w),
+                    align_slot(e.content_h, self.max_h),
+                )
+            })
             .collect();
         if let Some(ex) = extra {
             active.push(ex);
         }
-        // Place tallest windows first for better shelf density.
-        active.sort_by(|a, b| b.4.cmp(&a.4).then_with(|| a.0.cmp(&b.0)));
 
-        let mut new_shelves = Vec::new();
-        let mut new_entries = HashMap::with_capacity(active.len());
-
-        for (id, cw, ch, aw, ah) in active {
-            let mut placed = None;
-            for shelf in &mut new_shelves {
-                let s: &mut Shelf = shelf;
-                if ah <= s.height && s.cursor_x.saturating_add(aw) <= self.max_w {
-                    let x = s.cursor_x;
-                    s.cursor_x = s.cursor_x.saturating_add(aw);
-                    placed = Some((x, s.y));
-                    break;
-                }
-            }
-            if placed.is_none() {
-                let next_y = new_shelves
-                    .last()
-                    .map(|s: &Shelf| s.y.saturating_add(s.height))
-                    .unwrap_or(0);
-                if next_y.saturating_add(ah) <= self.max_h && aw <= self.max_w {
-                    new_shelves.push(Shelf {
-                        y: next_y,
-                        height: ah,
-                        cursor_x: aw,
-                    });
-                    placed = Some((0, next_y));
-                }
-            }
-            let Some((x, y)) = placed else {
-                return Err(AtlasError::OutOfSpace {
-                    win_id: id,
-                    w: cw,
-                    h: ch,
-                });
-            };
-            new_entries.insert(
-                id,
-                Entry {
-                    x,
-                    y,
-                    alloc_w: aw,
-                    alloc_h: ah,
-                    content_w: cw,
-                    content_h: ch,
-                    hidden_since: None,
-                },
-            );
+        // Pass 1: fast shelf packing with 64px-aligned resize slack.
+        if let Ok((new_shelves, new_entries)) = pack_shelves(self.max_w, self.max_h, &active) {
+            self.shelves = new_shelves;
+            self.entries = new_entries;
+            return Ok(());
         }
 
-        self.shelves = new_shelves;
+        // Pass 2: 2D MaxRects (BSSF) keeping padded resize slack.
+        if let Ok(new_entries) = pack_maxrects(self.max_w, self.max_h, &active, false) {
+            self.shelves.clear();
+            self.entries = new_entries;
+            return Ok(());
+        }
+
+        // Pass 3: 2D MaxRects (BSSF) with tight content bounds (no padding slack).
+        let new_entries = pack_maxrects(self.max_w, self.max_h, &active, true)?;
+        self.shelves.clear();
         self.entries = new_entries;
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FreeRect {
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+}
+
+impl FreeRect {
+    fn right(self) -> u32 {
+        self.x as u32 + self.w as u32
+    }
+
+    fn bottom(self) -> u32 {
+        self.y as u32 + self.h as u32
+    }
+
+    fn intersects(self, other: Self) -> bool {
+        (self.x as u32) < other.right()
+            && self.right() > (other.x as u32)
+            && (self.y as u32) < other.bottom()
+            && self.bottom() > (other.y as u32)
+    }
+
+    fn contained_in(self, outer: Self) -> bool {
+        self.x >= outer.x
+            && self.y >= outer.y
+            && self.right() <= outer.right()
+            && self.bottom() <= outer.bottom()
+    }
+}
+
+fn pack_shelves(
+    max_w: u16,
+    max_h: u16,
+    items: &[(u32, u16, u16, u16, u16)],
+) -> Result<(Vec<Shelf>, HashMap<u32, Entry>), AtlasError> {
+    let mut active = items.to_vec();
+    // Place tallest windows first for better shelf density.
+    active.sort_by(|a, b| b.4.cmp(&a.4).then_with(|| a.0.cmp(&b.0)));
+
+    let mut new_shelves = Vec::new();
+    let mut new_entries = HashMap::with_capacity(active.len());
+
+    for (id, cw, ch, aw, ah) in active {
+        if cw > max_w || ch > max_h || aw > max_w || ah > max_h {
+            return Err(AtlasError::OutOfSpace {
+                win_id: id,
+                w: cw,
+                h: ch,
+            });
+        }
+        let mut placed = None;
+        for shelf in &mut new_shelves {
+            let s: &mut Shelf = shelf;
+            if ah <= s.height && s.cursor_x.saturating_add(aw) <= max_w {
+                let x = s.cursor_x;
+                s.cursor_x = s.cursor_x.saturating_add(aw);
+                placed = Some((x, s.y));
+                break;
+            }
+        }
+        if placed.is_none() {
+            let next_y = new_shelves
+                .last()
+                .map(|s: &Shelf| s.y.saturating_add(s.height))
+                .unwrap_or(0);
+            if next_y.saturating_add(ah) <= max_h && aw <= max_w {
+                new_shelves.push(Shelf {
+                    y: next_y,
+                    height: ah,
+                    cursor_x: aw,
+                });
+                placed = Some((0, next_y));
+            }
+        }
+        let Some((x, y)) = placed else {
+            return Err(AtlasError::OutOfSpace {
+                win_id: id,
+                w: cw,
+                h: ch,
+            });
+        };
+        new_entries.insert(
+            id,
+            Entry {
+                x,
+                y,
+                alloc_w: aw,
+                alloc_h: ah,
+                content_w: cw,
+                content_h: ch,
+                hidden_since: None,
+            },
+        );
+    }
+
+    Ok((new_shelves, new_entries))
+}
+
+fn pack_maxrects(
+    max_w: u16,
+    max_h: u16,
+    items: &[(u32, u16, u16, u16, u16)],
+    tight: bool,
+) -> Result<HashMap<u32, Entry>, AtlasError> {
+    let mut active: Vec<(u32, u16, u16, u16, u16)> = items
+        .iter()
+        .map(|&(id, cw, ch, aw, ah)| {
+            if tight {
+                (id, cw, ch, cw, ch)
+            } else {
+                (id, cw, ch, aw, ah)
+            }
+        })
+        .collect();
+    // Place largest-side / largest-area windows first for better 2D packing density.
+    active.sort_by(|a, b| {
+        let a_max = a.3.max(a.4);
+        let b_max = b.3.max(b.4);
+        let a_area = (a.3 as u32) * (a.4 as u32);
+        let b_area = (b.3 as u32) * (b.4 as u32);
+        b_max
+            .cmp(&a_max)
+            .then_with(|| b_area.cmp(&a_area))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut free = vec![FreeRect {
+        x: 0,
+        y: 0,
+        w: max_w,
+        h: max_h,
+    }];
+    let mut new_entries = HashMap::with_capacity(active.len());
+
+    for (id, cw, ch, aw, ah) in active {
+        if cw > max_w || ch > max_h || aw > max_w || ah > max_h {
+            return Err(AtlasError::OutOfSpace {
+                win_id: id,
+                w: cw,
+                h: ch,
+            });
+        }
+        // Best Short Side Fit (BSSF) with deterministic tie-breaking.
+        let mut best: Option<((u16, u16, u16, u16), u16, u16)> = None;
+        for fr in &free {
+            if aw <= fr.w && ah <= fr.h {
+                let rem_w = fr.w - aw;
+                let rem_h = fr.h - ah;
+                let score = (rem_w.min(rem_h), rem_w.max(rem_h), fr.y, fr.x);
+                if best.map_or(true, |(bscore, _, _)| score < bscore) {
+                    best = Some((score, fr.x, fr.y));
+                }
+            }
+        }
+        let Some((_, px, py)) = best else {
+            return Err(AtlasError::OutOfSpace {
+                win_id: id,
+                w: cw,
+                h: ch,
+            });
+        };
+        let placed = FreeRect {
+            x: px,
+            y: py,
+            w: aw,
+            h: ah,
+        };
+
+        // Split intersecting free rects.
+        let mut next_free = Vec::with_capacity(free.len() + 4);
+        for fr in free {
+            if !fr.intersects(placed) {
+                next_free.push(fr);
+                continue;
+            }
+            if placed.x > fr.x {
+                next_free.push(FreeRect {
+                    x: fr.x,
+                    y: fr.y,
+                    w: placed.x - fr.x,
+                    h: fr.h,
+                });
+            }
+            if placed.right() < fr.right() {
+                next_free.push(FreeRect {
+                    x: placed.right() as u16,
+                    y: fr.y,
+                    w: (fr.right() - placed.right()) as u16,
+                    h: fr.h,
+                });
+            }
+            if placed.y > fr.y {
+                next_free.push(FreeRect {
+                    x: fr.x,
+                    y: fr.y,
+                    w: fr.w,
+                    h: placed.y - fr.y,
+                });
+            }
+            if placed.bottom() < fr.bottom() {
+                next_free.push(FreeRect {
+                    x: fr.x,
+                    y: placed.bottom() as u16,
+                    w: fr.w,
+                    h: (fr.bottom() - placed.bottom()) as u16,
+                });
+            }
+        }
+
+        // Prune free rects fully contained within another free rect.
+        let mut pruned = Vec::with_capacity(next_free.len());
+        for (i, &cand) in next_free.iter().enumerate() {
+            let dominated = next_free
+                .iter()
+                .enumerate()
+                .any(|(j, &other)| i != j && cand.contained_in(other));
+            if !dominated {
+                pruned.push(cand);
+            }
+        }
+        free = pruned;
+
+        new_entries.insert(
+            id,
+            Entry {
+                x: px,
+                y: py,
+                alloc_w: aw,
+                alloc_h: ah,
+                content_w: cw,
+                content_h: ch,
+                hidden_since: None,
+            },
+        );
+    }
+
+    Ok(new_entries)
 }
 
 fn align_slot(dim: u16, max: u16) -> u16 {
@@ -354,5 +577,79 @@ mod tests {
         assert_eq!(snap.slots.len(), 4);
         let s1 = snap.slots.iter().find(|s| s.win_id == 1).unwrap();
         assert_eq!((s1.w, s1.h), (200, 200));
+    }
+
+    fn assert_valid_non_overlapping(snap: &AtlasSnapshot) {
+        for (i, a) in snap.slots.iter().enumerate() {
+            assert!(
+                (a.x as u32) + (a.w as u32) <= snap.atlas_w as u32
+                    && (a.y as u32) + (a.h as u32) <= snap.atlas_h as u32,
+                "slot {:?} out of atlas bounds {}x{}",
+                a,
+                snap.atlas_w,
+                snap.atlas_h
+            );
+            for b in snap.slots.iter().skip(i + 1) {
+                let overlaps = (a.x as u32) < (b.x as u32 + b.w as u32)
+                    && (a.x as u32 + a.w as u32) > (b.x as u32)
+                    && (a.y as u32) < (b.y as u32 + b.h as u32)
+                    && (a.y as u32 + a.h as u32) > (b.y as u32);
+                assert!(!overlaps, "slots {:?} and {:?} overlap", a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn maxrects_fallback_packs_multi_window_4k_without_overflow() {
+        let t0 = Instant::now();
+        let mut atlas = SlackShelfAtlas::new(3840, 2160, Duration::from_secs(5));
+        // Main window + secondary window + large dialog + emoji popup:
+        // Previously shelf+slack overflowed 2160 height by 80px on window 3.
+        atlas.upsert_window(2, 1760, 1280, t0).unwrap();
+        atlas.upsert_window(3, 1120, 880, t0).unwrap();
+        atlas.upsert_window(11, 1446, 1126, t0).unwrap();
+        // Subsequent insert after MaxRects fallback must also repack cleanly without overlapping (0,0).
+        atlas.upsert_window(12, 932, 932, t0).unwrap();
+
+        let snap = atlas.snapshot();
+        assert_eq!(snap.slots.len(), 4);
+        assert_valid_non_overlapping(&snap);
+    }
+
+    #[test]
+    fn tight_maxrects_fallback_fits_exact_height_sum() {
+        let t0 = Instant::now();
+        // 512x512 atlas with two 512x256 windows: padded slots (512x320) cannot fit,
+        // but tight 2D MaxRects packs both cleanly at y=0 and y=256.
+        let mut atlas = SlackShelfAtlas::new(512, 512, Duration::from_secs(5));
+        atlas.upsert_window(1, 512, 256, t0).unwrap();
+        atlas.upsert_window(2, 512, 256, t0).unwrap();
+
+        let snap = atlas.snapshot();
+        assert_eq!(snap.slots.len(), 2);
+        assert_valid_non_overlapping(&snap);
+    }
+
+    #[test]
+    fn oversized_window_rejected_before_try_place() {
+        let t0 = Instant::now();
+        let mut atlas = SlackShelfAtlas::new(512, 512, Duration::from_secs(5));
+        assert!(matches!(
+            atlas.upsert_window(1, 600, 200, t0),
+            Err(AtlasError::OutOfSpace {
+                win_id: 1,
+                w: 600,
+                h: 200
+            })
+        ));
+        assert!(matches!(
+            atlas.upsert_window(2, 200, 600, t0),
+            Err(AtlasError::OutOfSpace {
+                win_id: 2,
+                w: 200,
+                h: 600
+            })
+        ));
+        assert!(atlas.snapshot().slots.is_empty());
     }
 }
