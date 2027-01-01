@@ -78,6 +78,31 @@ jobs:
           bash scripts/build-apple-xcframework.sh dist
           test -f dist/wlcast-ffi-apple-xcframework.zip
           unzip -l dist/wlcast-ffi-apple-xcframework.zip
+      - name: Verify SwiftPM linking on macOS
+        run: |
+          TMP_SWIFT="$(mktemp -d)"
+          mkdir -p "$TMP_SWIFT/WlcastFFI" "$TMP_SWIFT/Consumer/Sources/Consumer"
+          unzip -q dist/wlcast-ffi-apple-xcframework.zip -d "$TMP_SWIFT/WlcastFFI"
+          printf '%s\n' \
+            '// swift-tools-version: 5.9' \
+            'import PackageDescription' \
+            'let package = Package(' \
+            '    name: "Consumer",' \
+            '    platforms: [.macOS(.v13)],' \
+            '    dependencies: [.package(path: "../WlcastFFI")],' \
+            '    targets: [' \
+            '        .executableTarget(' \
+            '            name: "Consumer",' \
+            '            dependencies: [.product(name: "WlcastFFI", package: "WlcastFFI")]' \
+            '        ),' \
+            '    ]' \
+            ')' > "$TMP_SWIFT/Consumer/Package.swift"
+          printf '%s\n' \
+            'import WlcastFFI' \
+            '_ = WlcastClient.self' \
+            'print("WlcastFFI linked successfully")' > "$TMP_SWIFT/Consumer/Sources/Consumer/main.swift"
+          (cd "$TMP_SWIFT/Consumer" && swift run)
+          rm -rf "$TMP_SWIFT"
 
   android-sdk:
     name: Android JNI + Kotlin SDK

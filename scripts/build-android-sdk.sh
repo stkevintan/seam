@@ -40,6 +40,24 @@ cargo ndk \
   -o "$JNILIBS_DIR" \
   build --release --package wlcast-ffi --lib
 
+echo "==> Bundling libc++_shared.so for each Android ABI"
+NDK_SYSROOT_LIB="$(echo "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/sysroot/usr/lib)"
+if [ ! -d "$NDK_SYSROOT_LIB" ]; then
+  echo "error: could not locate NDK sysroot lib dir under $ANDROID_NDK_HOME" >&2
+  exit 1
+fi
+cp "$NDK_SYSROOT_LIB/aarch64-linux-android/libc++_shared.so" "$JNILIBS_DIR/arm64-v8a/libc++_shared.so"
+cp "$NDK_SYSROOT_LIB/x86_64-linux-android/libc++_shared.so" "$JNILIBS_DIR/x86_64/libc++_shared.so"
+
+for abi in arm64-v8a x86_64; do
+  test -f "$JNILIBS_DIR/$abi/libwlcast_ffi.so"
+  test -f "$JNILIBS_DIR/$abi/libc++_shared.so"
+  if command -v readelf >/dev/null 2>&1; then
+    echo "==> DT_NEEDED for $abi/libwlcast_ffi.so:"
+    readelf -d "$JNILIBS_DIR/$abi/libwlcast_ffi.so" | grep NEEDED || true
+  fi
+done
+
 echo "==> Generating Kotlin UniFFI bindings"
 cargo run --release -p wlcast-ffi --features bindgen-cli --bin uniffi-bindgen -- \
   generate \

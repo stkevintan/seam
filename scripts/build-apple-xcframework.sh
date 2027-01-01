@@ -12,6 +12,9 @@ HEADERS_DIR="$BUILD_DIR/headers"
 SWIFT_GEN_DIR="$BUILD_DIR/swift-gen"
 PKG_DIR="$BUILD_DIR/WlcastFFIPackage"
 
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-16.0}"
+
 TARGETS=(
   "aarch64-apple-darwin"
   "aarch64-apple-ios"
@@ -20,7 +23,7 @@ TARGETS=(
 
 for target in "${TARGETS[@]}"; do
   echo "==> Building wlcast-ffi staticlib for $target"
-  cargo build --release -p wlcast-ffi --lib --target "$target"
+  cargo rustc --release -p wlcast-ffi --lib --target "$target" --crate-type staticlib
 done
 
 rm -rf "$BUILD_DIR"
@@ -68,7 +71,16 @@ let package = Package(
         .target(
             name: "WlcastFFI",
             dependencies: ["wlcast_ffiFFI"],
-            path: "Sources/WlcastFFI"
+            path: "Sources/WlcastFFI",
+            linkerSettings: [
+                .linkedLibrary("c++"),
+                .linkedFramework("CoreFoundation"),
+                .linkedFramework("Security"),
+                .linkedFramework("SystemConfiguration"),
+                .linkedFramework("CoreVideo", .when(platforms: [.macOS])),
+                .linkedFramework("CoreMedia", .when(platforms: [.macOS])),
+                .linkedFramework("VideoToolbox", .when(platforms: [.macOS])),
+            ]
         ),
     ]
 )
