@@ -6,10 +6,10 @@ use wlcast_proto::{
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum FfiError {
-    #[error("invalid server or local address: {message}")]
-    InvalidAddress { message: String },
-    #[error("connection failed: {message}")]
-    ConnectionFailed { message: String },
+    #[error("invalid server or local address: {detail}")]
+    InvalidAddress { detail: String },
+    #[error("connection failed: {detail}")]
+    ConnectionFailed { detail: String },
     #[error("bulk payload exceeds maximum size ({max_bytes} bytes): got {actual_bytes}")]
     BulkTooLarge { actual_bytes: u64, max_bytes: u64 },
 }
