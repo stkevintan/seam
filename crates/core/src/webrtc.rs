@@ -656,15 +656,21 @@ fn run_iroh_client_loop(
 
     #[cfg(feature = "audio")]
     let mut audio_player = if audio_output == AudioOutputMode::System {
-        AudioPlayer::start()
+        Some(AudioPlayer::try_new())
     } else {
         None
     };
     #[cfg(feature = "audio")]
-    let mic_capture = if mic_enabled {
-        MicCapture::start()
+    let (_mic_capture, mic_rx) = if mic_enabled {
+        match MicCapture::try_new() {
+            Some((cap, rx)) => (Some(cap), Some(rx)),
+            None => {
+                tracing::warn!("--mic requested but no local microphone input device available");
+                (None, None)
+            }
+        }
     } else {
-        None
+        (None, None)
     };
     #[cfg(not(feature = "audio"))]
     let _ = mic_enabled;
@@ -693,8 +699,8 @@ fn run_iroh_client_loop(
 
         // 2. Drain captured microphone PCMU packets over QUIC datagrams.
         #[cfg(feature = "audio")]
-        if let Some(ref mic) = mic_capture {
-            while let Ok(pcmu) = mic.try_recv() {
+        if let Some(ref rx) = mic_rx {
+            while let Ok(pcmu) = rx.try_recv() {
                 iroh_handle.send_mic_pcmu(pcmu);
             }
         }
