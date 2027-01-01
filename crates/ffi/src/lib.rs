@@ -329,6 +329,10 @@ impl WlcastClient {
         self.handle.send(C2S::TrayActivate { id, x, y });
     }
 
+    pub fn send_tray_menu_click(&self, id: String, item_id: i32) {
+        self.handle.send(C2S::TrayMenuClick { id, item_id });
+    }
+
     pub fn request_app_list(&self) {
         self.handle.send(C2S::RequestAppList);
     }

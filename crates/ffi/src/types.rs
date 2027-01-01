@@ -388,6 +388,35 @@ impl From<DecodedFrame> for FfiDecodedFrame {
     }
 }
 
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiTrayMenuItem {
+    pub id: i32,
+    pub parent_id: i32,
+    pub label: String,
+    pub enabled: bool,
+    pub is_separator: bool,
+    pub checked: Option<bool>,
+}
+
+fn flatten_tray_menu(
+    items: Vec<wlcast_proto::TrayMenuItem>,
+    parent_id: i32,
+    out: &mut Vec<FfiTrayMenuItem>,
+) {
+    for item in items {
+        let id = item.id;
+        out.push(FfiTrayMenuItem {
+            id,
+            parent_id,
+            label: item.label,
+            enabled: item.enabled,
+            is_separator: item.is_separator,
+            checked: item.checked,
+        });
+        flatten_tray_menu(item.children, id, out);
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum FfiSessionEffect {
     ServerHello {
@@ -469,6 +498,10 @@ pub enum FfiSessionEffect {
     },
     TrayRemove {
         id: String,
+    },
+    TrayMenuUpdate {
+        id: String,
+        items: Vec<FfiTrayMenuItem>,
     },
     AppList {
         apps: Vec<FfiAppEntry>,
@@ -588,6 +621,11 @@ impl From<SessionEffect> for FfiSessionEffect {
                 icon_rgba,
             },
             SessionEffect::TrayRemove { id } => Self::TrayRemove { id },
+            SessionEffect::TrayMenuUpdate { id, items } => {
+                let mut flat = Vec::new();
+                flatten_tray_menu(items, 0, &mut flat);
+                Self::TrayMenuUpdate { id, items: flat }
+            }
             SessionEffect::AppList { apps } => Self::AppList {
                 apps: apps.into_iter().map(Into::into).collect(),
             },
