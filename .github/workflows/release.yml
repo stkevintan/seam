@@ -102,8 +102,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,x86_64-linux-android
-      - uses: taiki-e/install-action@cargo-ndk
       - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-ndk
+        run: command -v cargo-ndk >/dev/null 2>&1 || cargo install --locked cargo-ndk
       - name: Build Android JNI + Kotlin bundle
         run: bash scripts/build-android-sdk.sh dist
       - uses: actions/upload-artifact@v4
