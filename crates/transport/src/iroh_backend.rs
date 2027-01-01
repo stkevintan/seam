@@ -211,12 +211,7 @@ fn build_endpoint_builder(
     alpns: Vec<Vec<u8>>,
 ) -> Result<iroh::endpoint::Builder, String> {
     let relay_mode = relay.to_relay_mode()?;
-    let mut builder = match relay {
-        IrohRelayConfig::Disabled => Endpoint::empty_builder().relay_mode(RelayMode::Disabled),
-        IrohRelayConfig::Default | IrohRelayConfig::Custom(_) => {
-            Endpoint::builder(presets::N0).relay_mode(relay_mode)
-        }
-    };
+    let mut builder = Endpoint::builder(presets::N0).relay_mode(relay_mode);
     if let Some(sk) = secret_key {
         builder = builder.secret_key(sk);
     }
