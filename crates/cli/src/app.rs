@@ -21,15 +21,54 @@ use winit::window::{
 };
 
 use wlcast_core::webrtc::{ClientConnection, ClientEvent, ConnectOptions};
+use wlcast_core::IrohRelayConfig;
 
 use crate::keymap::winit_keycode_to_evdev;
 use crate::renderer::{create_renderer, Renderer};
 
 #[derive(Debug, Clone)]
+pub enum ConnectTarget {
+    WebRtc {
+        server: SocketAddr,
+        local_ip: IpAddr,
+    },
+    Iroh {
+        ticket: String,
+        relay: IrohRelayConfig,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub struct ConnectConfig {
-    pub server: SocketAddr,
-    pub local_ip: IpAddr,
+    pub target: ConnectTarget,
     pub options: ConnectOptions,
+}
+
+impl ConnectConfig {
+    pub fn connect(&self) -> Result<ClientConnection, String> {
+        match &self.target {
+            ConnectTarget::WebRtc { server, local_ip } => {
+                ClientConnection::connect_with_options(*server, *local_ip, &self.options)
+            }
+            ConnectTarget::Iroh { ticket, relay } => {
+                ClientConnection::connect_iroh(ticket, relay, &self.options)
+            }
+        }
+    }
+
+    pub fn display_target(&self) -> String {
+        match &self.target {
+            ConnectTarget::WebRtc { server, .. } => server.to_string(),
+            ConnectTarget::Iroh { ticket, .. } => {
+                let short: String = ticket.chars().take(24).collect();
+                if ticket.chars().count() > 24 {
+                    format!("{short}…")
+                } else {
+                    short
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1004,13 +1043,9 @@ impl SeamApp {
                     tracing::info!(
                         "attempting reconnect #{} to {} ...",
                         self.reconnect_attempt,
-                        self.connect_cfg.server
+                        self.connect_cfg.display_target()
                     );
-                    match ClientConnection::connect_with_options(
-                        self.connect_cfg.server,
-                        self.connect_cfg.local_ip,
-                        &self.connect_cfg.options,
-                    ) {
+                    match self.connect_cfg.connect() {
                         Ok(new_conn) => {
                             tracing::info!("reconnected to seam-server!");
                             self.conn = new_conn;
@@ -1323,7 +1358,7 @@ impl SeamApp {
             }
         };
         let (menu, actions) = self.build_manager_menu();
-        let tooltip = format!("Seam — {}", self.connect_cfg.server);
+        let tooltip = format!("Seam — {}", self.connect_cfg.display_target());
         match tray_icon::TrayIconBuilder::new()
             .with_icon(icon)
             .with_tooltip(tooltip)
@@ -1358,9 +1393,9 @@ impl SeamApp {
         let mut actions = HashMap::new();
 
         let status_label = if self.disconnected {
-            format!("Seam · Reconnecting ({})...", self.connect_cfg.server)
+            format!("Seam · Reconnecting ({})...", self.connect_cfg.display_target())
         } else {
-            format!("Seam · Connected ({})", self.connect_cfg.server)
+            format!("Seam · Connected ({})", self.connect_cfg.display_target())
         };
         let status_item = MenuItem::new(status_label, false, None);
         let _ = menu.append(&status_item);

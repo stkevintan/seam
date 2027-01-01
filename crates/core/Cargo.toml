@@ -10,6 +10,7 @@ audio = ["dep:cpal"]
 
 [dependencies]
 wlcast-proto = { path = "../proto" }
+wlcast-transport = { path = "../transport" }
 str0m.workspace = true
 openh264.workspace = true
 cpal = { version = "0.15", optional = true }

@@ -261,6 +261,76 @@ impl ClientConnection {
         }
     }
 
+    /// Connect to a `wlcast-server` over `iroh` QUIC using a `wlcast-iroh:...` (or `iroh://...`) ticket.
+    pub fn connect_iroh(
+        ticket: &str,
+        relay: &wlcast_transport::IrohRelayConfig,
+        opts: &ConnectOptions,
+    ) -> Result<Self, String> {
+        if opts.video_output == VideoOutputMode::Decoded {
+            #[cfg(not(target_os = "windows"))]
+            if opts.decoder == DecoderKind::MediaFoundation {
+                return Err("mf-h264 decoder is only supported on Windows".to_string());
+            }
+            #[cfg(not(target_os = "macos"))]
+            if opts.decoder == DecoderKind::VideoToolbox {
+                return Err("vt-h264 decoder is only supported on macOS".to_string());
+            }
+        }
+
+        let iroh_session = wlcast_transport::IrohClientSession::connect(
+            ticket,
+            wlcast_transport::IrohClientConfig {
+                relay: relay.clone(),
+                auth_token: opts.auth_token.clone(),
+            },
+        )?;
+
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = stop.clone();
+
+        let mic_enabled = opts.mic_enabled;
+        let decoder_kind = opts.decoder;
+        let video_output = opts.video_output;
+        let audio_output = opts.audio_output;
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let join = std::thread::Builder::new()
+            .name("wlcast-core-iroh".into())
+            .spawn(move || {
+                run_iroh_client_loop(
+                    iroh_session,
+                    mic_enabled,
+                    decoder_kind,
+                    video_output,
+                    audio_output,
+                    init_tx,
+                    ev_tx,
+                    cmd_rx,
+                    stop_clone,
+                );
+            })
+            .map_err(|e| e.to_string())?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                events: ev_rx,
+                cmd_tx: Arc::new(std::sync::Mutex::new(cmd_tx)),
+                stop,
+                join: Some(join),
+            }),
+            Ok(Err(e)) => {
+                let _ = join.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = join.join();
+                Err("iroh worker exited before decoder initialization completed".to_string())
+            }
+        }
+    }
+
     pub fn handle(&self) -> ClientHandle {
         ClientHandle {
             cmd_tx: self.cmd_tx.clone(),
@@ -546,6 +616,151 @@ fn run_client_loop(
             }
             Err(e) => {
                 tracing::error!("client udp recv error: {e}");
+                let _ = ev_tx.send(ClientEvent::Disconnected);
+                return;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_iroh_client_loop(
+    session: wlcast_transport::IrohClientSession,
+    mic_enabled: bool,
+    decoder_kind: DecoderKind,
+    video_output: VideoOutputMode,
+    audio_output: AudioOutputMode,
+    init_tx: mpsc::SyncSender<Result<(), String>>,
+    ev_tx: Sender<ClientEvent>,
+    cmd_rx: Receiver<ClientCommand>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut decoder = match video_output {
+        VideoOutputMode::Decoded => match create_decoder(decoder_kind) {
+            Ok(dec) => {
+                tracing::info!("iroh client video decoder active: {}", dec.name());
+                let _ = init_tx.send(Ok(()));
+                Some(dec)
+            }
+            Err(e) => {
+                let _ = init_tx.send(Err(e));
+                return;
+            }
+        },
+        VideoOutputMode::EncodedAnnexB => {
+            tracing::info!("iroh client video output: raw H.264 Annex-B passthrough");
+            let _ = init_tx.send(Ok(()));
+            None
+        }
+    };
+
+    #[cfg(feature = "audio")]
+    let mut audio_player = if audio_output == AudioOutputMode::System {
+        AudioPlayer::start()
+    } else {
+        None
+    };
+    #[cfg(feature = "audio")]
+    let mic_capture = if mic_enabled {
+        MicCapture::start()
+    } else {
+        None
+    };
+    #[cfg(not(feature = "audio"))]
+    let _ = mic_enabled;
+
+    let iroh_handle = session.handle();
+    let mut last_pli = Instant::now() - Duration::from_secs(10);
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            iroh_handle.stop();
+            let _ = ev_tx.send(ClientEvent::Disconnected);
+            return;
+        }
+
+        // 1. Drain outbound C2S control / keyframe requests.
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                ClientCommand::Send(msg, _reliable) => {
+                    iroh_handle.send_c2s(msg);
+                }
+                ClientCommand::RequestKeyframe => {
+                    iroh_handle.request_keyframe();
+                }
+            }
+        }
+
+        // 2. Drain captured microphone PCMU packets over QUIC datagrams.
+        #[cfg(feature = "audio")]
+        if let Some(ref mic) = mic_capture {
+            while let Ok(pcmu) = mic.try_recv() {
+                iroh_handle.send_mic_pcmu(pcmu);
+            }
+        }
+
+        // 3. Process inbound iroh transport events.
+        match session.events.recv_timeout(Duration::from_millis(16)) {
+            Ok(ev) => {
+                let mut batch = vec![ev];
+                while let Ok(more) = session.events.try_recv() {
+                    batch.push(more);
+                }
+                for item in batch {
+                    match item {
+                        wlcast_transport::IrohClientEvent::Connected => {
+                            let _ = ev_tx.send(ClientEvent::Connected);
+                        }
+                        wlcast_transport::IrohClientEvent::Disconnected => {
+                            let _ = ev_tx.send(ClientEvent::Disconnected);
+                            return;
+                        }
+                        wlcast_transport::IrohClientEvent::Control(msg) => {
+                            let _ = ev_tx.send(ClientEvent::Control(msg));
+                        }
+                        wlcast_transport::IrohClientEvent::AudioPcmu(data) => match audio_output {
+                            AudioOutputMode::RawPcmu => {
+                                let _ = ev_tx.send(ClientEvent::AudioPcmu(data));
+                            }
+                            AudioOutputMode::System => {
+                                #[cfg(feature = "audio")]
+                                if let Some(ref mut player) = audio_player {
+                                    player.push_pcmu(&data);
+                                }
+                            }
+                        },
+                        wlcast_transport::IrohClientEvent::VideoAu(data) => {
+                            let epoch = extract_epoch_from_annexb(&data);
+                            if let Some(ref mut dec) = decoder {
+                                match dec.decode_annexb(&data) {
+                                    Ok(Some(frame)) => {
+                                        let _ =
+                                            ev_tx.send(ClientEvent::VideoFrame { epoch, frame });
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        tracing::debug!("iroh decode error: {e}");
+                                        if last_pli.elapsed() >= Duration::from_millis(500) {
+                                            last_pli = Instant::now();
+                                            iroh_handle.request_keyframe();
+                                            tracing::debug!(
+                                                "requested iroh keyframe after decode error"
+                                            );
+                                        }
+                                    }
+                                }
+                            } else {
+                                let _ = ev_tx.send(ClientEvent::EncodedVideo {
+                                    epoch,
+                                    annexb: data,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 let _ = ev_tx.send(ClientEvent::Disconnected);
                 return;
             }

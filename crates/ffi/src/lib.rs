@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 
 use wlcast_core::{
-    AudioOutputMode, ClientConnection, ClientEvent, ClientHandle, ConnectOptions, DecoderKind,
-    SessionState, TlsClientConfig, VideoOutputMode,
+    is_iroh_target, AudioOutputMode, ClientConnection, ClientEvent, ClientHandle, ConnectOptions,
+    DecoderKind, IrohRelayConfig, SessionState, TlsClientConfig, VideoOutputMode,
 };
 use wlcast_proto::{split_bulk_c2s, BulkKind, C2S, ChromaFormat, VideoCodec, MAX_BULK_BYTES};
 
@@ -59,40 +59,52 @@ impl WlcastClient {
         config: FfiConnectConfig,
         handler: Box<dyn WlcastEventHandler>,
     ) -> Result<Arc<Self>, FfiError> {
-        let server_addr = resolve_server_addr(&config.server_addr)?;
-        let local_ip = match config.local_ip.as_deref() {
-            Some(s) if !s.trim().is_empty() => s.trim().parse::<IpAddr>().map_err(|e| {
-                FfiError::InvalidAddress {
-                    message: format!("invalid local_ip '{s}': {e}"),
-                }
-            })?,
-            _ => detect_local_ip(server_addr),
-        };
-
-        let tls = config.tls.map(|t| TlsClientConfig {
-            server_name: t.server_name,
-            ca_cert_path: t.ca_cert_path.map(PathBuf::from),
-            insecure_skip_verify: t.insecure_skip_verify,
-        });
-
         let video_output = match config.video_output {
             FfiVideoOutputMode::EncodedAnnexB => VideoOutputMode::EncodedAnnexB,
             FfiVideoOutputMode::DecodedSoftware => VideoOutputMode::Decoded,
         };
         let forward_audio = config.audio_output == FfiAudioOutputMode::RawPcmu;
 
-        let opts = ConnectOptions {
-            auth_token: config.auth_token,
-            tls,
-            mic_enabled: false,
-            decoder: DecoderKind::OpenH264,
-            video_output,
-            audio_output: AudioOutputMode::RawPcmu,
-        };
+        let conn = if is_iroh_target(&config.server_addr) {
+            let opts = ConnectOptions {
+                auth_token: config.auth_token,
+                tls: None,
+                mic_enabled: false,
+                decoder: DecoderKind::OpenH264,
+                video_output,
+                audio_output: AudioOutputMode::RawPcmu,
+            };
+            ClientConnection::connect_iroh(&config.server_addr, &IrohRelayConfig::Default, &opts)
+                .map_err(|message| FfiError::ConnectionFailed { message })?
+        } else {
+            let server_addr = resolve_server_addr(&config.server_addr)?;
+            let local_ip = match config.local_ip.as_deref() {
+                Some(s) if !s.trim().is_empty() => s.trim().parse::<IpAddr>().map_err(|e| {
+                    FfiError::InvalidAddress {
+                        message: format!("invalid local_ip '{s}': {e}"),
+                    }
+                })?,
+                _ => detect_local_ip(server_addr),
+            };
 
-        let conn = ClientConnection::connect_with_options(server_addr, local_ip, &opts).map_err(
-            |message| FfiError::ConnectionFailed { message },
-        )?;
+            let tls = config.tls.map(|t| TlsClientConfig {
+                server_name: t.server_name,
+                ca_cert_path: t.ca_cert_path.map(PathBuf::from),
+                insecure_skip_verify: t.insecure_skip_verify,
+            });
+
+            let opts = ConnectOptions {
+                auth_token: config.auth_token,
+                tls,
+                mic_enabled: false,
+                decoder: DecoderKind::OpenH264,
+                video_output,
+                audio_output: AudioOutputMode::RawPcmu,
+            };
+
+            ClientConnection::connect_with_options(server_addr, local_ip, &opts)
+                .map_err(|message| FfiError::ConnectionFailed { message })?
+        };
         let handle = conn.handle();
         let state = Arc::new(RwLock::new(SessionState::new()));
         let state_bg = state.clone();

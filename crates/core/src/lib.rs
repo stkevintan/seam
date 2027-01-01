@@ -11,3 +11,4 @@ pub use webrtc::{
     AudioOutputMode, ClientConnection, ClientEvent, ClientHandle, ConnectOptions, TlsClientConfig,
     VideoOutputMode,
 };
+pub use wlcast_transport::{is_iroh_target, IrohRelayConfig};
