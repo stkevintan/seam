@@ -1,6 +1,12 @@
-# wlcast
+<p align="center">
+  <img src="assets/logo.svg" alt="wlcast logo" width="128" height="128" />
+</p>
 
-Seamless WebRTC rootless Wayland/XWayland/X11 multi-window streaming in pure Rust (`str0m` + `wayland-server` + `winit` + `wgpu`/`softbuffer`).
+<h1 align="center">wlcast</h1>
+
+<p align="center">
+  Seamless WebRTC rootless Wayland/XWayland/X11 multi-window streaming in pure Rust (<code>str0m</code> + <code>wayland-server</code> + <code>winit</code> + <code>wgpu</code>/<code>softbuffer</code>).
+</p>
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the full architecture, protocol design, and GPU/CPU dual-backend renderer.
 
