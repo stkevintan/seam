@@ -84,7 +84,7 @@ fn iroh_demo_end_to_end_control_video_and_auth() {
             Ok(ClientEvent::VideoFrame { frame, .. }) => {
                 assert_eq!(frame.width, 640);
                 assert_eq!(frame.height, 360);
-                assert!(frame.rgba.iter().any(|&b| b != 0));
+                assert!(frame.y.iter().any(|&b| b != 0));
                 got_frame = true;
             }
             Ok(ClientEvent::Disconnected) => panic!("unexpected iroh disconnect"),
