@@ -249,3 +249,48 @@ fn yuv_to_rgb(y: i32, u: i32, v: i32) -> (u8, u8, u8) {
     let b = ((298 * c + 516 * d + 128) >> 8).clamp(0, 255) as u8;
     (r, g, b)
 }
+
+#[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+pub(crate) struct TestOpenH264Encoder {
+    encoder: openh264::encoder::Encoder,
+    yuv: openh264::formats::YUVBuffer,
+    w: usize,
+    h: usize,
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+impl TestOpenH264Encoder {
+    pub(crate) fn new(w: usize, h: usize, fps: u32, bitrate_bps: u32) -> Result<Self, String> {
+        use openh264::encoder::{
+            BitRate, Complexity, Encoder, EncoderConfig, FrameRate, IntraFramePeriod,
+            RateControlMode, UsageType,
+        };
+        let config = EncoderConfig::new()
+            .bitrate(BitRate::from_bps(bitrate_bps))
+            .max_frame_rate(FrameRate::from_hz(fps as f32))
+            .rate_control_mode(RateControlMode::Bitrate)
+            .usage_type(UsageType::ScreenContentRealTime)
+            .complexity(Complexity::Medium)
+            .intra_frame_period(IntraFramePeriod::from_num_frames(fps.max(1) * 3))
+            .skip_frames(false);
+        let encoder = Encoder::with_api_config(openh264::OpenH264API::from_source(), config)
+            .map_err(|e| format!("openh264 encoder init failed: {e}"))?;
+        let yuv = openh264::formats::YUVBuffer::new(w, h);
+        Ok(Self { encoder, yuv, w, h })
+    }
+
+    pub(crate) fn encode_rgba(&mut self, rgba: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
+        if w != self.w || h != self.h {
+            self.w = w;
+            self.h = h;
+            self.yuv = openh264::formats::YUVBuffer::new(w, h);
+        }
+        let src = openh264::formats::RgbaSliceU8::new(rgba, (w, h));
+        self.yuv.read_rgb(src);
+        let bitstream = self
+            .encoder
+            .encode(&self.yuv)
+            .map_err(|e| format!("openh264 encode failed: {e}"))?;
+        Ok(bitstream.to_vec())
+    }
+}

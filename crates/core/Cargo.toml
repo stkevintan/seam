@@ -31,12 +31,3 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
 ] }
-
-[dev-dependencies]
-wlcast-server = { path = "../server" }
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client"] }
-x11rb = { workspace = true, features = ["xkb"] }
-libc = "0.2"
