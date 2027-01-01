@@ -42,6 +42,12 @@ cargo run -p wlcast-ffi --features bindgen-cli --bin uniffi-bindgen -- generate 
   --library target/debug/libwlcast_ffi.so --language swift --out-dir target/uniffi-swift
 cargo run -p wlcast-ffi --features bindgen-cli --bin uniffi-bindgen -- generate \
   --library target/debug/libwlcast_ffi.so --language kotlin --out-dir target/uniffi-kotlin
+
+# Package Apple XCFramework (macOS arm64 + iOS arm64 + iOS Simulator) with SwiftPM Package.swift
+bash scripts/build-apple-xcframework.sh dist
+
+# Package Android JNI (arm64-v8a + x86_64) + Kotlin bindings (requires cargo-ndk & Android NDK)
+bash scripts/build-android-sdk.sh dist
 ```
 
 For running the Linux streaming server or the desktop CLI client, see [`wlcast/wlcast-server`](https://github.com/wlcast/wlcast-server) and [`wlcast/wlcast-client`](https://github.com/wlcast/wlcast-client).

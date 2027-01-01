@@ -63,3 +63,38 @@ jobs:
         run: cargo test --workspace
       - name: Verify headless wlcast-core without audio feature
         run: cargo check -p wlcast-core --no-default-features
+
+  apple-xcframework:
+    name: Apple XCFramework (macOS + iOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Apple XCFramework + SwiftPM package
+        run: |
+          bash scripts/build-apple-xcframework.sh dist
+          test -f dist/wlcast-ffi-apple-xcframework.zip
+          unzip -l dist/wlcast-ffi-apple-xcframework.zip
+
+  android-sdk:
+    name: Android JNI + Kotlin SDK
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config cmake nasm zip
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: taiki-e/install-action@cargo-ndk
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Android JNI libraries + Kotlin bindings
+        run: |
+          bash scripts/build-android-sdk.sh dist
+          test -f dist/wlcast-ffi-android.zip
+          unzip -l dist/wlcast-ffi-android.zip
