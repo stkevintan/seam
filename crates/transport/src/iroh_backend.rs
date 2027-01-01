@@ -1034,6 +1034,7 @@ mod tests {
     fn iroh_local_end_to_end_control_video_audio_and_auth() {
         let stop = Arc::new(AtomicBool::new(false));
         let (srv_ready_tx, srv_ready_rx) = mpsc::channel::<()>();
+        let (srv_kf_tx, srv_kf_rx) = mpsc::channel::<()>();
 
         let server = spawn_iroh_server(
             IrohServerConfig {
@@ -1056,18 +1057,15 @@ mod tests {
                 let _ = transport.send_video_au(vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e]);
                 transport.send_audio_pcmu(vec![0x7f; 160]);
 
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                let mut got_ping = false;
-                let mut got_kf = false;
-                while std::time::Instant::now() < deadline && !(got_ping && got_kf) {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while std::time::Instant::now() < deadline {
                     for ev in transport.poll_events(Duration::from_millis(50)) {
                         match ev {
                             ServerTransportEvent::Control(C2S::Ping { seq }) => {
                                 transport.send_control(&S2C::Pong { seq }, false);
-                                got_ping = true;
                             }
                             ServerTransportEvent::RequestKeyframe => {
-                                got_kf = true;
+                                let _ = srv_kf_tx.send(());
                             }
                             ServerTransportEvent::Disconnected => return,
                             _ => {}
@@ -1137,6 +1135,9 @@ mod tests {
         assert!(got_pong, "did not receive Pong over iroh");
         assert!(got_video, "did not receive VideoAu over iroh");
         assert!(got_audio, "did not receive AudioPcmu over iroh");
+        srv_kf_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("server did not receive RequestKeyframe over iroh");
 
         client.stop();
         server.stop();
