@@ -91,6 +91,10 @@ pub enum SessionEffect {
     TrayRemove {
         id: String,
     },
+    TrayMenuUpdate {
+        id: String,
+        items: Vec<wlcast_proto::TrayMenuItem>,
+    },
     AppList {
         apps: Vec<AppEntry>,
     },
@@ -339,6 +343,9 @@ impl SessionState {
             }
             S2C::TrayRemove { id } => {
                 out.push(SessionEffect::TrayRemove { id });
+            }
+            S2C::TrayMenuUpdate { id, items } => {
+                out.push(SessionEffect::TrayMenuUpdate { id, items });
             }
             S2C::AppList { apps } => {
                 self.remote_apps = apps.clone();

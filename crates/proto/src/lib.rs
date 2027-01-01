@@ -135,6 +135,17 @@ pub enum WindowStateAction {
     RequestAttention(bool),
 }
 
+/// One entry in a remote system tray icon's native context menu (`com.canonical.dbusmenu`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrayMenuItem {
+    pub id: i32,
+    pub label: String,
+    pub enabled: bool,
+    pub is_separator: bool,
+    pub checked: Option<bool>,
+    pub children: Vec<TrayMenuItem>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CursorShape {
     Default,
@@ -274,6 +285,11 @@ pub enum S2C {
         win_id: u32,
         shape: CursorShape,
     },
+    /// Native context menu layout (`com.canonical.dbusmenu`) for a remote system tray icon.
+    TrayMenuUpdate {
+        id: String,
+        items: Vec<TrayMenuItem>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -381,6 +397,11 @@ pub enum C2S {
     /// Bounce a URL back to the server to open in the remote browser (e.g. client-side override or rule match).
     OpenUrlRemote {
         url: String,
+    },
+    /// Client clicked an item in a remote system tray icon's native `dbusmenu` context menu.
+    TrayMenuClick {
+        id: String,
+        item_id: i32,
     },
 }
 
@@ -734,5 +755,47 @@ mod tests {
         assert_eq!(done.win_id, 0x42);
         assert_eq!(done.name, "photo.png");
         assert_eq!(done.bytes, payload);
+    }
+
+    #[test]
+    fn roundtrip_tray_menu_messages() {
+        let menu = S2C::TrayMenuUpdate {
+            id: "org.kde.StatusNotifierItem-40-2/StatusNotifierItem".into(),
+            items: vec![
+                TrayMenuItem {
+                    id: 1,
+                    label: "显示".into(),
+                    enabled: true,
+                    is_separator: false,
+                    checked: None,
+                    children: vec![],
+                },
+                TrayMenuItem {
+                    id: 2,
+                    label: String::new(),
+                    enabled: true,
+                    is_separator: true,
+                    checked: None,
+                    children: vec![],
+                },
+                TrayMenuItem {
+                    id: 3,
+                    label: "退出微信".into(),
+                    enabled: true,
+                    is_separator: false,
+                    checked: Some(false),
+                    children: vec![],
+                },
+            ],
+        };
+        let bytes = encode_s2c(&menu).unwrap();
+        assert_eq!(decode_s2c(&bytes).unwrap(), menu);
+
+        let click = C2S::TrayMenuClick {
+            id: "org.kde.StatusNotifierItem-40-2/StatusNotifierItem".into(),
+            item_id: 3,
+        };
+        let cbytes = encode_c2s(&click).unwrap();
+        assert_eq!(decode_c2s(&cbytes).unwrap(), click);
     }
 }
