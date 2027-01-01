@@ -63,3 +63,64 @@ jobs:
         run: cargo test --workspace
       - name: Verify headless wlcast-core without audio feature
         run: cargo check -p wlcast-core --no-default-features
+
+  apple-xcframework:
+    name: Apple XCFramework (macOS + iOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Apple XCFramework + SwiftPM package
+        run: |
+          bash scripts/build-apple-xcframework.sh dist
+          test -f dist/wlcast-ffi-apple-xcframework.zip
+          unzip -l dist/wlcast-ffi-apple-xcframework.zip
+      - name: Verify SwiftPM linking on macOS
+        run: |
+          TMP_SWIFT="$(mktemp -d)"
+          mkdir -p "$TMP_SWIFT/WlcastFFI" "$TMP_SWIFT/Consumer/Sources/Consumer"
+          unzip -q dist/wlcast-ffi-apple-xcframework.zip -d "$TMP_SWIFT/WlcastFFI"
+          printf '%s\n' \
+            '// swift-tools-version: 5.9' \
+            'import PackageDescription' \
+            'let package = Package(' \
+            '    name: "Consumer",' \
+            '    platforms: [.macOS(.v13)],' \
+            '    dependencies: [.package(path: "../WlcastFFI")],' \
+            '    targets: [' \
+            '        .executableTarget(' \
+            '            name: "Consumer",' \
+            '            dependencies: [.product(name: "WlcastFFI", package: "WlcastFFI")]' \
+            '        ),' \
+            '    ]' \
+            ')' > "$TMP_SWIFT/Consumer/Package.swift"
+          printf '%s\n' \
+            'import WlcastFFI' \
+            '_ = WlcastClient.self' \
+            'print("WlcastFFI linked successfully")' > "$TMP_SWIFT/Consumer/Sources/Consumer/main.swift"
+          (cd "$TMP_SWIFT/Consumer" && swift run)
+          rm -rf "$TMP_SWIFT"
+
+  android-sdk:
+    name: Android JNI + Kotlin SDK
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config cmake nasm zip
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-ndk
+        run: command -v cargo-ndk >/dev/null 2>&1 || cargo install --locked cargo-ndk
+      - name: Build Android JNI libraries + Kotlin bindings
+        run: |
+          bash scripts/build-android-sdk.sh dist
+          test -f dist/wlcast-ffi-android.zip
+          unzip -l dist/wlcast-ffi-android.zip
