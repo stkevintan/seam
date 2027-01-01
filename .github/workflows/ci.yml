@@ -124,3 +124,14 @@ jobs:
           bash scripts/build-android-sdk.sh dist
           test -f dist/wlcast-ffi-android.zip
           unzip -l dist/wlcast-ffi-android.zip
+      - name: Verify generated Kotlin bindings compile with kotlinc
+        run: |
+          TMP_KT="$(mktemp -d)"
+          unzip -q dist/wlcast-ffi-android.zip -d "$TMP_KT/sdk"
+          curl -fsSL -o "$TMP_KT/jna.jar" \
+            https://repo1.maven.org/maven2/net/java/dev/jna/jna/5.14.0/jna-5.14.0.jar
+          kotlinc -cp "$TMP_KT/jna.jar" \
+            "$TMP_KT/sdk/kotlin/uniffi/wlcast_ffi/wlcast_ffi.kt" \
+            -d "$TMP_KT/out.jar"
+          test -f "$TMP_KT/out.jar"
+          rm -rf "$TMP_KT"

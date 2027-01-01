@@ -75,13 +75,13 @@ impl WlcastClient {
                 audio_output: AudioOutputMode::RawPcmu,
             };
             ClientConnection::connect_iroh(&config.server_addr, &IrohRelayConfig::Default, &opts)
-                .map_err(|message| FfiError::ConnectionFailed { message })?
+                .map_err(|detail| FfiError::ConnectionFailed { detail })?
         } else {
             let server_addr = resolve_server_addr(&config.server_addr)?;
             let local_ip = match config.local_ip.as_deref() {
                 Some(s) if !s.trim().is_empty() => s.trim().parse::<IpAddr>().map_err(|e| {
                     FfiError::InvalidAddress {
-                        message: format!("invalid local_ip '{s}': {e}"),
+                        detail: format!("invalid local_ip '{s}': {e}"),
                     }
                 })?,
                 _ => detect_local_ip(server_addr),
@@ -103,7 +103,7 @@ impl WlcastClient {
             };
 
             ClientConnection::connect_with_options(server_addr, local_ip, &opts)
-                .map_err(|message| FfiError::ConnectionFailed { message })?
+                .map_err(|detail| FfiError::ConnectionFailed { detail })?
         };
         let handle = conn.handle();
         let state = Arc::new(RwLock::new(SessionState::new()));
@@ -158,7 +158,7 @@ impl WlcastClient {
                 conn.shutdown();
             })
             .map_err(|e| FfiError::ConnectionFailed {
-                message: format!("failed to spawn dispatch thread: {e}"),
+                detail: format!("failed to spawn dispatch thread: {e}"),
             })?;
 
         Ok(Arc::new(Self {
@@ -406,11 +406,11 @@ fn resolve_server_addr(addr: &str) -> Result<SocketAddr, FfiError> {
     trimmed
         .to_socket_addrs()
         .map_err(|e| FfiError::InvalidAddress {
-            message: format!("failed to resolve '{trimmed}': {e}"),
+            detail: format!("failed to resolve '{trimmed}': {e}"),
         })?
         .next()
         .ok_or_else(|| FfiError::InvalidAddress {
-            message: format!("no socket address resolved for '{trimmed}'"),
+            detail: format!("no socket address resolved for '{trimmed}'"),
         })
 }
 
