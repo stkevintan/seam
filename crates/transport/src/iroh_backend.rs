@@ -162,12 +162,23 @@ pub fn load_or_generate_secret_key(path: Option<&Path>) -> Result<SecretKey, Str
         }
     }
     let hex = encode_hex(&key.to_bytes());
-    std::fs::write(path, format!("{hex}\n"))
-        .map_err(|e| format!("failed to write iroh key {}: {e}", path.display()))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("failed to create iroh key {}: {e}", path.display()))?;
+        file.write_all(format!("{hex}\n").as_bytes())
+            .map_err(|e| format!("failed to write iroh key {}: {e}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, format!("{hex}\n"))
+            .map_err(|e| format!("failed to write iroh key {}: {e}", path.display()))?;
     }
     Ok(key)
 }
@@ -905,7 +916,7 @@ impl IrohClientSession {
                     let conn_v = conn.clone();
                     let ev_v = event_tx.clone();
                     let video_task = tokio::spawn(async move {
-                        let last_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                        let last_seq = Arc::new(std::sync::Mutex::new(0u64));
                         while let Ok(mut recv) = conn_v.accept_uni().await {
                             let ev_v = ev_v.clone();
                             let last_seq = last_seq.clone();
@@ -929,9 +940,12 @@ impl IrohClientSession {
                                 if recv.read_exact(&mut au).await.is_err() {
                                     return;
                                 }
-                                // Drop stale frames that arrived after a newer frame was already delivered.
-                                let prev = last_seq.fetch_max(seq, Ordering::SeqCst);
-                                if seq > prev {
+                                // Serialize sequence check/update and enqueue so H.264 AUs are
+                                // always delivered in strictly increasing sequence order.
+                                let mut last =
+                                    last_seq.lock().unwrap_or_else(|e| e.into_inner());
+                                if seq > *last {
+                                    *last = seq;
                                     let _ = ev_v.send(IrohClientEvent::VideoAu(Arc::from(au)));
                                 }
                             });
