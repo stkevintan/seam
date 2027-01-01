@@ -859,22 +859,19 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn vt_h264_live_decode_color_and_resize_roundtrip() {
-        use crate::decoder::VideoDecoder;
+        use crate::decoder::{TestOpenH264Encoder, VideoDecoder};
         use wlcast_proto::AtlasSlot;
-        use wlcast_server::encoder::{OpenH264Encoder, VideoEncoder};
 
         let mut dec = VtH264Decoder::new().expect("VtH264Decoder::new failed");
 
         // Phase 1: 640x360 solid red
-        let mut enc = OpenH264Encoder::new(640, 360, 60, 2_000_000).expect("openh264 enc");
+        let mut enc = TestOpenH264Encoder::new(640, 360, 60, 2_000_000).expect("openh264 enc");
         let red_rgba = [220u8, 20, 20, 255].repeat(640 * 360);
         let mut decoded1 = None;
-        for epoch in 1..=5u32 {
-            let frames = enc
-                .encode_rgba(&red_rgba, 640, 360, epoch)
-                .expect("encode red");
-            for f in frames {
-                if let Some(d) = dec.decode_annexb(&f.annex_b).expect("vt decode red") {
+        for _ in 1..=5u32 {
+            let annex_b = enc.encode_rgba(&red_rgba, 640, 360).expect("encode red");
+            if !annex_b.is_empty() {
+                if let Some(d) = dec.decode_annexb(&annex_b).expect("vt decode red") {
                     decoded1 = Some(d);
                 }
             }
@@ -899,12 +896,10 @@ mod tests {
         // Phase 2: mid-stream resize to 320x240 solid blue
         let blue_rgba = [20u8, 20, 220, 255].repeat(320 * 240);
         let mut decoded2 = None;
-        for epoch in 6..=10u32 {
-            let frames = enc
-                .encode_rgba(&blue_rgba, 320, 240, epoch)
-                .expect("encode blue");
-            for f in frames {
-                if let Some(d) = dec.decode_annexb(&f.annex_b).expect("vt decode blue") {
+        for _ in 6..=10u32 {
+            let annex_b = enc.encode_rgba(&blue_rgba, 320, 240).expect("encode blue");
+            if !annex_b.is_empty() {
+                if let Some(d) = dec.decode_annexb(&annex_b).expect("vt decode blue") {
                     if (d.width, d.height) == (320, 240) {
                         decoded2 = Some(d);
                     }

@@ -915,21 +915,20 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn mf_h264_live_decode_color_and_resize_roundtrip() {
-        use crate::decoder::VideoDecoder;
+        use crate::decoder::{TestOpenH264Encoder, VideoDecoder};
         use wlcast_proto::AtlasSlot;
-        use wlcast_server::encoder::{OpenH264Encoder, VideoEncoder};
 
         let mut dec = MfH264Decoder::new().expect("MfH264Decoder::new on Windows");
         eprintln!("MF_DECODER_BACKEND={}", dec.name());
 
         // 1. Encode a 640x360 solid red frame with OpenH264 and decode with Media Foundation.
-        let mut enc = OpenH264Encoder::new(640, 360, 60, 2_000_000).expect("openh264 enc");
+        let mut enc = TestOpenH264Encoder::new(640, 360, 60, 2_000_000).expect("openh264 enc");
         let red_360p = [220u8, 20, 20, 255].repeat(640 * 360);
         let mut decoded = None;
-        for epoch in 1..=5u32 {
-            let frames = enc.encode_rgba(&red_360p, 640, 360, epoch).expect("encode 360p");
-            for f in frames {
-                if let Some(d) = dec.decode_annexb(&f.annex_b).expect("mf decode 360p") {
+        for _ in 1..=5u32 {
+            let annex_b = enc.encode_rgba(&red_360p, 640, 360).expect("encode 360p");
+            if !annex_b.is_empty() {
+                if let Some(d) = dec.decode_annexb(&annex_b).expect("mf decode 360p") {
                     decoded = Some(d);
                 }
             }
@@ -955,10 +954,10 @@ mod tests {
         // 2. Mid-stream resolution change to 320x240 solid blue (tests MF_E_TRANSFORM_STREAM_CHANGE).
         let blue_240p = [20u8, 30, 220, 255].repeat(320 * 240);
         let mut decoded2 = None;
-        for epoch in 6..=10u32 {
-            let frames = enc.encode_rgba(&blue_240p, 320, 240, epoch).expect("encode 240p");
-            for f in frames {
-                if let Some(d) = dec.decode_annexb(&f.annex_b).expect("mf decode 240p") {
+        for _ in 6..=10u32 {
+            let annex_b = enc.encode_rgba(&blue_240p, 320, 240).expect("encode 240p");
+            if !annex_b.is_empty() {
+                if let Some(d) = dec.decode_annexb(&annex_b).expect("mf decode 240p") {
                     if d.width == 320 && d.height == 240 {
                         decoded2 = Some(d);
                     }
