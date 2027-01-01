@@ -70,6 +70,9 @@ impl SlackShelfAtlas {
     pub fn upsert_window(&mut self, win_id: u32, w: u16, h: u16, now: Instant) -> Result<bool, AtlasError> {
         let w = w.max(1);
         let h = h.max(1);
+        if w > self.max_w || h > self.max_h {
+            return Err(AtlasError::OutOfSpace { win_id, w, h });
+        }
         self.gc_expired(now);
 
         if let Some(entry) = self.entries.get_mut(&win_id) {
@@ -625,5 +628,28 @@ mod tests {
         let snap = atlas.snapshot();
         assert_eq!(snap.slots.len(), 2);
         assert_valid_non_overlapping(&snap);
+    }
+
+    #[test]
+    fn oversized_window_rejected_before_try_place() {
+        let t0 = Instant::now();
+        let mut atlas = SlackShelfAtlas::new(512, 512, Duration::from_secs(5));
+        assert!(matches!(
+            atlas.upsert_window(1, 600, 200, t0),
+            Err(AtlasError::OutOfSpace {
+                win_id: 1,
+                w: 600,
+                h: 200
+            })
+        ));
+        assert!(matches!(
+            atlas.upsert_window(2, 200, 600, t0),
+            Err(AtlasError::OutOfSpace {
+                win_id: 2,
+                w: 200,
+                h: 600
+            })
+        ));
+        assert!(atlas.snapshot().slots.is_empty());
     }
 }
