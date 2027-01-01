@@ -1,9 +1,10 @@
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 
-use wlcast_cli::app::{run_gui, ClientUiConfig, ConnectConfig};
+use wlcast_cli::app::{run_gui, ClientUiConfig, ConnectConfig, ConnectTarget};
 use wlcast_core::decoder::DecoderKind;
-use wlcast_core::webrtc::{ClientConnection, ConnectOptions, TlsClientConfig};
+use wlcast_core::webrtc::{ConnectOptions, TlsClientConfig};
+use wlcast_core::{is_iroh_target, IrohRelayConfig};
 
 fn main() {
     tracing_subscriber::fmt()
@@ -30,6 +31,7 @@ fn main() {
     let mut exit_when_empty = false;
     let mut local_url_open = true;
     let mut remote_url_domains: Vec<String> = Vec::new();
+    let mut iroh_relays: Vec<String> = Vec::new();
     if let Ok(domains) = std::env::var("WLCAST_REMOTE_URL_DOMAINS")
         .or_else(|_| std::env::var("SEAM_REMOTE_URL_DOMAINS"))
     {
@@ -91,44 +93,82 @@ fn main() {
                     }
                 }
             }
+            "--iroh-relay" => {
+                if let Some(v) = args.next() {
+                    for part in v.split(',') {
+                        let p = part.trim();
+                        if !p.is_empty() {
+                            iroh_relays.push(p.to_string());
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
 
-    let (server, server_name, url_tls) = parse_server_arg(&server_arg);
-    let tls_enabled = use_tls || url_tls;
-    let tls = if tls_enabled {
-        Some(TlsClientConfig {
-            server_name,
-            ca_cert_path: tls_ca,
-            insecure_skip_verify: tls_insecure,
-        })
+    let connect_cfg = if is_iroh_target(&server_arg) {
+        let relay = if iroh_relays.len() == 1 && iroh_relays[0].eq_ignore_ascii_case("disabled") {
+            IrohRelayConfig::Disabled
+        } else if !iroh_relays.is_empty() {
+            IrohRelayConfig::Custom(iroh_relays)
+        } else {
+            IrohRelayConfig::Default
+        };
+        let options = ConnectOptions {
+            auth_token,
+            tls: None,
+            mic_enabled,
+            decoder,
+            ..ConnectOptions::default()
+        };
+        tracing::info!(
+            "wlcast {} connecting over iroh QUIC (mic={}) ...",
+            env!("CARGO_PKG_VERSION"),
+            mic_enabled
+        );
+        ConnectConfig {
+            target: ConnectTarget::Iroh {
+                ticket: server_arg,
+                relay,
+            },
+            options,
+        }
     } else {
-        None
+        let (server, server_name, url_tls) = parse_server_arg(&server_arg);
+        let tls_enabled = use_tls || url_tls;
+        let tls = if tls_enabled {
+            Some(TlsClientConfig {
+                server_name,
+                ca_cert_path: tls_ca,
+                insecure_skip_verify: tls_insecure,
+            })
+        } else {
+            None
+        };
+
+        let options = ConnectOptions {
+            auth_token,
+            tls,
+            mic_enabled,
+            decoder,
+            ..ConnectOptions::default()
+        };
+
+        let local_ip = local_ip.unwrap_or_else(|| detect_outbound_ip(server));
+        tracing::info!(
+            "wlcast {} connecting to wlcast-server at {server} from local IP {local_ip} (tls={} mic={}) ...",
+            env!("CARGO_PKG_VERSION"),
+            tls_enabled,
+            mic_enabled
+        );
+        ConnectConfig {
+            target: ConnectTarget::WebRtc { server, local_ip },
+            options,
+        }
     };
 
-    let options = ConnectOptions {
-        auth_token,
-        tls,
-        mic_enabled,
-        decoder,
-        ..ConnectOptions::default()
-    };
-
-    let local_ip = local_ip.unwrap_or_else(|| detect_outbound_ip(server));
-    tracing::info!(
-        "wlcast {} connecting to wlcast-server at {server} from local IP {local_ip} (tls={} mic={}) ...",
-        env!("CARGO_PKG_VERSION"),
-        tls_enabled,
-        mic_enabled
-    );
-    let conn = ClientConnection::connect_with_options(server, local_ip, &options)
-        .expect("WebRTC connection failed");
-    let connect_cfg = ConnectConfig {
-        server,
-        local_ip,
-        options,
-    };
+    let conn = connect_cfg.connect().expect("connection failed");
     let ui_cfg = ClientUiConfig {
         exit_when_empty,
         local_url_open,

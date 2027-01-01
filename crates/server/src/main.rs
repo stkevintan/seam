@@ -1,7 +1,10 @@
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
-use wlcast_server::{spawn_server, CaptureMode, EncoderKind, ServerConfig, TlsServerConfig};
+use wlcast_server::{
+    spawn_server, CaptureMode, EncoderKind, IrohRelayConfig, IrohServerConfig, ServerConfig,
+    TlsServerConfig,
+};
 
 fn main() {
     tracing_subscriber::fmt()
@@ -39,6 +42,10 @@ fn main() {
     let mut tls_key: Option<PathBuf> = None;
     let mut tls_self_signed = false;
     let mut tls_sans: Vec<String> = Vec::new();
+    let mut enable_iroh = false;
+    let mut iroh_only = false;
+    let mut iroh_relays: Vec<String> = Vec::new();
+    let mut iroh_key_path: Option<PathBuf> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -153,6 +160,30 @@ fn main() {
                     }
                 }
             }
+            "--iroh" => enable_iroh = true,
+            "--iroh-only" => {
+                enable_iroh = true;
+                iroh_only = true;
+            }
+            "--iroh-relay" => {
+                if let Some(v) = args.next() {
+                    for part in v.split(',') {
+                        let p = part.trim();
+                        if !p.is_empty() {
+                            iroh_relays.push(p.to_string());
+                        }
+                    }
+                    enable_iroh = true;
+                }
+            }
+            "--iroh-key" => {
+                if let Some(v) = args.next() {
+                    if !v.is_empty() {
+                        iroh_key_path = Some(PathBuf::from(v));
+                        enable_iroh = true;
+                    }
+                }
+            }
             "--remote-url-domain" => {
                 if let Some(v) = args.next() {
                     for part in v.split(',') {
@@ -228,22 +259,52 @@ fn main() {
         config.atlas_h = 1080;
     }
 
+    if enable_iroh {
+        let relay = if iroh_relays.len() == 1 && iroh_relays[0].eq_ignore_ascii_case("disabled") {
+            IrohRelayConfig::Disabled
+        } else if !iroh_relays.is_empty() {
+            IrohRelayConfig::Custom(iroh_relays)
+        } else {
+            IrohRelayConfig::Default
+        };
+        config.iroh = Some(IrohServerConfig {
+            auth_token: config.auth_token.clone(),
+            relay,
+            key_path: iroh_key_path,
+        });
+    }
+    if iroh_only {
+        config.enable_webrtc = false;
+    }
+
     tracing::info!(
-        "starting seam-server mode={:?} atlas={}x{} fps={} bitrate={} auth={}",
+        "starting seam-server mode={:?} atlas={}x{} fps={} bitrate={} auth={} webrtc={} iroh={}",
         config.mode,
         config.atlas_w,
         config.atlas_h,
         config.fps,
         config.bitrate_bps,
-        if config.auth_token.is_some() { "bearer" } else { "none" }
+        if config.auth_token.is_some() { "bearer" } else { "none" },
+        config.enable_webrtc,
+        config.iroh.is_some(),
     );
 
     let scheme = if config.tls.is_some() { "https" } else { "http" };
+    let webrtc_enabled = config.enable_webrtc;
     let handle = spawn_server(config).expect("failed to start seam-server");
-    tracing::info!(
-        "seam-server signaling listening on {scheme}://{}/offer",
-        handle.addr
-    );
+    if webrtc_enabled {
+        tracing::info!(
+            "seam-server signaling listening on {scheme}://{}/offer",
+            handle.addr
+        );
+    }
+    if let (Some(eid), Some(ticket)) = (
+        handle.iroh_endpoint_id.as_deref(),
+        handle.iroh_ticket.as_deref(),
+    ) {
+        tracing::info!("seam-server iroh endpoint id: {eid}");
+        tracing::info!("seam-server iroh ticket: {ticket}");
+    }
 
     loop {
         std::thread::sleep(std::time::Duration::from_secs(60));

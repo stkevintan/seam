@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 wlcast-proto = { path = "../proto" }
 wlcast-atlas = { path = "../atlas" }
+wlcast-transport = { path = "../transport" }
 str0m.workspace = true
 openh264.workspace = true
 tracing.workspace = true
