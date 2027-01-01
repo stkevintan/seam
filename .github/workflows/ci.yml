@@ -25,7 +25,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config cmake nasm xwayland libegl1 xkb-data x11-xkb-utils
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config cmake nasm
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Test workspace
@@ -47,12 +47,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Test proto, atlas, server & CLI crates
-        run: cargo test -p wlcast-proto -p wlcast-atlas -p wlcast-server -p wlcast-cli --lib
-      - name: Test wlcast-core & Media Foundation H.264 decoder
-        run: cargo test -p wlcast-core --lib --test e2e_m0 -- --nocapture
-      - name: Test wlcast-ffi
-        run: cargo test -p wlcast-ffi
+      - name: Test workspace
+        run: cargo test --workspace
       - name: Verify headless wlcast-core without audio feature
         run: cargo check -p wlcast-core --no-default-features
 
@@ -63,9 +59,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Test wlcast-core, wlcast-ffi & wlcast-cli on macOS
-        run: |
-          cargo test -p wlcast-cli --lib
-          cargo test -p wlcast-core --lib --test e2e_m0
-          cargo test -p wlcast-ffi
-          cargo check -p wlcast-core --no-default-features
+      - name: Test workspace
+        run: cargo test --workspace
+      - name: Verify headless wlcast-core without audio feature
+        run: cargo check -p wlcast-core --no-default-features

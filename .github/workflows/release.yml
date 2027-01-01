@@ -24,23 +24,25 @@ env:
 
 jobs:
   build-linux:
-    name: Build Linux (x86_64)
+    name: Build Linux SDK (x86_64)
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config cmake nasm
+          sudo apt-get install -y --no-install-recommends pkg-config cmake nasm zip
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build release binaries
+      - name: Build wlcast-ffi shared/static library and UniFFI bindings
         run: |
-          cargo build --release -p wlcast-server -p wlcast-cli
+          cargo build --release -p wlcast-ffi
+          cargo run -p wlcast-ffi --features bindgen-cli --bin uniffi-bindgen -- generate --library target/release/libwlcast_ffi.so --language swift --out-dir target/uniffi-swift
+          cargo run -p wlcast-ffi --features bindgen-cli --bin uniffi-bindgen -- generate --library target/release/libwlcast_ffi.so --language kotlin --out-dir target/uniffi-kotlin
           mkdir -p dist
-          cp target/release/wlcast-server dist/wlcast-server-linux-x86_64
-          cp target/release/wlcast dist/wlcast-linux-x86_64
-          strip dist/wlcast-server-linux-x86_64 dist/wlcast-linux-x86_64
+          cp target/release/libwlcast_ffi.so dist/libwlcast_ffi-linux-x86_64.so
+          (cd target/uniffi-swift && zip -r ../../dist/wlcast-ffi-swift-bindings.zip .)
+          (cd target/uniffi-kotlin && zip -r ../../dist/wlcast-ffi-kotlin-bindings.zip .)
       - uses: actions/upload-artifact@v4
         with:
           name: dist-linux-x86_64
@@ -48,42 +50,41 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    name: Build Windows (x86_64)
+    name: Build Windows SDK (x86_64)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build wlcast.exe
+      - name: Build wlcast_ffi.dll
         shell: bash
         run: |
-          cargo build --release -p wlcast-cli
+          cargo build --release -p wlcast-ffi
           mkdir -p dist
-          cp target/release/wlcast.exe dist/wlcast.exe
+          cp target/release/wlcast_ffi.dll dist/wlcast_ffi-windows-x86_64.dll
       - uses: actions/upload-artifact@v4
         with:
           name: dist-windows-x86_64
-          path: dist/wlcast.exe
+          path: dist/*
           if-no-files-found: error
 
   build-macos:
-    name: Build macOS (arm64)
+    name: Build macOS SDK (arm64)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build wlcast (macos-arm64)
+      - name: Build libwlcast_ffi.dylib
         run: |
-          cargo build --release -p wlcast-cli
+          cargo build --release -p wlcast-ffi
           mkdir -p dist
-          cp target/release/wlcast dist/wlcast-macos-arm64
-          strip dist/wlcast-macos-arm64
-          codesign --force --sign - dist/wlcast-macos-arm64
+          cp target/release/libwlcast_ffi.dylib dist/libwlcast_ffi-macos-arm64.dylib
+          codesign --force --sign - dist/libwlcast_ffi-macos-arm64.dylib
       - uses: actions/upload-artifact@v4
         with:
           name: dist-macos-arm64
-          path: dist/wlcast-macos-arm64
+          path: dist/*
           if-no-files-found: error
 
   publish:
@@ -102,7 +103,7 @@ jobs:
       - name: Generate SHA256SUMS.txt
         run: |
           cd dist
-          LC_ALL=C sha256sum wlcast* > SHA256SUMS.txt
+          LC_ALL=C sha256sum *wlcast* > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Publish release assets
         env:

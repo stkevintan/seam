@@ -26,4 +26,4 @@ uniffi = "0.29"
 thiserror = "2"
 
 [dev-dependencies]
-wlcast-server = { path = "../server" }
+wlcast-transport = { path = "../transport" }
