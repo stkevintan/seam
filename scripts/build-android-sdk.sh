@@ -34,11 +34,11 @@ mkdir -p "$JNILIBS_DIR" "$KOTLIN_DIR" "$OUT_DIR"
 
 echo "==> Building wlcast-ffi Android JNI libraries (API $ANDROID_PLATFORM)"
 cargo ndk \
-  -p "$ANDROID_PLATFORM" \
+  --platform "$ANDROID_PLATFORM" \
   -t arm64-v8a \
   -t x86_64 \
   -o "$JNILIBS_DIR" \
-  build --release -p wlcast-ffi --lib
+  build --release --package wlcast-ffi --lib
 
 echo "==> Generating Kotlin UniFFI bindings"
 cargo run --release -p wlcast-ffi --features bindgen-cli --bin uniffi-bindgen -- \
